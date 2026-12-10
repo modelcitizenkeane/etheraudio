@@ -102,11 +102,19 @@ pub fn tx_socket(iface_ip: Ipv4Addr) -> io::Result<Socket> {
     Ok(s)
 }
 
-/// A non-blocking UDP socket receiving on `0.0.0.0:port` with
-/// `SO_REUSEADDR` + `SO_REUSEPORT` and destination-address reporting. If
-/// `group` is a multicast address it is joined on `iface_ip`
-/// (source-specific when `source` is given). `IP_MULTICAST_ALL` is turned
-/// off on Linux so the socket only gets groups it joined itself.
+/// A non-blocking UDP socket with `SO_REUSEADDR` + `SO_REUSEPORT` and
+/// destination-address reporting. If `group` is a multicast address the
+/// socket is bound to `group:port` and joins the group on `iface_ip`
+/// (source-specific when `source` is given); otherwise it is bound to
+/// `0.0.0.0:port`.
+///
+/// Binding multicast sockets to the group (not the wildcard) matters when
+/// a unicast stream shares the port: unicast datagrams are not copied to
+/// every socket of a reuse group (Linux hashes them across the group,
+/// BSD/macOS picks one), so a wildcard-bound multicast socket could take
+/// a unicast stream's packets. A group-bound socket never matches a
+/// unicast destination. `IP_MULTICAST_ALL` is turned off on Linux so the
+/// wildcard socket does not get groups other sockets joined.
 pub fn rx_socket(
     port: u16,
     group: Option<Ipv4Addr>,
@@ -117,15 +125,16 @@ pub fn rx_socket(
     s.set_reuse_address(true)?;
     s.set_reuse_port(true)?;
     let _ = s.set_recv_buffer_size(1024 * 1024);
+    let mc_group = group.filter(|g| g.is_multicast());
     s.bind(&SockAddr::from(SocketAddrV4::new(
-        Ipv4Addr::UNSPECIFIED,
+        mc_group.unwrap_or(Ipv4Addr::UNSPECIFIED),
         port,
     )))?;
     #[cfg(target_os = "linux")]
     {
         let _ = s.set_multicast_all_v4(false);
     }
-    if let Some(g) = group.filter(|g| g.is_multicast()) {
+    if let Some(g) = mc_group {
         match source {
             Some(src) => s.join_ssm_v4(&src, &g, &iface_ip)?,
             None => s.join_multicast_v4(&g, &iface_ip)?,
@@ -334,6 +343,49 @@ mod tests {
             }
         }
         panic!("no multicast datagram on loopback");
+    }
+
+    fn drain_count(sock: &Socket, buf: &mut [u8]) -> usize {
+        let mut n = 0;
+        while recv_with_info(sock.as_raw_fd(), buf).is_ok() {
+            n += 1;
+        }
+        n
+    }
+
+    /// RT-2: a unicast stream next to a multicast stream on the same port
+    /// gets every unicast datagram, whatever the sender's source port.
+    #[test]
+    fn unicast_and_multicast_share_a_port() {
+        let group = Ipv4Addr::new(239, 69, 250, 9);
+        // Find a free port, then bind the multicast socket first (the
+        // order in which a wildcard-bound socket would steal datagrams).
+        let probe = UdpSocket::bind("0.0.0.0:0").unwrap();
+        let port = probe.local_addr().unwrap().port();
+        drop(probe);
+        let mc = rx_socket(port, Some(group), None, Ipv4Addr::LOCALHOST).unwrap();
+        let mc2 = rx_socket(
+            port,
+            Some(Ipv4Addr::new(239, 69, 250, 10)),
+            None,
+            Ipv4Addr::LOCALHOST,
+        )
+        .unwrap();
+        let uni = rx_socket(port, None, None, Ipv4Addr::LOCALHOST).unwrap();
+        let senders: Vec<UdpSocket> = (0..40)
+            .map(|_| UdpSocket::bind("127.0.0.1:0").unwrap())
+            .collect();
+        for s in &senders {
+            s.send_to(b"u", ("127.0.0.1", port)).unwrap();
+        }
+        let tx = tx_socket(Ipv4Addr::LOCALHOST).unwrap();
+        tx.send_to(b"m", &SockAddr::from(SocketAddrV4::new(group, port)))
+            .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let mut buf = [0u8; 16];
+        assert_eq!(drain_count(&uni, &mut buf), senders.len());
+        assert_eq!(drain_count(&mc, &mut buf), 1);
+        assert_eq!(drain_count(&mc2, &mut buf), 0);
     }
 
     #[test]

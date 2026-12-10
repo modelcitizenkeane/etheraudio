@@ -37,6 +37,12 @@ pub const MAX_RX_STREAMS: usize = 64;
 pub const RX_LATENCY_MS_MIN: f64 = 0.25;
 /// See [`RX_LATENCY_MS_MIN`].
 pub const RX_LATENCY_MS_MAX: f64 = 100.0;
+/// Longest stream name, in characters (not bytes).
+pub const MAX_NAME_CHARS: usize = 128;
+/// The only API listen address accepted in 0.0.1 (SPEC 7).
+pub const API_BIND_IP: Ipv4Addr = Ipv4Addr::LOCALHOST;
+/// UDP ports a stream must not use: PTP event/general and SAP.
+pub const RESERVED_UDP_PORTS: [u16; 3] = [319, 320, 9875];
 
 /// A validation or I/O error, with a message suitable for API clients.
 #[derive(Debug, Error)]
@@ -267,6 +273,7 @@ impl Config {
         }
 
         let mut ids = HashSet::new();
+        let mut tx_dests = HashSet::new();
         for s in &self.tx_streams {
             validate_id(&s.id)?;
             if !ids.insert(s.id.as_str()) {
@@ -280,11 +287,24 @@ impl Config {
                 )));
             }
             check_channel_range(&s.id, s.first_channel, s.channels)?;
-            if !s.dest.is_empty() {
-                parse_dest(&s.dest).map_err(|e| invalid(format!("{}: {e}", s.id)))?;
-            }
             if s.port == 0 {
                 return Err(invalid(format!("{}: port must be 1..65535", s.id)));
+            }
+            if RESERVED_UDP_PORTS.contains(&s.port) {
+                return Err(invalid(format!(
+                    "{}: port {} is reserved for PTP/SAP",
+                    s.id, s.port
+                )));
+            }
+            if !s.dest.is_empty() {
+                let ip = parse_dest(&s.dest).map_err(|e| invalid(format!("{}: {e}", s.id)))?;
+                check_stream_addr(ip).map_err(|e| invalid(format!("{}: {e}", s.id)))?;
+                if !tx_dests.insert((ip, s.port)) {
+                    return Err(invalid(format!(
+                        "{}: another tx stream already sends to {ip}:{}",
+                        s.id, s.port
+                    )));
+                }
             }
         }
 
@@ -297,11 +317,85 @@ impl Config {
             validate_name(&s.name, &s.id)?;
             let sdp = parse_rx_sdp(&s.sdp).map_err(|e| invalid(format!("{}: {e}", s.id)))?;
             check_channel_range(&s.id, s.first_channel, sdp.channels as u32)?;
+            if RESERVED_UDP_PORTS.contains(&sdp.port) {
+                return Err(invalid(format!(
+                    "{}: port {} is reserved for PTP/SAP",
+                    s.id, sdp.port
+                )));
+            }
+            if sdp.is_multicast() {
+                check_stream_addr(sdp.dest_ip).map_err(|e| invalid(format!("{}: {e}", s.id)))?;
+            }
             if !sdp.is_multicast() && s.enabled && !unicast_ports.insert(sdp.port) {
                 return Err(invalid(format!(
                     "{}: another enabled unicast rx stream already uses port {}",
                     s.id, sdp.port
                 )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Automatic multicast destinations (SPEC 7): every transmit stream
+    /// with an empty `dest` gets `239.69.{ip_octet4}.{n}`, n being the
+    /// lowest value in 1..=254 not used by any other transmit stream's
+    /// destination (on any port), in list order. Concrete addresses are
+    /// never changed, so deleting a stream never moves another one.
+    /// Returns whether anything was filled in.
+    pub fn assign_auto_dests(&mut self, interface_ip: Ipv4Addr) -> Result<bool, ConfigError> {
+        let o4 = interface_ip.octets()[3];
+        let mut used: HashSet<Ipv4Addr> = self
+            .tx_streams
+            .iter()
+            .filter_map(|s| parse_dest(&s.dest).ok())
+            .collect();
+        let mut changed = false;
+        for s in self
+            .tx_streams
+            .iter_mut()
+            .filter(|s| s.dest.trim().is_empty())
+        {
+            let ip = (1..=254u8)
+                .map(|n| Ipv4Addr::new(239, 69, o4, n))
+                .find(|ip| !used.contains(ip))
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "{}: no free automatic multicast address 239.69.{o4}.1-254; set dest",
+                        s.id
+                    ))
+                })?;
+            used.insert(ip);
+            s.dest = ip.to_string();
+            changed = true;
+        }
+        Ok(changed)
+    }
+
+    /// The destination of every transmit stream, in list order. Streams
+    /// whose `dest` is still empty (only while running on a loopback
+    /// fallback interface, where nothing is saved) get the address
+    /// [`Config::assign_auto_dests`] would give them.
+    pub fn resolved_tx_dests(&self, interface_ip: Ipv4Addr) -> Vec<Ipv4Addr> {
+        let mut c = self.clone();
+        let _ = c.assign_auto_dests(interface_ip);
+        c.tx_streams
+            .iter()
+            .map(|s| parse_dest(&s.dest).unwrap_or(Ipv4Addr::new(239, 69, 0, 0)))
+            .collect()
+    }
+
+    /// Checks done only for changes made through the API: a transmit
+    /// stream that is new, or whose name changed, must have a non-blank
+    /// name (an empty SDP `s=` line makes Dante ignore the flow). Existing
+    /// files with blank names still load.
+    pub fn validate_changes(&self, old: &Config) -> Result<(), ConfigError> {
+        for s in &self.tx_streams {
+            let unchanged = old
+                .tx_streams
+                .iter()
+                .any(|o| o.id == s.id && o.name == s.name);
+            if !unchanged && s.name.trim().is_empty() {
+                return Err(invalid(format!("{}: name must not be empty", s.id)));
             }
         }
         Ok(())
@@ -339,10 +433,42 @@ fn validate_id(id: &str) -> Result<(), ConfigError> {
 }
 
 fn validate_name(name: &str, id: &str) -> Result<(), ConfigError> {
-    if name.len() > 128 || name.contains(['\r', '\n', '\0']) {
+    if name.chars().count() > MAX_NAME_CHARS || name.contains(['\r', '\n', '\0']) {
         return Err(invalid(format!(
-            "{id}: name must be at most 128 characters on one line"
+            "{id}: name must be at most {MAX_NAME_CHARS} characters on one line"
         )));
+    }
+    Ok(())
+}
+
+/// A stream name taken from an SDP `s=` line: control characters become
+/// spaces, surrounding white space is trimmed, and the result is cut to
+/// [`MAX_NAME_CHARS`] characters (at a character boundary).
+pub fn name_from_sdp(s: &str) -> String {
+    let clean: String = s
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    clean.trim().chars().take(MAX_NAME_CHARS).collect()
+}
+
+/// Rejects addresses a stream must not send to or receive from: the SAP
+/// and PTP multicast groups, the link-local 224.0.0.0/24 block and the
+/// reserved 240.0.0.0/4 block.
+pub fn check_stream_addr(ip: Ipv4Addr) -> Result<(), String> {
+    let o = ip.octets();
+    let reserved_group = matches!(
+        o,
+        [239, 255, 255, 255] | [224, 2, 127, 254] | [224, 0, 1, 129..=132]
+    );
+    if reserved_group {
+        return Err(format!("{ip} is reserved for SAP/PTP"));
+    }
+    if o[0] == 224 && o[1] == 0 && o[2] == 0 {
+        return Err(format!("{ip} is a link-local control group (224.0.0.0/24)"));
+    }
+    if o[0] >= 240 {
+        return Err(format!("{ip} is in the reserved range 240.0.0.0/4"));
     }
     Ok(())
 }
@@ -375,15 +501,16 @@ pub fn parse_dest(s: &str) -> Result<Ipv4Addr, String> {
     Ok(ip)
 }
 
-/// Parses `api.bind`. Only loopback IPv4 addresses are accepted in 0.0.1.
+/// Parses `api.bind`. Only 127.0.0.1 is accepted in 0.0.1 (SPEC 7): the
+/// Host-header guard and the menu bar app only know that address.
 pub fn parse_api_bind(s: &str) -> Result<SocketAddr, String> {
     let addr: SocketAddr = s
         .parse()
         .map_err(|_| format!("api.bind {s:?} is not ADDRESS:PORT"))?;
     match addr {
-        SocketAddr::V4(v4) if v4.ip().is_loopback() => Ok(addr),
+        SocketAddr::V4(v4) if *v4.ip() == API_BIND_IP => Ok(addr),
         _ => Err(format!(
-            "api.bind {s} must be a 127.x.x.x address (no remote access in 0.0.1)"
+            "api.bind {s} must be 127.0.0.1:PORT (no remote access in 0.0.1)"
         )),
     }
 }
@@ -422,22 +549,6 @@ pub fn parse_rx_sdp(text: &str) -> Result<SdpStream, String> {
     Ok(sdp)
 }
 
-/// Automatic multicast destination for the transmit stream at position
-/// `index` (0-based): `239.69.{ip_octet4}.{index+1}` (SPEC 7).
-pub fn auto_dest(interface_ip: Ipv4Addr, index: usize) -> Ipv4Addr {
-    let o = interface_ip.octets();
-    Ipv4Addr::new(239, 69, o[3], (index as u32 + 1).min(255) as u8)
-}
-
-/// Resolved destination of a transmit stream.
-pub fn resolve_dest(s: &TxStreamConfig, index: usize, interface_ip: Ipv4Addr) -> Ipv4Addr {
-    if s.dest.is_empty() {
-        auto_dest(interface_ip, index)
-    } else {
-        parse_dest(&s.dest).unwrap_or_else(|_| auto_dest(interface_ip, index))
-    }
-}
-
 /// Default config path: macOS `/Library/Application Support/EtherAudio/
 /// config.json`; elsewhere `$XDG_CONFIG_HOME/etheraudio/config.json`, else
 /// `~/.config/etheraudio/config.json`.
@@ -456,21 +567,56 @@ pub fn default_config_path() -> PathBuf {
     base.join("etheraudio").join("config.json")
 }
 
+/// How [`load_or_create`] obtained the config.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum LoadOutcome {
+    /// The file existed and was valid.
+    Loaded,
+    /// No file existed; the initial config was written.
+    Created,
+    /// The file could not be parsed or validated (the error message). It
+    /// was renamed to the given path and the initial config was written in
+    /// its place, so the engine (and its API) can still start.
+    Replaced { error: String, moved_to: PathBuf },
+}
+
 /// Loads the config at `path`, creating it with [`Config::initial`] if it
-/// does not exist. Returns the config and whether it was created. An
-/// existing but invalid file is an error (it is never overwritten).
-pub fn load_or_create(path: &Path, hostname: &str) -> Result<(Config, bool), ConfigError> {
+/// does not exist. An existing file that cannot be parsed or validated is
+/// renamed to `config.json.bad-<unix seconds>` (never deleted) and replaced
+/// by the initial config: a daemon that exits on a bad file would restart
+/// forever under launchd with its API down, so the UI could not fix it.
+/// Only I/O errors (unreadable file, unwritable directory) are fatal.
+pub fn load_or_create(path: &Path, hostname: &str) -> Result<(Config, LoadOutcome), ConfigError> {
     match fs::read_to_string(path) {
         Ok(text) => {
-            let cfg = Config::from_json(&text)?;
-            cfg.validate()?;
-            Ok((cfg, false))
+            let error = match Config::from_json(&text).and_then(|c| c.validate().map(|_| c)) {
+                Ok(cfg) => return Ok((cfg, LoadOutcome::Loaded)),
+                Err(e) => e.to_string(),
+            };
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let mut moved_to = PathBuf::from(format!("{}.bad-{secs}", path.display()));
+            let mut n = 1;
+            while moved_to.exists() {
+                moved_to = PathBuf::from(format!("{}.bad-{secs}-{n}", path.display()));
+                n += 1;
+            }
+            fs::rename(path, &moved_to).map_err(|source| ConfigError::Io {
+                op: "rename invalid config",
+                path: path.display().to_string(),
+                source,
+            })?;
+            let cfg = Config::initial(hostname);
+            save_atomic(path, &cfg)?;
+            Ok((cfg, LoadOutcome::Replaced { error, moved_to }))
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let cfg = Config::initial(hostname);
             cfg.validate()?;
             save_atomic(path, &cfg)?;
-            Ok((cfg, true))
+            Ok((cfg, LoadOutcome::Created))
         }
         Err(e) => Err(ConfigError::Io {
             op: "read",
@@ -640,15 +786,151 @@ mod tests {
     #[test]
     fn auto_dest_and_ids() {
         let ip = Ipv4Addr::new(192, 168, 1, 23);
-        assert_eq!(auto_dest(ip, 0), Ipv4Addr::new(239, 69, 23, 1));
-        assert_eq!(auto_dest(ip, 2), Ipv4Addr::new(239, 69, 23, 3));
-        let mut s = TxStreamConfig::default();
-        assert_eq!(resolve_dest(&s, 1, ip), Ipv4Addr::new(239, 69, 23, 2));
-        s.dest = "10.1.2.3".into();
-        assert_eq!(resolve_dest(&s, 1, ip), Ipv4Addr::new(10, 1, 2, 3));
-        let c = Config::initial("h");
+        let mut c = Config::initial("h");
+        assert_eq!(c.resolved_tx_dests(ip), vec![Ipv4Addr::new(239, 69, 23, 1)]);
+        // Resolving does not change the config; assigning does.
+        assert_eq!(c.tx_streams[0].dest, "");
+        assert!(c.assign_auto_dests(ip).unwrap());
+        assert_eq!(c.tx_streams[0].dest, "239.69.23.1");
+        assert!(!c.assign_auto_dests(ip).unwrap());
         assert_eq!(c.next_stream_id("tx"), "tx-2");
         assert_eq!(c.next_stream_id("rx"), "rx-1");
+    }
+
+    fn tx(id: &str, dest: &str) -> TxStreamConfig {
+        TxStreamConfig {
+            id: id.into(),
+            name: id.into(),
+            dest: dest.into(),
+            ..TxStreamConfig::default()
+        }
+    }
+
+    #[test]
+    fn auto_dests_are_resolved_once_and_stay_stable() {
+        // SPEC 7: the lowest unused 239.69.{o4}.n, saved in the config, so
+        // deleting another stream never moves an address.
+        let ip = Ipv4Addr::new(10, 0, 0, 23);
+        let mut c = Config {
+            tx_streams: vec![tx("tx-1", ""), tx("tx-2", "")],
+            ..Config::default()
+        };
+        assert!(c.assign_auto_dests(ip).unwrap());
+        assert_eq!(c.tx_streams[0].dest, "239.69.23.1");
+        assert_eq!(c.tx_streams[1].dest, "239.69.23.2");
+        c.validate().unwrap();
+        // Delete tx-1: tx-2 keeps its address.
+        c.tx_streams.remove(0);
+        assert!(!c.assign_auto_dests(ip).unwrap());
+        assert_eq!(c.tx_streams[0].dest, "239.69.23.2");
+        assert_eq!(c.resolved_tx_dests(ip), vec![Ipv4Addr::new(239, 69, 23, 2)]);
+        // A new automatic stream takes the lowest free value (the freed .1).
+        c.tx_streams.push(tx("tx-3", ""));
+        c.assign_auto_dests(ip).unwrap();
+        assert_eq!(c.tx_streams[1].dest, "239.69.23.1");
+        // Manual destinations are skipped by the automatic choice.
+        let mut c = Config {
+            tx_streams: vec![
+                tx("a", "239.69.23.1"),
+                tx("b", ""),
+                tx("c", "239.69.23.3"),
+                tx("d", ""),
+            ],
+            ..Config::default()
+        };
+        c.assign_auto_dests(ip).unwrap();
+        let d: Vec<_> = c.tx_streams.iter().map(|s| s.dest.as_str()).collect();
+        assert_eq!(
+            d,
+            ["239.69.23.1", "239.69.23.2", "239.69.23.3", "239.69.23.4"]
+        );
+        c.validate().unwrap();
+        // Exhausted range: an error, never .255 or a duplicate.
+        let mut c = Config {
+            tx_streams: (1..=254)
+                .map(|n| tx(&format!("s{n}"), &format!("239.69.23.{n}")))
+                .collect(),
+            ..Config::default()
+        };
+        c.tx_streams.push(tx("x", ""));
+        assert!(c
+            .assign_auto_dests(ip)
+            .unwrap_err()
+            .to_string()
+            .contains("no free"));
+    }
+
+    #[test]
+    fn duplicate_and_reserved_destinations() {
+        let mut c = Config {
+            tx_streams: vec![tx("a", "239.69.23.2"), tx("b", "239.69.23.2")],
+            ..Config::default()
+        };
+        assert!(c
+            .validate()
+            .unwrap_err()
+            .to_string()
+            .contains("already sends"));
+        c.tx_streams[1].port = 5006;
+        c.validate().unwrap();
+        for bad in [
+            "239.255.255.255",
+            "224.2.127.254",
+            "224.0.1.129",
+            "224.0.0.251",
+            "240.1.2.3",
+        ] {
+            c.tx_streams[1].dest = bad.into();
+            assert!(c.validate().is_err(), "{bad} accepted");
+        }
+        c.tx_streams[1].dest = "239.69.23.9".into();
+        for port in [319, 320, 9875] {
+            c.tx_streams[1].port = port;
+            assert!(c.validate().unwrap_err().to_string().contains("reserved"));
+        }
+        // Unicast destinations (including loopback, for local tests) are fine.
+        c.tx_streams[1].port = 5004;
+        c.tx_streams[1].dest = "127.0.0.1".into();
+        c.validate().unwrap();
+        // Receive streams on PTP/SAP ports or groups are rejected.
+        let mut r = rx("r1", 1);
+        r.sdp = SDP.replace("m=audio 5004", "m=audio 9875");
+        c.rx_streams.push(r);
+        assert!(c.validate().unwrap_err().to_string().contains("reserved"));
+        c.rx_streams[0].sdp = SDP.replace("239.69.1.1/16", "239.255.255.255/16");
+        assert!(c.validate().is_err());
+    }
+
+    #[test]
+    fn names() {
+        let mut c = Config::initial("h");
+        c.tx_streams[0].name = "é".repeat(MAX_NAME_CHARS);
+        c.validate().unwrap();
+        c.tx_streams[0].name.push('é');
+        assert!(c.validate().unwrap_err().to_string().contains("characters"));
+        assert_eq!(
+            name_from_sdp(&"é".repeat(200)).chars().count(),
+            MAX_NAME_CHARS
+        );
+        assert_eq!(name_from_sdp("  a\tb\u{7}c "), "a b c");
+        // Blank tx names are rejected for API changes, but load still works.
+        let old = Config::initial("h");
+        let mut c = old.clone();
+        c.tx_streams[0].name = "  ".into();
+        c.validate().unwrap();
+        assert!(c
+            .validate_changes(&old)
+            .unwrap_err()
+            .to_string()
+            .contains("empty"));
+        assert!(c.validate_changes(&c.clone()).is_ok());
+    }
+
+    #[test]
+    fn api_bind_is_127_0_0_1_only() {
+        assert!(parse_api_bind("127.0.0.1:47815").is_ok());
+        assert!(parse_api_bind("127.0.0.2:47815").is_err());
+        assert!(parse_api_bind("0.0.0.0:47800").is_err());
     }
 
     #[test]
@@ -656,11 +938,11 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ea-cfg-test-{}", std::process::id()));
         let path = dir.join("sub").join("config.json");
         let _ = fs::remove_dir_all(&dir);
-        let (c, created) = load_or_create(&path, "box").unwrap();
-        assert!(created);
+        let (c, outcome) = load_or_create(&path, "box").unwrap();
+        assert_eq!(outcome, LoadOutcome::Created);
         assert_eq!(c.tx_streams[0].name, "box 1-8");
-        let (c2, created2) = load_or_create(&path, "other").unwrap();
-        assert!(!created2);
+        let (c2, outcome) = load_or_create(&path, "other").unwrap();
+        assert_eq!(outcome, LoadOutcome::Loaded);
         assert_eq!(c, c2);
         let mut c3 = c2.clone();
         c3.rx_latency_ms = 7.5;
@@ -673,10 +955,22 @@ mod tests {
             .map(|e| e.unwrap().file_name())
             .collect();
         assert_eq!(names.len(), 1);
-        // An invalid file is reported, not overwritten.
-        fs::write(&path, "{ broken").unwrap();
-        assert!(load_or_create(&path, "x").is_err());
-        assert_eq!(fs::read_to_string(&path).unwrap(), "{ broken");
+        // An invalid file is moved aside (never deleted) and replaced by
+        // the defaults, so the engine and its API still start.
+        for bad in ["{ broken", "", "{\"version\": 1, \"rx_latency_ms\": 0}"] {
+            fs::write(&path, bad).unwrap();
+            let (c5, outcome) = load_or_create(&path, "x").unwrap();
+            let LoadOutcome::Replaced { error, moved_to } = outcome else {
+                panic!("not replaced: {bad:?}");
+            };
+            assert!(!error.is_empty());
+            assert_eq!(fs::read_to_string(&moved_to).unwrap(), bad);
+            assert_eq!(c5, Config::initial("x"));
+            let (c6, outcome) = load_or_create(&path, "y").unwrap();
+            assert_eq!(outcome, LoadOutcome::Loaded);
+            assert_eq!(c6, c5);
+            fs::remove_file(&moved_to).unwrap();
+        }
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -216,6 +216,16 @@ fn route(engine: &Engine, req: &ApiRequest, port: u16) -> Result<ApiResponse, Ap
     }
 }
 
+/// A transmit stream as currently configured (after an applied change).
+fn saved_tx(engine: &Engine, id: &str) -> Result<TxStreamConfig, ApiError> {
+    engine
+        .config()
+        .tx_streams
+        .into_iter()
+        .find(|s| s.id == id)
+        .ok_or_else(|| ApiError::internal(format!("tx stream {id:?} vanished")))
+}
+
 fn find_tx(cfg: &mut Config, id: &str) -> Result<usize, ApiError> {
     cfg.tx_streams
         .iter()
@@ -270,7 +280,7 @@ fn api_v1(
         ("POST", ["tx"]) => {
             let b: TxCreate = parse_body(&req.body)?;
             let hostname = engine.info.hostname.clone();
-            let created = engine.mutate_config(|cfg| {
+            let id = engine.mutate_config(|cfg| {
                 let id = cfg.next_stream_id("tx");
                 let last = b.first_channel.saturating_add(b.channels).saturating_sub(1);
                 let s = TxStreamConfig {
@@ -284,15 +294,18 @@ fn api_v1(
                     dest: b.dest.unwrap_or_default(),
                     port: b.port.unwrap_or(crate::config::DEFAULT_RTP_PORT),
                 };
-                cfg.tx_streams.push(s.clone());
-                Ok(s)
+                let id = s.id.clone();
+                cfg.tx_streams.push(s);
+                Ok(id)
             })?;
+            // As applied and saved (with the automatic destination filled in).
+            let created = saved_tx(engine, &id)?;
             Ok(ApiResponse::json(201, &tx_json(engine, &created)))
         }
         ("PATCH", ["tx", sid]) => {
             let sid = id(sid)?;
             let b: TxPatch = parse_body(&req.body)?;
-            let updated = engine.mutate_config(|cfg| {
+            engine.mutate_config(|cfg| {
                 let i = find_tx(cfg, &sid)?;
                 let s = &mut cfg.tx_streams[i];
                 if let Some(v) = b.name {
@@ -313,8 +326,9 @@ fn api_v1(
                 if let Some(v) = b.port {
                     s.port = v;
                 }
-                Ok(s.clone())
+                Ok(())
             })?;
+            let updated = saved_tx(engine, &sid)?;
             Ok(ApiResponse::json(200, &tx_json(engine, &updated)))
         }
         ("DELETE", ["tx", sid]) => {
@@ -341,7 +355,11 @@ fn api_v1(
             let created = engine.mutate_config(|cfg| {
                 let s = RxStreamConfig {
                     id: cfg.next_stream_id("rx"),
-                    name: b.name.unwrap_or(parsed.name.clone()),
+                    // A long or odd s= name is shortened, never a reason
+                    // to refuse the stream.
+                    name: b
+                        .name
+                        .unwrap_or_else(|| crate::config::name_from_sdp(&parsed.name)),
                     enabled: b.enabled.unwrap_or(true),
                     first_channel: b.first_channel,
                     sdp,
@@ -444,12 +462,22 @@ pub fn bind(addr: SocketAddr) -> Result<Server, String> {
     Server::http(addr).map_err(|e| format!("cannot bind API on {addr}: {e}"))
 }
 
+/// How often streams whose sockets failed are retried.
+const RETRY_FAILED_NS: u64 = 5_000_000_000;
+
 /// The API thread: serves requests until shutdown; also frees retired
-/// stream tables (RCU reclamation) between requests.
+/// stream tables (RCU reclamation) between requests and retries streams
+/// whose sockets could not be created.
 pub fn run(server: Server, port: u16, engine: Arc<Engine>) {
     use std::sync::atomic::Ordering;
+    let mut next_retry = ea_core::hostclock::host_ns() + RETRY_FAILED_NS;
     while !engine.shutdown.load(Ordering::Relaxed) {
         engine.reclaim();
+        let now = ea_core::hostclock::host_ns();
+        if now >= next_retry {
+            engine.retry_failed_streams();
+            next_retry = now + RETRY_FAILED_NS;
+        }
         let mut req = match server.recv_timeout(Duration::from_millis(100)) {
             Ok(Some(r)) => r,
             Ok(None) => continue,

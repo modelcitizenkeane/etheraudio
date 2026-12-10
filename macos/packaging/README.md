@@ -63,11 +63,59 @@ NOTARY_PROFILE=etheraudio-notary \
 macos/packaging/build.sh
 ```
 
-Ad-hoc builds install fine on the machine that built them. On other Macs
-Gatekeeper blocks an unsigned installer.
+Ad-hoc builds install fine on the machine that built them. For other Macs,
+see "Installing on other Macs" below. `build.sh` prints a short reminder whenever the pkg is
+not notarized.
 
 Partial rebuilds: `--skip-engine`, `--skip-driver`, `--skip-app` reuse the
 previous outputs.
+
+`tests/test-gatekeeper-note.sh` checks the not-notarized reminder that
+`build.sh` prints (bash only, runs on any OS).
+
+## Installing on other Macs (pkg not notarized)
+
+Gatekeeper blocks any pkg that is not notarized (unsigned, or signed with a
+Developer ID Installer identity but not notarized) when it carries the
+quarantine flag. AirDrop, web browsers and mail add that flag. Double-clicking
+it then shows "EtherAudio-0.0.1.pkg" Not Opened with only Done and Move to
+Trash. Since macOS 15 (Sequoia), Control-click > Open no longer bypasses
+this. Use one of these, as an administrator on the target Mac:
+
+1. **Command line (simplest):** in Terminal, in the folder with the pkg:
+
+   ```sh
+   sudo installer -pkg EtherAudio-0.0.1.pkg -target /
+   ```
+
+   The `installer` tool installs without the Gatekeeper prompt.
+
+2. **Remove the quarantine flag, then double-click:**
+
+   ```sh
+   xattr -d com.apple.quarantine EtherAudio-0.0.1.pkg
+   ```
+
+   ("No such xattr" means the file was not quarantined; just open it.)
+
+3. **System Settings:** double-click the pkg and click Done in the "Not
+   Opened" dialog. Then open System Settings > Privacy & Security, scroll to
+   the Security section, click **Open Anyway** next to the message about
+   EtherAudio-0.0.1.pkg and authenticate. The button appears only after a
+   blocked attempt and only for a limited time; if it is gone, double-click
+   the pkg again.
+
+4. **Copy it by USB stick** (Finder copy from the stick): this normally adds
+   no quarantine flag, so the pkg opens with a double-click. Check with
+   `xattr -l EtherAudio-0.0.1.pkg` if in doubt.
+
+Files installed by the pkg are not quarantined, so the ad-hoc signed app and
+engine then run. Whether coreaudiod loads an ad-hoc signed HAL plug-in on
+every macOS version has not been verified yet; if the EtherAudio device does
+not appear in Audio MIDI Setup after installing, check
+`log stream --predicate 'process == "coreaudiod"'` for code signing errors.
+A Developer ID signed and notarized build (see the example above) avoids all
+of this.
 
 ## Developer install (no pkg)
 
@@ -96,7 +144,9 @@ sudo "/Library/Application Support/EtherAudio/uninstall.sh" --purge    # removes
 
 The script unloads the daemon, quits the app, deletes the installed files,
 runs `pkgutil --forget` for every `church.thebarn.etheraudio.*` receipt and
-restarts coreaudiod.
+restarts coreaudiod. The app's "Open at Login" entry is a per-user login
+item that root cannot remove; with the app gone it does nothing, and it can be
+removed under System Settings > General > Login Items.
 
 ## Troubleshooting
 

@@ -4,10 +4,13 @@
 
 //! SAP announcements and stream discovery (SPEC 5).
 //!
-//! - [`Discovery`] is the table of discovered streams, keyed by origin IP
-//!   and SDP session id (so a changed stream, whose SAP message id hash
-//!   changes with its session version, replaces its old entry), with
-//!   deletion by (origin, msg id hash) and expiry after 120 s.
+//! - [`Discovery`] is the table of discovered streams, keyed by the SDP
+//!   session identity: `o=` username, session id and origin address (so a
+//!   changed stream, whose SAP message id hash changes with its session
+//!   version, replaces its old entry), with deletion by (SAP origin, msg id
+//!   hash) or by identity for the same or a newer version, and expiry after
+//!   120 s. The table is capped ([`MAX_DISCOVERED`] entries, SDPs up to
+//!   [`MAX_SDP_LEN`] bytes) so a flood from the LAN cannot exhaust memory.
 //! - [`Announcer`] tracks what we announced and decides what to send.
 //! - [`run`] is the SAP thread: it listens on 239.255.255.255:9875 and
 //!   announces our transmit streams every 30 s, immediately on creation or
@@ -27,6 +30,17 @@ use socket2::{SockAddr, Socket};
 use crate::net;
 
 const NS: u64 = 1_000_000_000;
+/// Most remote streams kept in the discovery table; further new sessions
+/// are dropped (and counted) until entries expire.
+pub const MAX_DISCOVERED: usize = 512;
+/// Largest SDP accepted from the network (bytes).
+pub const MAX_SDP_LEN: usize = 4096;
+/// At most this many datagrams are read per loop iteration, so a flood
+/// cannot starve our own announcements, expiry or shutdown.
+pub const MAX_DATAGRAMS_PER_POLL: usize = 64;
+
+/// SDP session identity: `o=` username, session id text, origin address.
+pub type SessionKey = (String, String, Ipv4Addr);
 
 /// One discovered stream, as served by `/api/v1/discovered`.
 #[derive(Clone, Debug, PartialEq)]
@@ -77,9 +91,24 @@ impl Discovered {
     }
 }
 
-/// Discovery id for a stream: `{origin_ip}-{session_id}`.
-pub fn discovered_id(origin: Ipv4Addr, session_id: u64) -> String {
-    format!("{origin}-{session_id}")
+/// Discovery id for a session (URL-safe, unique per [`SessionKey`]):
+/// `{origin_ip}-{session_id}` for the usual `o=- <digits>` origin, else
+/// `{origin_ip}-h{hash}` with a 64-bit hash of username and session id.
+pub fn discovered_id(key: &SessionKey) -> String {
+    let (user, session, origin) = key;
+    let plain = user == "-"
+        && !session.is_empty()
+        && session.len() <= 20
+        && session.bytes().all(|b| b.is_ascii_digit());
+    if plain {
+        return format!("{origin}-{session}");
+    }
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in user.bytes().chain([0u8]).chain(session.bytes()) {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    format!("{origin}-h{h:016x}")
 }
 
 /// The discovered-streams table.
@@ -91,8 +120,10 @@ pub struct Discovery {
 #[derive(Default)]
 struct DiscoveryInner {
     entries: BTreeMap<String, Discovered>,
-    /// (origin ip, session id) of our own transmit streams.
-    local_keys: HashSet<(Ipv4Addr, u64)>,
+    /// Session identities of our own transmit streams.
+    local_keys: HashSet<SessionKey>,
+    /// New remote sessions dropped because the table was full.
+    dropped: u64,
 }
 
 impl Discovery {
@@ -101,19 +132,30 @@ impl Discovery {
     }
 
     /// Handles one received SAP datagram. Returns false if it was not a
-    /// usable SDP announcement or deletion.
+    /// usable SDP announcement or deletion (or was dropped).
     pub fn handle_datagram(&self, data: &[u8], now_host_ns: u64) -> bool {
         let Ok(pkt) = sap::decode(data) else {
             return false;
         };
         let Ok(text) = pkt.sdp() else { return false };
+        if text.len() > MAX_SDP_LEN {
+            return false;
+        }
         let mut inner = self.lock();
         if pkt.deletion {
+            // RFC 2974 identifies the deleted announcement by (origin, msg id
+            // hash). A deletion of an older version (lower o= version) must
+            // not remove the newer announcement that replaced it.
+            // Our own entries are managed by the Announcer only.
             let parsed = SdpStream::parse(text).ok();
             inner.entries.retain(|_, e| {
+                if e.local {
+                    return true;
+                }
                 let by_hash = e.sap_origin == pkt.origin && e.msg_id_hash == pkt.msg_id_hash;
                 let by_session = parsed.as_ref().is_some_and(|p| {
-                    p.origin_ip == e.stream.origin_ip && p.session_id == e.stream.session_id
+                    p.session_identity() == e.stream.session_identity()
+                        && p.session_version >= e.stream.session_version
                 });
                 !(by_hash || by_session)
             });
@@ -125,10 +167,20 @@ impl Discovery {
         if stream.raw.is_empty() {
             stream.raw = text.to_string();
         }
-        let local = inner
-            .local_keys
-            .contains(&(stream.origin_ip, stream.session_id));
-        let id = discovered_id(stream.origin_ip, stream.session_id);
+        let key = stream.session_identity();
+        if inner.local_keys.contains(&key) {
+            // Our own announcement looped back (or another sender claiming
+            // our identity): the Announcer already keeps that entry.
+            return true;
+        }
+        let id = discovered_id(&key);
+        if !inner.entries.contains_key(&id) {
+            let remote = inner.entries.values().filter(|e| !e.local).count();
+            if remote >= MAX_DISCOVERED {
+                inner.dropped += 1;
+                return false;
+            }
+        }
         inner.entries.insert(
             id.clone(),
             Discovered {
@@ -136,11 +188,16 @@ impl Discovery {
                 stream,
                 msg_id_hash: pkt.msg_id_hash,
                 sap_origin: pkt.origin,
-                local,
+                local: false,
                 last_seen_host_ns: now_host_ns,
             },
         );
         true
+    }
+
+    /// New remote sessions dropped so far because the table was full.
+    pub fn dropped(&self) -> u64 {
+        self.lock().dropped
     }
 
     /// Records one of our own announcements directly (so local streams are
@@ -153,10 +210,9 @@ impl Discovery {
         now_host_ns: u64,
     ) {
         let mut inner = self.lock();
-        inner
-            .local_keys
-            .insert((stream.origin_ip, stream.session_id));
-        let id = discovered_id(stream.origin_ip, stream.session_id);
+        let key = stream.session_identity();
+        let id = discovered_id(&key);
+        inner.local_keys.insert(key);
         inner.entries.insert(
             id.clone(),
             Discovered {
@@ -171,10 +227,10 @@ impl Discovery {
     }
 
     /// Removes one of our own streams (after its deletion was sent).
-    pub fn remove_local(&self, origin: Ipv4Addr, session_id: u64) {
+    pub fn remove_local(&self, key: &SessionKey) {
         let mut inner = self.lock();
-        inner.local_keys.remove(&(origin, session_id));
-        inner.entries.remove(&discovered_id(origin, session_id));
+        inner.local_keys.remove(key);
+        inner.entries.remove(&discovered_id(key));
     }
 
     /// Drops entries not refreshed for 120 s.
@@ -253,7 +309,7 @@ impl Announcer {
         for id in removed {
             if let Some(a) = self.announced.remove(&id) {
                 out.push(self.deletion(&a));
-                discovery.remove_local(a.sdp.origin_ip, a.sdp.session_id);
+                discovery.remove_local(&a.sdp.session_identity());
             }
         }
         for w in wanted {
@@ -271,7 +327,7 @@ impl Announcer {
             if changed {
                 let old = self.announced.remove(&w.stream_id).expect("present");
                 out.push(self.deletion(&old));
-                discovery.remove_local(old.sdp.origin_ip, old.sdp.session_id);
+                discovery.remove_local(&old.sdp.session_identity());
             }
             let hash = sap::msg_id_hash_for_sdp(&text);
             out.push(SapSend {
@@ -299,7 +355,7 @@ impl Announcer {
         let all: Vec<Announced> = self.announced.drain().map(|(_, a)| a).collect();
         all.iter()
             .map(|a| {
-                discovery.remove_local(a.sdp.origin_ip, a.sdp.session_id);
+                discovery.remove_local(&a.sdp.session_identity());
                 self.deletion(a)
             })
             .collect()
@@ -358,7 +414,12 @@ pub fn run(
                 // SAFETY: one initialised pollfd.
                 let n = unsafe { libc::poll(&mut pfd, 1, 100) };
                 if n > 0 {
-                    while let Ok(info) = net::recv_with_info(sock.as_raw_fd(), &mut buf) {
+                    // Bounded: under a flood the loop still returns to the
+                    // announcer, expiry and the shutdown check.
+                    for _ in 0..MAX_DATAGRAMS_PER_POLL {
+                        let Ok(info) = net::recv_with_info(sock.as_raw_fd(), &mut buf) else {
+                            break;
+                        };
                         discovery.handle_datagram(&buf[..info.len], ea_core::hostclock::host_ns());
                     }
                 }
@@ -485,5 +546,157 @@ mod tests {
         assert!(d.list().is_empty());
         // Garbage is rejected.
         assert!(!d.handle_datagram(b"\x00\x01", 1));
+    }
+
+    fn announce_text(text: &str, sap_origin: [u8; 4], deletion: bool) -> Vec<u8> {
+        sap::encode(
+            deletion,
+            sap::msg_id_hash_for_sdp(text),
+            Ipv4Addr::from(sap_origin),
+            text,
+        )
+    }
+
+    fn raw_sdp(user: &str, sid: &str, ver: u64, name: &str) -> String {
+        format!(
+            "v=0\r\no={user} {sid} {ver} IN IP4 10.7.7.7\r\ns={name}\r\nc=IN IP4 239.7.7.7/16\r\nt=0 0\r\nm=audio 5004 RTP/AVP 97\r\na=rtpmap:97 L24/48000/2\r\n"
+        )
+    }
+
+    #[test]
+    fn entries_are_replaced_by_origin_identity() {
+        // SPEC 5: an announcement whose o= username, session id and origin
+        // address match an existing entry replaces it.
+        let d = Discovery::default();
+        let o = [10, 7, 7, 7];
+        let v1 = raw_sdp("-", "5", 1, "Main");
+        let v2 = raw_sdp("-", "5", 2, "Main renamed");
+        assert!(d.handle_datagram(&announce_text(&v1, o, false), NS));
+        assert!(d.handle_datagram(&announce_text(&v2, o, false), 2 * NS));
+        let l = d.list();
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0].id, "10.7.7.7-5");
+        assert_eq!(l[0].stream.name, "Main renamed");
+        assert_eq!(l[0].msg_id_hash, sap::msg_id_hash_for_sdp(&v2));
+        // Same session id but another username, or ids too big for u64:
+        // distinct sessions, each with its own id.
+        let texts = [
+            raw_sdp("-", "99999999999999999999", 1, "Stage L/R"),
+            raw_sdp("-", "99999999999999999998", 1, "Choir"),
+            raw_sdp("alice", "7", 1, "Band A"),
+            raw_sdp("bob", "7", 1, "Band B"),
+        ];
+        for t in &texts {
+            assert!(d.handle_datagram(&announce_text(t, o, false), 3 * NS));
+        }
+        let l = d.list();
+        assert_eq!(l.len(), 5);
+        let ids: HashSet<&str> = l.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids.len(), 5);
+        for e in &l {
+            assert!(
+                e.id.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-'),
+                "{}",
+                e.id
+            );
+        }
+        // Each id leads back to its own stream.
+        for (t, name) in texts.iter().zip(["Stage L/R", "Choir", "Band A", "Band B"]) {
+            let key = SdpStream::parse(t).unwrap().session_identity();
+            assert_eq!(d.get(&discovered_id(&key)).unwrap().stream.name, name);
+        }
+        // A deletion of one of them leaves the others.
+        assert!(d.handle_datagram(&announce_text(&texts[2], o, true), 4 * NS));
+        assert_eq!(d.list().len(), 4);
+        assert!(d.list().iter().any(|e| e.stream.name == "Band B"));
+    }
+
+    #[test]
+    fn deletion_of_older_version_keeps_newer_announcement() {
+        let d = Discovery::default();
+        let o = [10, 7, 7, 7];
+        let v1 = raw_sdp("-", "5", 1, "Main");
+        let v2 = raw_sdp("-", "5", 2, "Main");
+        assert!(d.handle_datagram(&announce_text(&v1, o, false), NS));
+        assert!(d.handle_datagram(&announce_text(&v2, o, false), 2 * NS));
+        // RFC 2974: announce N+1, then delete N.
+        assert!(d.handle_datagram(&announce_text(&v1, o, true), 3 * NS));
+        let l = d.list();
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0].stream.session_version, 2);
+        // Deleting the current version (by hash, or a newer version by
+        // identity) removes it.
+        assert!(d.handle_datagram(&announce_text(&v2, o, true), 4 * NS));
+        assert!(d.list().is_empty());
+        assert!(d.handle_datagram(&announce_text(&v1, o, false), 5 * NS));
+        let v3 = raw_sdp("-", "5", 3, "Main");
+        assert!(d.handle_datagram(&announce_text(&v3, [10, 0, 0, 1], true), 6 * NS));
+        assert!(d.list().is_empty());
+    }
+
+    #[test]
+    fn our_update_sequence_keeps_the_new_local_entry() {
+        // Announcer::poll deletes the old version, then announces the new
+        // one; when our own multicast comes back, the deletion (older
+        // version) must not remove the new entry.
+        let d = Discovery::default();
+        let origin = Ipv4Addr::new(10, 0, 0, 5);
+        let mut a = Announcer::new(origin);
+        a.poll(&[la("tx-1", stream("A", 11, 1, [10, 0, 0, 5]))], 0, &d);
+        let out = a.poll(&[la("tx-1", stream("A2", 11, 2, [10, 0, 0, 5]))], NS, &d);
+        assert_eq!(out.len(), 2);
+        for o in &out {
+            d.handle_datagram(&o.bytes, NS);
+        }
+        let l = d.list();
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0].stream.name, "A2");
+        assert!(l[0].local);
+    }
+
+    #[test]
+    fn foreign_packets_never_touch_local_entries() {
+        // Two engines on one host (tests on loopback) share origin address
+        // and stream ids; the other one's announcements and deletions must
+        // not replace or remove our own entry.
+        let d = Discovery::default();
+        let origin = Ipv4Addr::new(127, 0, 0, 1);
+        let mut a = Announcer::new(origin);
+        a.poll(&[la("tx-1", stream("Ours", 11, 5, [127, 0, 0, 1]))], 0, &d);
+        let theirs = stream("Theirs", 11, 9, [127, 0, 0, 1]).generate();
+        assert!(d.handle_datagram(&announce_text(&theirs, [127, 0, 0, 1], false), NS));
+        assert!(d.handle_datagram(&announce_text(&theirs, [127, 0, 0, 1], true), NS));
+        let l = d.list();
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0].stream.name, "Ours");
+        assert!(l[0].local);
+    }
+
+    #[test]
+    fn flood_is_bounded() {
+        let d = Discovery::default();
+        let o = [10, 9, 9, 9];
+        for i in 0..(MAX_DISCOVERED + 100) {
+            let t = raw_sdp("-", &i.to_string(), 1, "x");
+            d.handle_datagram(&announce_text(&t, o, false), NS);
+        }
+        assert_eq!(d.list().len(), MAX_DISCOVERED);
+        assert_eq!(d.dropped(), 100);
+        // Known sessions are still refreshed, and our own are always listed.
+        let t0 = raw_sdp("-", "0", 2, "refreshed");
+        assert!(d.handle_datagram(&announce_text(&t0, o, false), 2 * NS));
+        assert_eq!(d.get("10.7.7.7-0").unwrap().stream.name, "refreshed");
+        let mut a = Announcer::new(Ipv4Addr::new(10, 0, 0, 5));
+        a.poll(&[la("tx-1", stream("Ours", 11, 1, [10, 0, 0, 5]))], 0, &d);
+        assert_eq!(d.list().len(), MAX_DISCOVERED + 1);
+        // Oversized SDPs are refused.
+        let big = raw_sdp("-", "999999", 1, &"n".repeat(MAX_SDP_LEN));
+        assert!(!d.handle_datagram(&announce_text(&big, [10, 1, 1, 1], false), NS));
+        // After expiry there is room again.
+        d.expire(NS + SAP_EXPIRY_S * NS + 1);
+        assert_eq!(d.list().len(), 1);
+        let t = raw_sdp("-", "100000", 1, "new");
+        assert!(d.handle_datagram(&announce_text(&t, o, false), 200 * NS));
     }
 }

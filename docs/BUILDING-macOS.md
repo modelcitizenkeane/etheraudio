@@ -201,8 +201,14 @@ Engine logs are in `/Library/Logs/EtherAudio/etheraudiod.log`.
      `MachServices` key does not contain `church.thebarn.etheraudio.engine.shm`.
    - `no reply from engine`: the engine is hung or still starting. Check its
      log.
-   - `engine not ready or version mismatch`: the engine and the driver are
-     from different builds. Reinstall both.
+   - `engine not ready`: the engine answered before it finished setting up
+     its shared memory. The driver retries every second; if it persists,
+     check the engine log.
+   - `engine protocol version mismatch`: the engine and the driver are from
+     different builds. Reinstall both.
+   - `malformed reply`: the engine's reply broke the protocol (for example
+     an error status with a memory entry attached). Reinstall both from the
+     same build.
    - A sandbox denial (`deny(1) mach-lookup church.thebarn.etheraudio.engine.shm`)
      means the driver's Info.plist lacks `AudioServerPlugIn_MachServices`.
      Rebuild from this tree.

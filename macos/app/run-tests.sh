@@ -28,6 +28,7 @@ echo "==> Compiling app unit tests"
     "$APP_DIR/Sources/StatusModels.swift" \
     "$APP_DIR/Sources/StatusPresenter.swift" \
     "$APP_DIR/Sources/StatusClient.swift" \
+    "$APP_DIR/Sources/LoginItemPolicy.swift" \
     "$APP_DIR/Tests/main.swift"
 
 echo "==> Running app unit tests"

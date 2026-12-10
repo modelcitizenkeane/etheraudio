@@ -21,8 +21,11 @@ is closed.
 
 - Adds a status item with the `waveform` SF Symbol (template image, so it
   follows light/dark menu bars). The icon changes to
-  `exclamationmark.triangle` when the engine is unreachable, stopped, or the
-  driver is not connected.
+  `exclamationmark.triangle` when the engine is unreachable or stopped. A
+  driver without IO is not a warning: the driver only refreshes its
+  heartbeat while an app plays or records through the EtherAudio device, so
+  the status API reports `driver.connected = false` whenever no app uses it,
+  which is the normal idle state. The menu then shows "Driver: not in use".
 - Polls `GET http://127.0.0.1:47800/api/v1/status` every 2 s (and again when
   the menu opens). Requests run on a background URLSession queue; the menu is
   updated on the main thread with the finished result, so it never blocks.
@@ -36,6 +39,7 @@ is closed.
   - **Open in Browser**: the same UI in the default browser.
   - **Open Audio MIDI Setup**
   - **View Log**: `/Library/Logs/EtherAudio/etheraudiod.log` in Console.
+  - **Open at Login** (check mark): see below.
   - **Quit EtherAudio**
 - `Info.plist` sets `NSAppTransportSecurity` → `NSAllowsLocalNetworking`, so
   plain HTTP to 127.0.0.1 is allowed.
@@ -110,7 +114,19 @@ The AppKit/WebKit files need macOS to compile.
   defaults, and `engine_state` is accepted as a number (0 stopped, 1 running
   free-run, 2 running PTP-locked) or a string.
 - The app keeps no state of its own except the routing window frame (user
-  defaults, key `NSWindow Frame EtherAudioRoutingWindow`).
-- Launch at login is not configured by the app in 0.0.1. The installer
-  launches it once after installation; add it under System Settings →
-  General → Login Items to start it at login.
+  defaults, key `NSWindow Frame EtherAudioRoutingWindow`) and the Open at
+  Login flag below.
+- Open at Login: on its first launch from `/Applications/EtherAudio.app`
+  (the installer launches it once for the logged-in user) the app registers
+  itself as a login item with `SMAppService.mainApp` (ServiceManagement,
+  macOS 13+), so the menu bar icon comes back after a reboot or logout. It
+  records this in user defaults (key `LoginItemDefaultApplied`) and never
+  registers again on its own, so turning **Open at Login** off in the menu,
+  or turning EtherAudio off in System Settings → General → Login Items,
+  sticks. If macOS needs approval, the menu item shows a dash and opens
+  that Login Items page. Copies run from a build directory never register
+  themselves. Login items are per user: other accounts on the Mac get one
+  the first time they open the app themselves.
+- `uninstall.sh` runs as root and cannot remove a user's login item, but
+  once the app is deleted the entry has nothing to launch and does nothing;
+  it can be removed under System Settings → General → Login Items.

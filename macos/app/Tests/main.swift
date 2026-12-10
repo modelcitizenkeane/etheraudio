@@ -282,16 +282,45 @@ test("present online, leader, driver idle") {
     checkEqual(p.lines[4], "Streams: 1 of 1 sending · 0 of 0 receiving")
 }
 
-test("present online, driver missing is degraded") {
+test("present online, driver idle without heartbeat is not degraded") {
+    // Regression (APP-1): the driver only writes its heartbeat during IO, so
+    // a healthy idle system reports driver {connected:false, io_running:false}.
+    // That must not turn the menu bar icon into a warning.
+    let json = fullStatusJSON.replacingOccurrences(
+        of: "\"driver\": { \"connected\": true, \"io_running\": true }",
+        with: "\"driver\": { \"connected\": false, \"io_running\": false }")
+    check(json != fullStatusJSON, "fixture replacement must apply")
+    let s = try decode(json)
+    checkEqual(s.engineState, .ptpLocked)
+    checkEqual(s.driver, DriverStatus(connected: false, ioRunning: false))
+    let p = StatusPresenter.present(.online(s, at: Date()))
+    checkEqual(p.health, .ok)
+    checkEqual(p.symbolName, "waveform")
+    checkEqual(p.tooltip, "EtherAudio: running")
+    checkEqual(p.lines[2], "Driver: not in use")
+}
+
+test("present online, free-run with driver missing is ok") {
     var s = try decode(fullStatusJSON)
     s.driver = DriverStatus()
+    s.engineState = .freeRun
     s.clock.role = "freerun"
     s.clock.locked = false
     let p = StatusPresenter.present(.online(s, at: Date()))
+    checkEqual(p.health, .ok)
+    checkEqual(p.symbolName, "waveform")
+    checkEqual(p.lines[1], "Clock: free-running (no PTP leader)")
+    checkEqual(p.lines[2], "Driver: not in use")
+}
+
+test("present stopped engine with idle driver is degraded") {
+    var s = try decode(fullStatusJSON)
+    s.engineState = .stopped
+    s.driver = DriverStatus()
+    let p = StatusPresenter.present(.online(s, at: Date()))
     checkEqual(p.health, .degraded)
     checkEqual(p.symbolName, "exclamationmark.triangle")
-    checkEqual(p.lines[1], "Clock: free-running (no PTP leader)")
-    checkEqual(p.lines[2], "Driver: not connected")
+    checkEqual(p.tooltip, "EtherAudio: needs attention")
 }
 
 test("present follower acquiring lock") {
@@ -349,6 +378,59 @@ test("nanosecond formatting") {
     checkEqual(StatusPresenter.formatNanoseconds(1_500), "1.5 µs")
     checkEqual(StatusPresenter.formatNanoseconds(-2_500_000), "-2.50 ms")
     checkEqual(StatusPresenter.formatNanoseconds(.infinity), "–")
+}
+
+// MARK: - Open at Login (APP-2)
+
+test("login item: first launch of installed copy registers once") {
+    let installed = "/Applications/EtherAudio.app"
+    checkEqual(LoginItemPolicy.firstLaunchAction(defaultApplied: false, status: .notRegistered,
+                                                 bundlePath: installed), .register)
+    checkEqual(LoginItemPolicy.firstLaunchAction(defaultApplied: false, status: .notFound,
+                                                 bundlePath: installed + "/"), .register)
+    // Already registered (reinstall): only record the flag.
+    checkEqual(LoginItemPolicy.firstLaunchAction(defaultApplied: false, status: .enabled,
+                                                 bundlePath: installed), .markApplied)
+    checkEqual(LoginItemPolicy.firstLaunchAction(defaultApplied: false, status: .requiresApproval,
+                                                 bundlePath: installed), .markApplied)
+    // Default applied before: a later opt-out is respected.
+    for st in [LoginItemStatus.notRegistered, .notFound, .enabled, .requiresApproval] {
+        checkEqual(LoginItemPolicy.firstLaunchAction(defaultApplied: true, status: st,
+                                                     bundlePath: installed), .none)
+    }
+}
+
+test("login item: copies outside /Applications never auto-register") {
+    for path in ["", "/Users/me/etheraudio/macos/app/build/EtherAudio.app",
+                 "/Applications/Utilities/EtherAudio.app", "/Applications/EtherAudio 2.app",
+                 "/Volumes/X/Applications/EtherAudio.app"] {
+        checkEqual(LoginItemPolicy.firstLaunchAction(defaultApplied: false, status: .notRegistered,
+                                                     bundlePath: path), .none, path)
+    }
+    check(LoginItemPolicy.isInstalledCopy("/Applications/./EtherAudio.app"), "dot component")
+    check(LoginItemPolicy.isInstalledCopy("/Applications/EtherAudio.app/"), "trailing slash")
+}
+
+test("login item: failed registration is retried next launch") {
+    check(!LoginItemPolicy.registrationApplied(statusAfter: .notRegistered), "notRegistered")
+    check(!LoginItemPolicy.registrationApplied(statusAfter: .notFound), "notFound")
+    check(LoginItemPolicy.registrationApplied(statusAfter: .enabled), "enabled")
+    check(LoginItemPolicy.registrationApplied(statusAfter: .requiresApproval), "requiresApproval")
+}
+
+test("login item: menu toggle and state") {
+    checkEqual(LoginItemPolicy.toggleAction(for: .enabled), .unregister)
+    checkEqual(LoginItemPolicy.toggleAction(for: .notRegistered), .register)
+    checkEqual(LoginItemPolicy.toggleAction(for: .notFound), .register)
+    checkEqual(LoginItemPolicy.toggleAction(for: .requiresApproval), .openSystemSettings)
+    check(LoginItemPolicy.shouldOpenSystemSettings(afterRegister: .requiresApproval), "approval")
+    check(!LoginItemPolicy.shouldOpenSystemSettings(afterRegister: .enabled), "enabled")
+    checkEqual(LoginItemPolicy.menuState(for: .enabled), .on)
+    checkEqual(LoginItemPolicy.menuState(for: .requiresApproval), .mixed)
+    checkEqual(LoginItemPolicy.menuState(for: .notRegistered), .off)
+    checkEqual(LoginItemPolicy.menuState(for: .notFound), .off)
+    checkEqual(LoginItemPolicy.menuTitle, "Open at Login")
+    check(LoginItemPolicy.menuToolTip(for: .requiresApproval).contains("Login Items"), "tooltip")
 }
 
 // MARK: - Summary

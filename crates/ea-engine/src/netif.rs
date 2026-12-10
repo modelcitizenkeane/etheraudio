@@ -173,6 +173,110 @@ pub fn select(list: &[NetInterface], wanted: &str) -> Result<NetInterface, Strin
         .ok_or_else(|| "no network interface with an IPv4 address".to_string())
 }
 
+/// The interface chosen at start-up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Selected {
+    pub iface: NetInterface,
+    /// True if the interface was chosen automatically (empty name, or the
+    /// configured interface was unusable).
+    pub auto: bool,
+    /// A problem to show in the status (configured interface missing,
+    /// loopback fallback).
+    pub warning: Option<String>,
+}
+
+/// Start-up selection that never settles on loopback by itself: the
+/// configured interface if it exists with IPv4; otherwise (with a warning
+/// when a name was configured) [`pick_auto`]. Returns None when no usable
+/// non-loopback interface exists yet; the caller waits and retries (at
+/// boot, launchd starts the engine before DHCP is done), and only then
+/// falls back with [`loopback_fallback`].
+pub fn select_startup(list: &[NetInterface], wanted: &str) -> Option<Selected> {
+    let mut warning = None;
+    if !wanted.is_empty() {
+        match select(list, wanted) {
+            Ok(i) => {
+                return Some(Selected {
+                    iface: i,
+                    auto: false,
+                    warning: None,
+                })
+            }
+            Err(e) => warning = Some(format!("{e}; using automatic selection")),
+        }
+    }
+    pick_auto(list).map(|i| Selected {
+        iface: i.clone(),
+        auto: true,
+        warning,
+    })
+}
+
+/// The loopback interface, used when no other interface appeared in time
+/// (offline use). Never saved as a choice: the engine re-selects when a
+/// real interface appears (see [`reselect_reason`]).
+pub fn loopback_fallback(list: &[NetInterface], wanted: &str) -> Result<Selected, String> {
+    let lo = list
+        .iter()
+        .find(|i| i.loopback && i.ipv4.is_some())
+        .cloned()
+        .ok_or_else(|| "no network interface with an IPv4 address".to_string())?;
+    let what = if wanted.is_empty() {
+        "no usable network interface".to_string()
+    } else {
+        format!("network interface {wanted:?} is not usable and no other was found")
+    };
+    Ok(Selected {
+        warning: Some(format!("{what}; using loopback {}", lo.name)),
+        iface: lo,
+        auto: true,
+    })
+}
+
+/// Why the running engine should restart to select its interface again,
+/// or None. Checked every few seconds: the selected interface vanished or
+/// its IPv4 address changed (DHCP); or it was chosen automatically and a
+/// better one is now available (the configured interface, a non-loopback
+/// one while on loopback, or a wired one while on a non-wired one).
+pub fn reselect_reason(
+    current: &NetInterface,
+    auto: bool,
+    wanted: &str,
+    list: &[NetInterface],
+) -> Option<String> {
+    match list.iter().find(|i| i.name == current.name) {
+        None => return Some(format!("network interface {} disappeared", current.name)),
+        Some(i) if i.ipv4 != current.ipv4 => {
+            let show = |a: Option<Ipv4Addr>| a.map_or("none".to_string(), |a| a.to_string());
+            return Some(format!(
+                "IPv4 address of {} changed from {} to {}",
+                current.name,
+                show(current.ipv4),
+                show(i.ipv4)
+            ));
+        }
+        _ => {}
+    }
+    if !auto {
+        return None;
+    }
+    if !wanted.is_empty() && wanted != current.name {
+        if let Ok(i) = select(list, wanted) {
+            return Some(format!(
+                "configured network interface {} is available",
+                i.name
+            ));
+        }
+    }
+    let best = pick_auto(list)?;
+    if best.name == current.name {
+        return None;
+    }
+    let better = current.loopback
+        || (!is_wired_name(&current.name) && is_wired_name(&best.name) && best.multicast);
+    better.then(|| format!("network interface {} is available", best.name))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -222,6 +326,78 @@ mod tests {
         assert!(pick_auto(&l3).is_none());
         assert_eq!(select(&l3, "").unwrap().name, "lo");
         assert!(select(&[], "").is_err());
+    }
+
+    #[test]
+    fn startup_selection_waits_instead_of_loopback() {
+        let lo = ni("lo0", Some([127, 0, 0, 1]), true, true, false);
+        let en_no_ip = ni("en0", None, true, false, true);
+        let boot = vec![lo.clone(), en_no_ip.clone()];
+        assert_eq!(select_startup(&boot, ""), None);
+        let fb = loopback_fallback(&boot, "").unwrap();
+        assert_eq!(fb.iface.name, "lo0");
+        assert!(fb.auto && fb.warning.unwrap().contains("loopback"));
+        let up = vec![
+            lo.clone(),
+            ni("en0", Some([10, 0, 0, 7]), true, false, true),
+        ];
+        let s = select_startup(&up, "").unwrap();
+        assert_eq!(
+            (s.iface.name.as_str(), s.auto, s.warning),
+            ("en0", true, None)
+        );
+        // A missing configured interface falls back to auto with a warning.
+        let s = select_startup(&up, "en7").unwrap();
+        assert_eq!(s.iface.name, "en0");
+        assert!(s.auto && s.warning.unwrap().contains("en7"));
+        assert!(select_startup(&boot, "en7").is_none());
+        // An explicit loopback name is honoured (tests, offline use).
+        let s = select_startup(&up, "lo0").unwrap();
+        assert_eq!((s.iface.name.as_str(), s.auto), ("lo0", false));
+    }
+
+    #[test]
+    fn reselection_decisions() {
+        let lo = ni("lo0", Some([127, 0, 0, 1]), true, true, false);
+        let en0 = ni("en0", Some([10, 0, 0, 7]), true, false, true);
+        let wifi = ni("wlan0", Some([10, 0, 1, 7]), true, false, true);
+        // Stable: nothing to do.
+        assert_eq!(
+            reselect_reason(&en0, true, "", &[lo.clone(), en0.clone()]),
+            None
+        );
+        assert_eq!(
+            reselect_reason(&lo, false, "lo0", &[lo.clone(), en0.clone()]),
+            None
+        );
+        // Loopback fallback, then Ethernet gets an address.
+        assert!(reselect_reason(&lo, true, "", &[lo.clone(), en0.clone()])
+            .unwrap()
+            .contains("en0"));
+        assert_eq!(
+            reselect_reason(&lo, true, "", std::slice::from_ref(&lo)),
+            None
+        );
+        // Wi-Fi was first; wired appears later.
+        assert!(reselect_reason(&wifi, true, "", &[wifi.clone(), en0.clone()]).is_some());
+        // ...but an explicitly configured Wi-Fi stays.
+        assert_eq!(
+            reselect_reason(&wifi, false, "wlan0", &[wifi.clone(), en0.clone()]),
+            None
+        );
+        // DHCP address change or interface gone: always.
+        let mut moved = en0.clone();
+        moved.ipv4 = Some(Ipv4Addr::new(10, 0, 0, 99));
+        assert!(reselect_reason(&en0, false, "en0", &[moved])
+            .unwrap()
+            .contains("10.0.0.99"));
+        assert!(reselect_reason(&en0, false, "en0", std::slice::from_ref(&lo)).is_some());
+        // The configured interface comes back after an auto fallback.
+        assert!(
+            reselect_reason(&wifi, true, "en0", &[wifi.clone(), en0.clone()])
+                .unwrap()
+                .contains("configured")
+        );
     }
 
     #[test]

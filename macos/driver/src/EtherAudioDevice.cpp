@@ -85,6 +85,11 @@ OSStatus EtherAudioDevice::StartIOImpl(UInt32 clientID, UInt32 startCount)
         // SPEC 3.2: origin = media time at first StartIO rounded down to a
         // multiple of the zero time stamp period.
         deviceClock_.Reset();
+        // The first playback write after StartIO always starts a new
+        // timeline (Reset() already makes the next Update() bump the
+        // generation; this makes it explicit). Device::StartIO holds
+        // ioMutex_, so no IO cycle runs concurrently.
+        playMapping_ = nullptr;
         const uint64_t now = clock_.NowNs();
         deviceClock_.Update(now, ObserveEngine(now));
         EA_LOG("device: IO started (%{public}s, origin %llu)",
@@ -178,7 +183,10 @@ void EtherAudioDevice::OnWriteMixedOutput(const std::shared_ptr<aspl::Stream>& /
     }
     // SPEC 3.1: write frames for device time T at media time T + origin, then
     // play_written_until = max(...) (release). The first write of a new
-    // timeline (new origin) stores it as is instead.
+    // timeline (StartIO, new origin, new mapping) stores it as is instead.
+    // WritePlayback also zeroes the part of the engine's send window this
+    // timeline never wrote (timeline start, skipped HAL cycles), so stale
+    // audio from an earlier session or ring lap is never transmitted.
     const bool newTimeline =
         playGeneration_ != deviceClock_.Generation() || playMapping_ != m;
     playGeneration_ = deviceClock_.Generation();

@@ -300,10 +300,10 @@ function renderStatus(st) {
   const drv = st.driver || {};
   if (drv.io_running) setPill($('p-driver'), 'ok', 'IO running');
   else if (drv.connected) setPill($('p-driver'), 'idle', 'Connected, idle');
-  else setPill($('p-driver'), 'warn', 'Not connected');
+  else setPill($('p-driver'), 'idle', 'Not in use');
   setAttr($('p-driver'), 'title', drv.connected
     ? 'The Core Audio driver has mapped the engine buffers.'
-    : 'No Core Audio client has connected. Is the EtherAudio driver installed?');
+    : 'No app is doing audio IO through EtherAudio (or the driver is not installed).');
 
   renderTx(Array.isArray(st.tx) ? st.tx : []);
   renderRx(Array.isArray(st.rx) ? st.rx : []);

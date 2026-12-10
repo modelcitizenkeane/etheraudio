@@ -14,7 +14,7 @@
     allow(dead_code, unused_imports)
 )]
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use ea_core::ring::Ring;
@@ -72,6 +72,59 @@ pub struct ToneOpts {
     pub duration: Option<Duration>,
 }
 
+/// Timeline bookkeeping of the fake driver (mirrors the real driver's
+/// `WritePlayback`): where the next write starts, and whether it is the
+/// first write of a new timeline.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ToneTimeline {
+    written: u64,
+    epoch: Option<u32>,
+}
+
+/// One planned write of the fake driver: frames `[from, to)`, and whether
+/// it starts a new timeline.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ToneWrite {
+    pub from: u64,
+    pub to: u64,
+    pub new_timeline: bool,
+}
+
+impl ToneTimeline {
+    /// Plans the next write for media time `m` on clock epoch `epoch`.
+    /// The timeline restarts (writing from `m`) on the first call, on an
+    /// epoch change, after a stall (`written < m`) or when the media clock
+    /// stepped backwards (`written` far ahead of `m`).
+    pub fn plan(&mut self, m: u64, epoch: u32) -> ToneWrite {
+        let mut new_timeline = false;
+        if self.epoch != Some(epoch) || self.written < m || self.written > m + 4 * TONE_AHEAD_FRAMES
+        {
+            self.written = m;
+            self.epoch = Some(epoch);
+            new_timeline = true;
+        }
+        let from = self.written;
+        let to = (m + TONE_AHEAD_FRAMES).max(from);
+        self.written = to;
+        ToneWrite {
+            from,
+            to,
+            new_timeline,
+        }
+    }
+}
+
+/// Publishes `play_written_until` after a write (SPEC 3.1): the first
+/// write of a new timeline stores the value directly (it may move
+/// backwards after a clock step); later writes only move it forwards.
+pub fn publish_written_until(pwu: &AtomicU64, w: &ToneWrite) {
+    if w.new_timeline {
+        pwu.store(w.to, Ordering::Release);
+    } else if w.to > w.from {
+        pwu.fetch_max(w.to, Ordering::Release);
+    }
+}
+
 /// Writes the tone for frames `[from, to)` (all 64 channels, silence on
 /// the others, like a mixed driver output).
 pub fn write_tone(ring: &Ring<'_>, from: u64, to: u64, ch: usize, freq_mhz: u64, amp: f32) {
@@ -125,8 +178,7 @@ mod imp {
         );
         h.driver_state
             .store(DRIVER_STATE_IO_RUNNING, Ordering::Release);
-        let mut written: u64 = 0;
-        let mut epoch = None;
+        let mut timeline = ToneTimeline::default();
         let result = loop {
             if STOP.load(Ordering::SeqCst) || o.duration.is_some_and(|d| start.elapsed() >= d) {
                 break Ok(());
@@ -137,18 +189,9 @@ mod imp {
                 break Err("engine stopped (engine_state 0 or stale heartbeat)".to_string());
             }
             if let Some(a) = h.read_clock_blocking() {
-                let m = a.media_at_u64(now);
-                if epoch != Some(a.epoch) || written < m || written > m + 4 * TONE_AHEAD_FRAMES {
-                    // (Re)start: first write begins at the current media time.
-                    written = m;
-                    epoch = Some(a.epoch);
-                }
-                let target = m + TONE_AHEAD_FRAMES;
-                write_tone(&ring, written, target, ch, freq_mhz, amp);
-                if target > written {
-                    written = target;
-                    h.play_written_until.fetch_max(written, Ordering::Release);
-                }
+                let w = timeline.plan(a.media_at_u64(now), a.epoch);
+                write_tone(&ring, w.from, w.to, ch, freq_mhz, amp);
+                publish_written_until(&h.play_written_until, &w);
             }
             std::thread::sleep(Duration::from_millis(2));
         };
@@ -258,6 +301,39 @@ mod tests {
         let line = format_meter_line(1.0, &[0.0, 0.5, 0.0]);
         assert!(line.contains("ch2:-6.0"));
         assert!(format_meter_line(1.0, &[0.0; 4]).contains("silence"));
+    }
+
+    #[test]
+    fn new_timeline_stores_written_until_directly() {
+        let pwu = AtomicU64::new(0);
+        let mut tl = ToneTimeline::default();
+        let w_old = 1_000_000_000u64;
+        let w = tl.plan(w_old - TONE_AHEAD_FRAMES, 3);
+        assert!(w.new_timeline);
+        publish_written_until(&pwu, &w);
+        assert_eq!(pwu.load(Ordering::Acquire), w_old);
+        // Steady state: forward only.
+        let w = tl.plan(w_old - TONE_AHEAD_FRAMES + 96, 3);
+        assert!(!w.new_timeline);
+        assert_eq!(w.from, w_old);
+        publish_written_until(&pwu, &w);
+        assert_eq!(pwu.load(Ordering::Acquire), w_old + 96);
+        // Backward clock step of 10 s on a new epoch: the value must move
+        // backwards, or the engine would send silence for ~10 s.
+        let m_new = w_old - 480_000;
+        let w = tl.plan(m_new, 4);
+        assert!(w.new_timeline);
+        assert_eq!(w.from, m_new);
+        publish_written_until(&pwu, &w);
+        assert_eq!(pwu.load(Ordering::Acquire), m_new + TONE_AHEAD_FRAMES);
+        // Backward step without an epoch change is also a new timeline.
+        let w = tl.plan(m_new - 48_000, 4);
+        assert!(w.new_timeline);
+        publish_written_until(&pwu, &w);
+        assert_eq!(
+            pwu.load(Ordering::Acquire),
+            m_new - 48_000 + TONE_AHEAD_FRAMES
+        );
     }
 
     #[test]

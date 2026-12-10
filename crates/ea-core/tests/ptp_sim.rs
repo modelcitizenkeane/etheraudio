@@ -451,17 +451,17 @@ fn ptp_auto_leader_steps_down_for_better_master() {
     let mut sim = Sim::new(200 * US, 20 * US);
     let ea = PtpPort::new(config(cid(9), PtpMode::Auto, REALTIME_BASE), 0);
     let e = sim.add(Node::Port(Box::new(ea)), 40.0, 0);
-    sim.run_for(5 * S, |_| {});
+    sim.run_for(9 * S, |_| {});
     assert_eq!(
         sim.port(e).role(),
         PtpRole::Leader,
-        "alone in auto mode → leader after 4 s"
+        "alone in auto mode → leader after 8 s"
     );
     assert!(sim.port(e).stats().tx_sync > 0);
 
     // A better grandmaster appears (worse identity, but priority1 128).
     let gm_offset = REALTIME_BASE as i128 + 37 * S as i128 + 2 * MS as i128;
-    let gm = FakeGm::new(cid(200), 128, gm_offset, 5 * S);
+    let gm = FakeGm::new(cid(200), 128, gm_offset, 9 * S);
     let g = sim.add(Node::Fake(gm), 0.0, 0);
     let mut follower_at = None;
     let mut locked_at = None;
@@ -476,11 +476,11 @@ fn ptp_auto_leader_steps_down_for_better_master() {
     });
     let follower_at = follower_at.expect("never stepped down");
     assert!(
-        follower_at <= 5 * S + 2 * S,
+        follower_at <= 9 * S + 2 * S,
         "stepped down at {} ms",
         follower_at / MS
     );
-    assert!(locked_at.expect("never locked") <= 5 * S + 20 * S);
+    assert!(locked_at.expect("never locked") <= 9 * S + 20 * S);
     let p = sim.port(e);
     assert_eq!(p.time_map().gm_identity, cid(200));
     assert!((sim.ptp_now(e) - sim.ptp_now(g)).abs() < 50_000);
@@ -489,13 +489,14 @@ fn ptp_auto_leader_steps_down_for_better_master() {
     sim.run_for(2 * S, |_| {});
     assert_eq!(sim.port(e).stats().tx_sync, tx);
 
-    // GM disappears: announce timeout (3 s), then 4 s listening, then lead
-    // again with a continuous clock (holdover, no step).
+    // GM disappears: announce timeout (3 s), then 8 s listening (the
+    // minimum auto-mode listen period), then lead again with a continuous
+    // clock (holdover, no step).
     let epoch = sim.port(e).epoch();
     sim.hosts[g].online = false;
     let mut listening_seen = false;
     let mut prev = sim.ptp_now(e);
-    sim.run_for(10 * S, |sim| {
+    sim.run_for(13 * S, |sim| {
         let p = sim.port(e);
         listening_seen |= p.role() == PtpRole::Listening;
         let now = sim.ptp_now(e);

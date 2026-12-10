@@ -387,31 +387,75 @@ fn api_endpoints() {
 }
 
 #[test]
-fn rejects_invalid_config_file_and_args() {
+fn invalid_config_file_is_moved_aside_and_args_checked() {
+    // API-5: a bad config file must not keep the daemon (and its API) down;
+    // it is renamed and the engine starts with defaults.
     let dir = std::env::temp_dir().join(format!("ea-it-badcfg-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("config.json");
-    std::fs::write(
-        &path,
-        r#"{"version":1,"tx_streams":[{"id":"a","channels":12}]}"#,
-    )
-    .unwrap();
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_etheraudiod"))
+    let bad = r#"{"version":1,"tx_streams":[{"id":"a","channels":12}]}"#;
+    std::fs::write(&path, bad).unwrap();
+    let api_port = common::free_tcp_port();
+    let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_etheraudiod"))
         .args([
             "--config",
             path.to_str().unwrap(),
             "--interface",
             "lo",
             "--shm-name",
-            "/eait-bad",
+            &format!("/eait-bad-{}", std::process::id()),
+            "--api-bind",
+            &format!("127.0.0.1:{api_port}"),
             "--no-ptp",
         ])
-        .output()
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
         .unwrap();
-    assert_eq!(out.status.code(), Some(1));
+    let agent = ureq::AgentBuilder::new()
+        .timeout(Duration::from_secs(2))
+        .build();
+    let t0 = std::time::Instant::now();
+    let status: Value = loop {
+        if let Ok(r) = agent
+            .get(&format!("http://127.0.0.1:{api_port}/api/v1/status"))
+            .call()
+        {
+            break r.into_json().unwrap();
+        }
+        assert!(child.try_wait().unwrap().is_none(), "engine exited");
+        assert!(t0.elapsed() < Duration::from_secs(10), "API never came up");
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(status["tx"].as_array().unwrap().len(), 1);
+    let moved: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("config.json.bad-"))
+        .collect();
+    assert_eq!(moved.len(), 1, "{moved:?}");
+    assert_eq!(std::fs::read_to_string(dir.join(&moved[0])).unwrap(), bad);
+    let now: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(now["tx_streams"][0]["id"], "tx-1");
+    // SAFETY: signalling our child process.
+    unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert!(String::from_utf8_lossy(&out.stderr).contains("channels"));
+
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_etheraudiod"))
         .arg("--bogus")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    // API-9: only 127.0.0.1 is accepted for the API.
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_etheraudiod"))
+        .args(["--api-bind", "127.0.0.2:47815"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
@@ -428,33 +472,101 @@ fn rejects_invalid_config_file_and_args() {
 }
 
 #[test]
-fn starts_with_streams_disabled_when_a_socket_fails() {
-    // Occupy a UDP port without SO_REUSEPORT so the engine cannot bind it.
+fn other_streams_keep_running_when_a_socket_fails() {
+    // API-1: occupy a UDP port without SO_REUSEPORT so the engine cannot
+    // bind it. Only that stream is affected; the config is never altered.
     let blocker = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
     let port = blocker.local_addr().unwrap().port();
     let sdp = format!(
         "v=0\r\no=- 7 1 IN IP4 10.1.1.1\r\ns=Blocked\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio {port} RTP/AVP 98\r\na=rtpmap:98 L24/48000/2\r\na=ptime:1\r\n"
     );
     let mut cfg = base_config("auto");
-    cfg["tx_streams"] = json!([{ "id": "tx-1", "name": "T", "first_channel": 1, "channels": 2, "dest": "127.0.0.1", "port": 5999 }]);
+    cfg["tx_streams"] = json!([
+        { "id": "tx-1", "name": "T", "first_channel": 1, "channels": 2, "dest": "127.0.0.1", "port": 5999 },
+        { "id": "tx-2", "name": "U", "first_channel": 3, "channels": 2, "dest": "127.0.0.1", "port": 5998 }
+    ]);
     cfg["rx_streams"] = json!([{ "id": "rx-1", "name": "R", "first_channel": 1, "sdp": sdp }]);
     let mut e = EngineProc::start("degraded", cfg, &["--no-ptp"]);
+    std::thread::sleep(Duration::from_millis(300));
     let st = e.get("status");
-    assert_eq!(st["rx"][0]["enabled"], false, "{st}");
-    assert_eq!(st["tx"][0]["enabled"], false, "{st}");
+    assert_eq!(st["rx"][0]["enabled"], true, "{st}");
     assert!(
-        e.log().contains("starting with all streams disabled"),
-        "{}",
-        e.log()
+        st["rx"][0]["error"].as_str().unwrap().contains("rx-1"),
+        "{st}"
     );
-    // The file on disk is untouched.
+    assert_eq!(st["tx"][0]["enabled"], true, "{st}");
+    assert!(st["tx"][0]["error"].is_null(), "{st}");
+    assert!(st["tx"][0]["packets"].as_u64().unwrap() > 50, "{st}");
+    // An unrelated edit saves the user's flags, not a degraded copy.
+    let (code, v) = e.request("PATCH", "tx/tx-2", Some(&json!({ "name": "Aux renamed" })));
+    assert_eq!(code, 200, "{v}");
     let on_disk: Value =
         serde_json::from_str(&std::fs::read_to_string(e.dir.join("config.json")).unwrap()).unwrap();
-    assert_ne!(on_disk["rx_streams"][0]["enabled"], false);
-    assert_eq!(on_disk["rx_streams"][0]["id"], "rx-1");
-    // Once the port is free the stream can be re-enabled through the API.
+    assert_eq!(on_disk["tx_streams"][0]["enabled"], true);
+    assert_eq!(on_disk["tx_streams"][1]["enabled"], true);
+    assert_eq!(on_disk["tx_streams"][1]["name"], "Aux renamed");
+    assert_eq!(on_disk["rx_streams"][0]["enabled"], true);
+    // Once the port is free the stream is retried and starts by itself.
     drop(blocker);
-    let (code, v) = e.request("PATCH", "rx/rx-1", Some(&json!({ "enabled": true })));
+    let ok = e.wait_for(Duration::from_secs(12), |e| {
+        let st = e.get("status");
+        st["rx"][0]["error"].is_null().then_some(())
+    });
+    assert!(ok.is_some(), "rx-1 never recovered:\n{}", e.log());
+    assert!(e.terminate().success());
+}
+
+#[test]
+fn auto_destinations_are_resolved_once_and_validated() {
+    // SPEC 7: an empty dest is resolved to the lowest free 239.69.{o4}.n
+    // when the stream is created and saved, so deleting another stream
+    // never moves it.
+    let mut cfg = base_config("auto");
+    cfg["tx_streams"] = json!([
+        { "id": "tx-1", "name": "A", "first_channel": 1, "channels": 2 },
+        { "id": "tx-2", "name": "B", "first_channel": 3, "channels": 2 }
+    ]);
+    let mut e = EngineProc::start("autodest", cfg, &["--no-ptp"]);
+    let on_disk = |e: &EngineProc| -> Value {
+        serde_json::from_str(&std::fs::read_to_string(e.dir.join("config.json")).unwrap()).unwrap()
+    };
+    let d = on_disk(&e);
+    assert_eq!(d["tx_streams"][0]["dest"], "239.69.1.1");
+    assert_eq!(d["tx_streams"][1]["dest"], "239.69.1.2");
+    let (code, _) = e.request("DELETE", "tx/tx-1", None);
+    assert_eq!(code, 204);
+    let st = e.get("status");
+    assert_eq!(st["tx"][0]["id"], "tx-2");
+    assert_eq!(st["tx"][0]["dest"], "239.69.1.2");
+    // A new automatic stream takes the freed .1 and is returned concrete.
+    let (code, v) = e.request(
+        "POST",
+        "tx",
+        Some(&json!({ "first_channel": 5, "channels": 2 })),
+    );
+    assert_eq!(code, 201, "{v}");
+    assert_eq!(v["dest"], "239.69.1.1");
+    assert_eq!(on_disk(&e)["tx_streams"][1]["dest"], "239.69.1.1");
+    // Duplicate (dest, port), reserved groups/ports and blank names fail.
+    for body in [
+        json!({ "first_channel": 7, "channels": 2, "dest": "239.69.1.2" }),
+        json!({ "first_channel": 7, "channels": 2, "dest": "239.255.255.255", "port": 9875 }),
+        json!({ "first_channel": 7, "channels": 2, "dest": "224.0.1.129" }),
+        json!({ "first_channel": 7, "channels": 2, "name": "  " }),
+    ] {
+        let (code, v) = e.request("POST", "tx", Some(&body));
+        assert_eq!(code, 400, "{body} -> {v}");
+    }
+    let (code, v) = e.request("PATCH", "tx/tx-2", Some(&json!({ "name": "" })));
+    assert_eq!(code, 400, "{v}");
+    // PATCH dest "" re-resolves to a free automatic address.
+    let (code, v) = e.request("PATCH", "tx/tx-2", Some(&json!({ "dest": "" })));
     assert_eq!(code, 200, "{v}");
+    assert_eq!(v["dest"], "239.69.1.2");
+    // api.bind cannot be moved away from the default through the API.
+    let mut c = e.get("config");
+    c["api"]["bind"] = json!("127.0.0.1:47999");
+    let (code, v) = e.request("PUT", "config", Some(&c));
+    assert_eq!(code, 400, "{v}");
     assert!(e.terminate().success());
 }

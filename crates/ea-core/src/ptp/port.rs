@@ -174,6 +174,11 @@ const MAX_PLAUSIBLE_DELAY_NS: f64 = 100_000_000.0;
 const DEFAULT_SYNC_INTERVAL_NS: u64 = 125_000_000;
 /// Listening period before an auto-mode port may become leader, in announce intervals.
 const LISTEN_INTERVALS: u64 = 4;
+/// Minimum listening period before an auto-mode port may become leader:
+/// four announce intervals of a grandmaster using the AES67 media profile
+/// default (logAnnounceInterval 1 = 2 s), so a single lost or late Announce
+/// from such a master does not make us lead for a moment.
+pub const AUTO_MIN_LISTEN_NS: u64 = 8_000_000_000;
 /// Maximum Delay_Req rate.
 const MAX_DELAY_REQ_PER_S: usize = 8;
 /// Upper bound on the value returned by `next_deadline` relative to now.
@@ -557,8 +562,21 @@ impl PtpPort {
     }
 
     fn listen_period(&self) -> u64 {
-        LISTEN_INTERVALS
-            * log_interval_ns(self.cfg.log_announce_interval).unwrap_or(NS_PER_S as u64)
+        (LISTEN_INTERVALS
+            * log_interval_ns(self.cfg.log_announce_interval).unwrap_or(NS_PER_S as u64))
+        .max(AUTO_MIN_LISTEN_NS)
+    }
+
+    /// True if a foreign master that is still announcing (not timed out per
+    /// its own interval) beats our dataset, even if it is not qualified
+    /// yet. An auto-mode port does not start leading while one exists: its
+    /// next Announce will qualify it.
+    fn better_master_pending(&self, now: u64, ours: &BmcaDataset) -> bool {
+        let me = self.port_identity;
+        self.foreign
+            .entries()
+            .iter()
+            .any(|fm| !fm.is_timed_out(now) && compare_datasets(&fm.dataset(me), ours).a_wins())
     }
 
     fn queue(&mut self, port: UdpPort, dest: Destination, msg: Message, want_tx_timestamp: bool) {
@@ -1006,7 +1024,9 @@ impl PtpPort {
             // Auto mode, and our own dataset beats every qualified master (or none exists).
             _ if self.cfg.mode == PtpMode::Auto
                 && (self.role == PtpRole::Follower
-                    || (self.role == PtpRole::Listening && listen_done)) =>
+                    || (self.role == PtpRole::Listening
+                        && listen_done
+                        && !self.better_master_pending(now, &d0))) =>
             {
                 self.become_leader(now);
             }
@@ -1231,16 +1251,53 @@ mod tests {
     }
 
     #[test]
-    fn auto_becomes_leader_after_four_announce_intervals() {
+    fn auto_becomes_leader_after_listen_period() {
         let mut p = PtpPort::new(PtpConfig::new(cid(1), 0), 0);
-        p.on_tick(4 * S - 1);
+        p.on_tick(4 * S);
+        p.on_tick(8 * S - 1);
         assert_eq!(p.role(), PtpRole::Listening);
         assert!(drain(&mut p).is_empty());
-        assert!(p.next_deadline() <= 4 * S);
-        p.on_tick(4 * S);
+        assert!(p.next_deadline() <= 8 * S);
+        p.on_tick(8 * S);
         assert_eq!(p.role(), PtpRole::Leader);
         assert!(p.time_map().locked);
         assert_eq!(drain(&mut p).len(), 2);
+    }
+
+    /// RT-3: with a grandmaster announcing every 2 s or 4 s (AES67 profile
+    /// range) whose first Announce is lost, an auto port must never send
+    /// Announce or Sync (no competing master), and ends up following.
+    #[test]
+    fn auto_never_leads_against_slow_announcing_master() {
+        for (log_interval, first_delivered) in [(1i8, 2_500 * MS), (2, 4_500 * MS), (2, 100 * MS)] {
+            let mut gcfg = PtpConfig::new(cid(9), 0);
+            gcfg.mode = PtpMode::Leader;
+            gcfg.priority1 = 128;
+            gcfg.log_announce_interval = log_interval;
+            let mut gm = PtpPort::new(gcfg, first_delivered % (S << log_interval));
+            let mut p = PtpPort::new(PtpConfig::new(cid(1), 0), 0);
+            let mut t = 0;
+            while t <= 30 * S {
+                gm.on_tick(t);
+                for o in drain(&mut gm) {
+                    if o.msg_type == MessageType::Announce && t >= first_delivered {
+                        p.on_general_message(&o.bytes, t, Ipv4Addr::new(10, 0, 0, 9));
+                    }
+                }
+                p.on_tick(t);
+                for o in drain(&mut p) {
+                    assert!(
+                        !matches!(o.msg_type, MessageType::Announce | MessageType::Sync),
+                        "interval {log_interval}: sent {:?} at {} ms",
+                        o.msg_type,
+                        t / MS
+                    );
+                }
+                t += 10 * MS;
+            }
+            assert_eq!(p.role(), PtpRole::Follower, "interval {log_interval}");
+            assert_eq!(p.gm_identity(), cid(9));
+        }
     }
 
     #[test]

@@ -14,8 +14,11 @@ struct StatusPresentation: Equatable {
     enum Health: Equatable {
         /// Engine reachable and running.
         case ok
-        /// Engine reachable but something needs attention (stopped, driver
-        /// not connected).
+        /// Engine reachable but something needs attention (engine stopped).
+        /// A driver without IO is not degraded: the driver only refreshes
+        /// its heartbeat while an app does IO through the device, so
+        /// `driver.connected` is false whenever no app uses EtherAudio,
+        /// which is the normal idle state (SPEC section 3, offset 80).
         case degraded
         /// Engine unreachable, or no answer yet.
         case unreachable
@@ -88,8 +91,11 @@ enum StatusPresenter {
         // Streams
         lines.append(streamsText(tx: s.tx, rx: s.rx))
 
+        // Only the engine state decides between ok and degraded. The driver
+        // reports connected=false whenever no app is doing IO (normal idle),
+        // so counting it here would show a permanent false warning.
         let health: StatusPresentation.Health
-        if !s.engineState.isRunning || !s.driver.connected {
+        if !s.engineState.isRunning {
             health = .degraded
         } else {
             health = .ok
@@ -140,7 +146,9 @@ enum StatusPresenter {
     static func driverText(_ d: DriverStatus) -> String {
         if d.ioRunning { return "IO running" }
         if d.connected { return "connected, idle" }
-        return "not connected"
+        // No heartbeat within 2 s: usually just no app using the device.
+        // The API cannot tell this apart from a driver that is not loaded.
+        return "not in use"
     }
 
     static func streamsText(tx: [TxStreamStatus], rx: [RxStreamStatus]) -> String {

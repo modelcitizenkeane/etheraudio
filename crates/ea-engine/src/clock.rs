@@ -429,6 +429,26 @@ mod tests {
     }
 
     #[test]
+    fn freerun_matches_ptp_port_free_run() {
+        // SPEC 3.1 / 6: the engine's free-run clock and the PTP port's own
+        // clock (what leader mode announces) are both REALTIME + 37 s TAI,
+        // so starting to lead or follow causes no step.
+        let id = ClockIdentity([2; 8]);
+        let realtime_offset = 1_765_000_000_000_000_000i64;
+        let now = 123_456_789u64;
+        let engine = freerun_map(now, realtime_offset, id);
+        let port =
+            ea_core::ptp::PtpPort::new(ea_core::ptp::PtpConfig::new(id, realtime_offset), now);
+        for t in [now, now + 1_000_000_000, now + 3_600_000_000_000] {
+            assert_eq!(
+                engine.host_to_ptp(t),
+                port.time_map().host_to_ptp(t),
+                "t={t}"
+            );
+        }
+    }
+
+    #[test]
     fn initial_anchor_matches_ptp() {
         let m = map(10_000_000, PTP0, 1.0);
         let c = MediaClock::new(10_000_000, &m, 3);

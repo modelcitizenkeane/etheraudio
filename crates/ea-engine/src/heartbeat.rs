@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use ea_core::hostclock;
-use ea_core::shm::{ShmView, DRIVER_STATE_IO_RUNNING, EA_MAX_CHANNELS};
+use ea_core::shm::{ShmView, DRIVER_STATE_IO_RUNNING, EA_MAX_CHANNELS, EA_PLAY_VALID_FRAMES};
 
 use crate::engine::{Engine, Meters};
 
@@ -19,14 +19,16 @@ pub const HEARTBEAT_PERIOD: Duration = Duration::from_millis(50);
 pub const METER_WINDOW: u64 = 4_800;
 
 /// Computes linear peaks over the last 100 ms of media time for the play
-/// ring (only samples the driver actually wrote) and the rec ring.
+/// ring (only samples the driver actually wrote, with the same validity
+/// window as the tx thread, SPEC 3.1) and the rec ring.
 pub fn compute_peaks(view: &ShmView, m_now: u64, play: &mut [f32], rec: &mut [f32]) {
     let h = view.header();
     let start = m_now.saturating_sub(METER_WINDOW);
     let driver = h.driver_state.load(Ordering::Acquire) == DRIVER_STATE_IO_RUNNING;
     let pwu = h.play_written_until.load(Ordering::Acquire);
     if driver {
-        view.play_ring().peak(start, m_now.min(pwu), 0, play);
+        let lo = start.max(pwu.saturating_sub(EA_PLAY_VALID_FRAMES as u64));
+        view.play_ring().peak(lo, m_now.min(pwu), 0, play);
     } else {
         play.iter_mut().for_each(|p| *p = 0.0);
     }
@@ -84,5 +86,16 @@ mod tests {
             .store(m - 4800, Ordering::Release);
         compute_peaks(v, m, &mut play, &mut rec);
         assert_eq!(play[2], 0.0);
+        // Frames older than the play validity window are not counted.
+        v.header()
+            .play_written_until
+            .store(m + EA_PLAY_VALID_FRAMES as u64, Ordering::Release);
+        compute_peaks(v, m, &mut play, &mut rec);
+        assert_eq!(play[2], 0.0);
+        v.header()
+            .play_written_until
+            .store(m + EA_PLAY_VALID_FRAMES as u64 - 100, Ordering::Release);
+        compute_peaks(v, m, &mut play, &mut rec);
+        assert_eq!(play[2], 0.5);
     }
 }

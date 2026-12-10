@@ -6,9 +6,17 @@
 //! and the RCU stream table, and builds API responses (SPEC 7).
 //!
 //! Configuration changes follow one path ([`Engine::apply_config`]):
-//! validate → create any new sockets → save the file atomically → publish
-//! the new immutable stream table to the real-time threads → commit. A
-//! failure at any step leaves the running state and the file unchanged.
+//! fill in automatic destinations → validate → create any new sockets →
+//! save the file atomically → publish the new immutable stream table to the
+//! real-time threads → commit. A validation error, a socket error for a
+//! stream the request added or changed, or a save error leaves the running
+//! state and the file unchanged.
+//!
+//! The configuration held here is always the user's configuration. A stream
+//! whose socket cannot be created (for example a port held by another
+//! program) is left out of the real-time table and reported with an
+//! `error` in the status; the other streams keep running, and failed
+//! streams are retried periodically ([`Engine::retry_failed_streams`]).
 
 use std::collections::HashMap;
 use std::net::Ipv4Addr;
@@ -17,12 +25,12 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use ea_core::hostclock;
-use ea_core::ptp::ClockIdentity;
+use ea_core::ptp::{ClockIdentity, PtpRole};
 use ea_core::sdp::{session_id_for, SdpStream};
 use ea_core::shm::{DRIVER_STATE_IO_RUNNING, EA_MAX_CHANNELS, EA_SAMPLE_RATE, ENGINE_STALE_NS};
 use serde_json::{json, Value};
 
-use crate::clock::{ClockShared, PtpSettings};
+use crate::clock::{ClockShared, ClockStatus, PtpSettings};
 use crate::config::{self, Config, RxStreamConfig};
 use crate::engine_shm::EngineShm;
 use crate::netif::NetInterface;
@@ -58,6 +66,44 @@ impl ApiError {
 impl std::fmt::Display for ApiError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{} {}", self.status, self.message)
+    }
+}
+
+/// While PTP is enabled and no master has been followed or led yet, SAP
+/// announcements are held this long after start (the auto-mode listen
+/// period plus 1 s), so the first SDP does not name our own clock as
+/// `ts-refclk` while we send no PTP.
+pub const SAP_GM_GRACE_NS: u64 = ea_core::ptp::port::AUTO_MIN_LISTEN_NS + 1_000_000_000;
+
+/// The grandmaster identity announced as `ts-refclk` in our SDPs (SPEC 5).
+/// It follows the PTP role: the followed grandmaster, or our own identity
+/// while leading. While listening (no master) the last known value is
+/// kept (holdover), so a master hiccup does not change every SDP twice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AnnouncedGm {
+    gm: Option<ClockIdentity>,
+}
+
+impl AnnouncedGm {
+    /// Updates from the clock status and returns the identity to announce,
+    /// or None while announcements should be held (PTP enabled, nothing
+    /// followed or led yet, and less than [`SAP_GM_GRACE_NS`] since start).
+    pub fn update(
+        &mut self,
+        status: &ClockStatus,
+        own: ClockIdentity,
+        since_start_ns: u64,
+    ) -> Option<ClockIdentity> {
+        match status.role {
+            PtpRole::Follower => self.gm = Some(status.gm_identity),
+            PtpRole::Leader => self.gm = Some(own),
+            PtpRole::Listening => {
+                if self.gm.is_none() && (!status.ptp_enabled || since_start_ns >= SAP_GM_GRACE_NS) {
+                    self.gm = Some(own);
+                }
+            }
+        }
+        self.gm
     }
 }
 
@@ -120,10 +166,14 @@ struct SdpVersion {
 
 /// Mutable control state, guarded by one mutex.
 struct Control {
+    /// The user's configuration (never altered to work around failures).
     config: Config,
     tx: HashMap<String, Arc<TxRuntime>>,
     rx: HashMap<String, Arc<RxRuntime>>,
+    /// Streams whose socket could not be created: id → error.
+    stream_errors: HashMap<String, String>,
     sdp_versions: HashMap<String, SdpVersion>,
+    announced_gm: AnnouncedGm,
 }
 
 /// Static facts fixed at engine start.
@@ -134,6 +184,14 @@ pub struct EngineInfo {
     pub config_path: PathBuf,
     pub clock_identity: ClockIdentity,
     pub started_host_ns: u64,
+    /// Whether automatic multicast destinations are resolved and saved
+    /// (SPEC 7). False while running on a loopback interface that was only
+    /// chosen as a fallback: its octet would be saved for good.
+    pub persist_auto_dests: bool,
+    /// A problem with the network interface selection, shown in the status
+    /// (e.g. the configured interface is missing and auto selection was
+    /// used instead).
+    pub interface_warning: Option<String>,
 }
 
 /// The engine.
@@ -171,15 +229,32 @@ impl Engine {
                 config: Config::default(),
                 tx: HashMap::new(),
                 rx: HashMap::new(),
+                stream_errors: HashMap::new(),
                 sdp_versions: HashMap::new(),
+                announced_gm: AnnouncedGm::default(),
             }),
         }
     }
 
-    /// Applies the configuration loaded at start-up without saving it.
+    /// Applies the configuration loaded at start-up. It is saved only if
+    /// automatic destinations were filled in. Streams whose sockets fail
+    /// are reported in the status, not fatal.
     pub fn apply_initial(&self, config: Config) -> Result<(), ApiError> {
         let mut ctl = self.lock();
         self.apply_locked(&mut ctl, config, false)
+    }
+
+    /// Retries streams whose sockets could not be created (call
+    /// periodically from a normal thread).
+    pub fn retry_failed_streams(&self) {
+        let mut ctl = self.lock();
+        if ctl.stream_errors.is_empty() {
+            return;
+        }
+        let cfg = ctl.config.clone();
+        if let Err(e) = self.apply_locked(&mut ctl, cfg, false) {
+            log::warn!("retrying failed streams: {}", e.message);
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, Control> {
@@ -211,12 +286,34 @@ impl Engine {
         Ok(r)
     }
 
-    fn apply_locked(&self, ctl: &mut Control, new: Config, save: bool) -> Result<(), ApiError> {
+    /// Applies `new`. `from_api` marks a change requested through the API:
+    /// it is always saved, its extra checks apply ([`Config::validate_changes`],
+    /// interface and api.bind), and a socket error for a stream it added or
+    /// changed fails the request. Otherwise (start-up, retries) socket
+    /// errors are only recorded.
+    fn apply_locked(
+        &self,
+        ctl: &mut Control,
+        mut new: Config,
+        from_api: bool,
+    ) -> Result<(), ApiError> {
+        let ip = self.info.ip;
+        let mut filled = false;
+        if self.info.persist_auto_dests {
+            filled = new
+                .assign_auto_dests(ip)
+                .map_err(|e| ApiError::bad_request(e.to_string()))?;
+        }
         new.validate()
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
-        let ip = self.info.ip;
+        if from_api {
+            new.validate_changes(&ctl.config)
+                .map_err(|e| ApiError::bad_request(e.to_string()))?;
+            check_api_only_fields(&ctl.config, &new)?;
+        }
 
         // Runtimes: reuse by id where possible, create sockets otherwise.
+        let mut errors: HashMap<String, String> = HashMap::new();
         let mut tx_rts = HashMap::new();
         for s in &new.tx_streams {
             let was_enabled = ctl
@@ -224,7 +321,7 @@ impl Engine {
                 .tx_streams
                 .iter()
                 .any(|o| o.id == s.id && o.enabled);
-            let rt = match ctl.tx.get(&s.id) {
+            match ctl.tx.get(&s.id) {
                 Some(rt) => {
                     if s.enabled && !was_enabled {
                         // Re-enabled: the tx thread has not serviced it
@@ -232,64 +329,111 @@ impl Engine {
                         // counting the pause as skipped packets.
                         rt.next_sample.store(0, Ordering::Relaxed);
                     }
-                    Arc::clone(rt)
+                    tx_rts.insert(s.id.clone(), Arc::clone(rt));
                 }
-                None => Arc::new(TxRuntime::new(ip).map_err(|e| {
-                    ApiError::internal(format!("{}: cannot create transmit socket: {e}", s.id))
-                })?),
-            };
-            tx_rts.insert(s.id.clone(), rt);
+                None => match TxRuntime::new(ip) {
+                    Ok(rt) => {
+                        tx_rts.insert(s.id.clone(), Arc::new(rt));
+                    }
+                    Err(e) => {
+                        errors.insert(
+                            s.id.clone(),
+                            format!("{}: cannot create transmit socket: {e}", s.id),
+                        );
+                    }
+                },
+            }
         }
         let mut rx_rts = HashMap::new();
         for s in new.rx_streams.iter().filter(|s| s.enabled) {
             let sdp = config::parse_rx_sdp(&s.sdp)
                 .map_err(|e| ApiError::bad_request(format!("{}: {e}", s.id)))?;
             let params = RxParams::from_sdp(&sdp);
-            let rt = match ctl.rx.get(&s.id) {
-                Some(rt) if rt.params == params => Arc::clone(rt),
-                _ => Arc::new(RxRuntime::new(params.clone(), ip).map_err(|e| {
-                    ApiError::internal(format!(
-                        "{}: cannot receive on {}:{}: {e}",
-                        s.id, sdp.dest_ip, sdp.port
-                    ))
-                })?),
-            };
-            rx_rts.insert(s.id.clone(), rt);
+            match ctl.rx.get(&s.id) {
+                Some(rt) if rt.params == params => {
+                    rx_rts.insert(s.id.clone(), Arc::clone(rt));
+                }
+                _ => match RxRuntime::new(params, ip) {
+                    Ok(rt) => {
+                        rx_rts.insert(s.id.clone(), Arc::new(rt));
+                    }
+                    Err(e) => {
+                        errors.insert(
+                            s.id.clone(),
+                            format!(
+                                "{}: cannot receive on {}:{}: {e}",
+                                s.id, sdp.dest_ip, sdp.port
+                            ),
+                        );
+                    }
+                },
+            }
+        }
+        if from_api {
+            // The request fails only for a stream it added or changed; a
+            // stream that was already failing (and is unchanged) does not
+            // block unrelated edits.
+            let mut ids: Vec<&String> = errors.keys().collect();
+            ids.sort();
+            for id in ids {
+                if stream_changed(&ctl.config, &new, id) {
+                    return Err(ApiError::internal(errors[id].clone()));
+                }
+            }
         }
 
-        if save {
+        if from_api || filled {
             config::save_atomic(&self.info.config_path, &new)
                 .map_err(|e| ApiError::internal(format!("saving config: {e}")))?;
         }
 
-        // Publish the new real-time table.
+        // Publish the new real-time table (failed streams are left out).
         let mut table = StreamTable {
             tx: Vec::new(),
             rx: Vec::new(),
             rx_latency_samples: new.rx_latency_samples(),
         };
-        for (i, s) in new.tx_streams.iter().enumerate() {
-            if !s.enabled {
+        let dests = new.resolved_tx_dests(ip);
+        for (s, dest) in new.tx_streams.iter().zip(&dests) {
+            let Some(rt) = tx_rts.get(&s.id).filter(|_| s.enabled) else {
                 continue;
-            }
+            };
             table.tx.push(TxEntry {
-                rt: Arc::clone(&tx_rts[&s.id]),
-                dest: tx_dest(config::resolve_dest(s, i, ip), s.port),
+                rt: Arc::clone(rt),
+                dest: tx_dest(*dest, s.port),
                 first_ch: s.first_channel as usize - 1,
                 channels: s.channels as usize,
             });
         }
         for s in new.rx_streams.iter().filter(|s| s.enabled) {
+            let Some(rt) = rx_rts.get(&s.id) else {
+                continue;
+            };
             table.rx.push(RxEntry {
-                rt: Arc::clone(&rx_rts[&s.id]),
+                rt: Arc::clone(rt),
                 first_ch: s.first_channel as usize - 1,
             });
         }
         self.table.publish(table, hostclock::host_ns());
 
+        for (id, msg) in &errors {
+            if ctl.stream_errors.get(id) != Some(msg) {
+                log::error!(
+                    "{msg}; the stream stays off until this is fixed (retried every few seconds)"
+                );
+            }
+        }
+        for id in ctl.stream_errors.keys() {
+            let exists = new.tx_streams.iter().any(|s| &s.id == id)
+                || new.rx_streams.iter().any(|s| &s.id == id && s.enabled);
+            if !errors.contains_key(id) && exists {
+                log::info!("{id}: stream is running again");
+            }
+        }
         let old = std::mem::replace(&mut ctl.config, new);
         ctl.tx = tx_rts;
         ctl.rx = rx_rts;
+        ctl.stream_errors = errors;
         let cfg = &ctl.config;
         ctl.sdp_versions
             .retain(|id, _| cfg.tx_streams.iter().any(|s| &s.id == id));
@@ -301,8 +445,8 @@ impl Engine {
                 priority2: cfg.ptp.priority2,
             });
         }
-        if save && (old.interface != cfg.interface || old.api.bind != cfg.api.bind) {
-            log::warn!("interface / api.bind changes take effect after an engine restart");
+        if from_api && old.interface != cfg.interface {
+            log::warn!("interface changes take effect after an engine restart");
         }
         self.sap_dirty.store(true, Ordering::Release);
         Ok(())
@@ -315,38 +459,75 @@ impl Engine {
 
     /// Current local announcements for SAP: one per enabled transmit
     /// stream. Session versions increase whenever the SDP content changes.
+    /// Empty while announcements are held (see [`AnnouncedGm`]).
     pub fn local_announcements(&self) -> Vec<LocalAnnouncement> {
-        let gm = self.clock_status().gm_identity;
+        let status = self.clock_status();
+        let since_start = hostclock::host_ns().saturating_sub(self.info.started_host_ns);
         let mut ctl = self.lock();
         let ctl = &mut *ctl;
+        let Some(gm) = ctl
+            .announced_gm
+            .update(&status, self.info.clock_identity, since_start)
+        else {
+            return Vec::new();
+        };
+        self.build_announcements(ctl, gm, true)
+    }
+
+    /// Builds the SDPs of the enabled transmit streams with `gm` as
+    /// `ts-refclk`. With `commit`, the per-stream session versions are
+    /// advanced when the content changed; without, the current (or next)
+    /// version is used and nothing is recorded.
+    fn build_announcements(
+        &self,
+        ctl: &mut Control,
+        gm: ClockIdentity,
+        commit: bool,
+    ) -> Vec<LocalAnnouncement> {
         let ip = self.info.ip;
         let now_s = hostclock::realtime_ns() / 1_000_000_000;
+        let dests = ctl.config.resolved_tx_dests(ip);
         let mut out = Vec::new();
-        for (i, s) in ctl.config.tx_streams.iter().enumerate() {
+        for (s, dest) in ctl.config.tx_streams.iter().zip(dests) {
             if !s.enabled {
                 continue;
             }
+            let name = if s.name.trim().is_empty() {
+                // Dante ignores flows with an empty s= line (SPEC 5).
+                let last = s.first_channel + s.channels - 1;
+                format!("{} {}-{last}", self.info.hostname, s.first_channel)
+            } else {
+                s.name.clone()
+            };
             let mut sdp = SdpStream::aes67_tx(
-                &s.name,
+                &name,
                 ip,
                 session_id_for(&s.id),
                 0,
-                config::resolve_dest(s, i, ip),
+                dest,
                 s.port,
                 s.channels as u16,
                 gm.0,
                 ctl.config.ptp.domain,
             );
             let signature = sdp.generate();
-            let v = ctl.sdp_versions.entry(s.id.clone()).or_insert(SdpVersion {
-                signature: String::new(),
-                version: 0,
-            });
-            if v.signature != signature {
-                v.version = (v.version + 1).max(now_s);
-                v.signature = signature;
-            }
-            sdp.session_version = v.version;
+            let version = match ctl.sdp_versions.get_mut(&s.id) {
+                Some(v) if v.signature == signature => v.version,
+                Some(v) if commit => {
+                    v.version = (v.version + 1).max(now_s);
+                    v.signature = signature;
+                    v.version
+                }
+                Some(v) => (v.version + 1).max(now_s),
+                None if commit => {
+                    let version = now_s.max(1);
+                    ctl.sdp_versions
+                        .insert(s.id.clone(), SdpVersion { signature, version });
+                    version
+                }
+                None => now_s.max(1),
+            };
+            sdp.session_version = version;
             sdp.raw = sdp.generate();
             out.push(LocalAnnouncement {
                 stream_id: s.id.clone(),
@@ -356,9 +537,13 @@ impl Engine {
         out
     }
 
-    /// The SDP we announce for a transmit stream, if enabled.
+    /// The SDP we announce (or will announce) for a transmit stream, if
+    /// enabled.
     pub fn tx_sdp(&self, id: &str) -> Option<String> {
-        self.local_announcements()
+        let mut ctl = self.lock();
+        let ctl = &mut *ctl;
+        let gm = ctl.announced_gm.gm.unwrap_or(self.info.clock_identity);
+        self.build_announcements(ctl, gm, false)
             .into_iter()
             .find(|a| a.stream_id == id)
             .map(|a| a.sdp.raw)
@@ -383,12 +568,13 @@ impl Engine {
         let driver_running = h.driver_state.load(Ordering::Acquire) == DRIVER_STATE_IO_RUNNING;
         let ctl = self.lock();
         let ip = self.info.ip;
+        let dests = ctl.config.resolved_tx_dests(ip);
         let tx: Vec<Value> = ctl
             .config
             .tx_streams
             .iter()
-            .enumerate()
-            .map(|(i, s)| {
+            .zip(dests)
+            .map(|(s, dest)| {
                 let st = ctl
                     .tx
                     .get(&s.id)
@@ -398,7 +584,8 @@ impl Engine {
                     "id": s.id,
                     "name": s.name,
                     "enabled": s.enabled,
-                    "dest": config::resolve_dest(s, i, ip).to_string(),
+                    "error": ctl.stream_errors.get(&s.id),
+                    "dest": dest.to_string(),
                     "port": s.port,
                     "channels": s.channels,
                     "first_channel": s.first_channel,
@@ -414,13 +601,18 @@ impl Engine {
             .config
             .rx_streams
             .iter()
-            .map(|s| rx_status(s, ctl.rx.get(&s.id).map(|r| &**r), now))
+            .map(|s| {
+                let mut v = rx_status(s, ctl.rx.get(&s.id).map(|r| &**r), now);
+                v["error"] = json!(ctl.stream_errors.get(&s.id));
+                v
+            })
             .collect();
         drop(ctl);
         json!({
             "version": ea_core::VERSION,
             "hostname": self.info.hostname,
             "interface": self.info.iface.name,
+            "interface_error": self.info.interface_warning,
             "ip": ip.to_string(),
             "engine_state": h.engine_state.load(Ordering::Acquire),
             "sample_rate": EA_SAMPLE_RATE,
@@ -444,6 +636,7 @@ impl Engine {
             },
             "tx": tx,
             "rx": rx,
+            "discovered_dropped": self.discovery.dropped(),
         })
     }
 
@@ -454,6 +647,32 @@ impl Engine {
             "rec": Meters::load(&self.meters.rec),
         })
     }
+}
+
+/// True if stream `id` is new in `new` or differs from `old`.
+fn stream_changed(old: &Config, new: &Config, id: &str) -> bool {
+    let tx = |c: &Config| c.tx_streams.iter().find(|s| s.id == id).cloned();
+    let rx = |c: &Config| c.rx_streams.iter().find(|s| s.id == id).cloned();
+    tx(old) != tx(new) || rx(old) != rx(new)
+}
+
+/// Checks for fields only the API path enforces: a changed `interface`
+/// must exist with an IPv4 address (a typo would otherwise only show up as
+/// a failed start after the next reboot), and `api.bind` may only be
+/// changed back to the default (the menu bar app only knows that address).
+fn check_api_only_fields(old: &Config, new: &Config) -> Result<(), ApiError> {
+    if new.interface != old.interface && !new.interface.is_empty() {
+        let list = crate::netif::list()
+            .map_err(|e| ApiError::internal(format!("listing network interfaces: {e}")))?;
+        crate::netif::select(&list, &new.interface).map_err(ApiError::bad_request)?;
+    }
+    if new.api.bind != old.api.bind && new.api.bind != config::DEFAULT_API_BIND {
+        return Err(ApiError::bad_request(format!(
+            "api.bind can only be {} in 0.0.1",
+            config::DEFAULT_API_BIND
+        )));
+    }
+    Ok(())
 }
 
 fn rx_status(s: &RxStreamConfig, rt: Option<&RxRuntime>, now: u64) -> Value {
@@ -487,6 +706,93 @@ fn rx_status(s: &RxStreamConfig, rt: Option<&RxRuntime>, now: u64) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn status(role: PtpRole, ptp_enabled: bool, gm: u8) -> ClockStatus {
+        ClockStatus {
+            mode: ea_core::ptp::PtpMode::Auto,
+            ptp_enabled,
+            role,
+            locked: role == PtpRole::Follower,
+            gm_identity: ClockIdentity([gm; 8]),
+            offset_ns: 0,
+            mean_path_delay_ns: 0,
+            epoch: 0,
+        }
+    }
+
+    #[test]
+    fn announced_gm_holds_and_follows() {
+        let own = ClockIdentity([1; 8]);
+        let mut a = AnnouncedGm::default();
+        // Listening at start: hold (no SDP naming our silent clock).
+        assert_eq!(a.update(&status(PtpRole::Listening, true, 1), own, 0), None);
+        assert_eq!(
+            a.update(
+                &status(PtpRole::Listening, true, 1),
+                own,
+                SAP_GM_GRACE_NS - 1
+            ),
+            None
+        );
+        // Following the real GM: announce it.
+        let gm = ClockIdentity([9; 8]);
+        assert_eq!(
+            a.update(&status(PtpRole::Follower, true, 9), own, 2),
+            Some(gm)
+        );
+        // Master lost (Listening again): holdover keeps the GM.
+        assert_eq!(
+            a.update(
+                &status(PtpRole::Listening, true, 1),
+                own,
+                SAP_GM_GRACE_NS * 9
+            ),
+            Some(gm)
+        );
+        // Leading: our own identity.
+        assert_eq!(
+            a.update(&status(PtpRole::Leader, true, 1), own, 3),
+            Some(own)
+        );
+        // No PTP at all: announce at once with our identity.
+        let mut b = AnnouncedGm::default();
+        assert_eq!(
+            b.update(&status(PtpRole::Listening, false, 1), own, 0),
+            Some(own)
+        );
+        // PTP on but no master ever (follower mode): after the grace period.
+        let mut c = AnnouncedGm::default();
+        assert_eq!(
+            c.update(&status(PtpRole::Listening, true, 1), own, SAP_GM_GRACE_NS),
+            Some(own)
+        );
+    }
+
+    #[test]
+    fn changed_streams() {
+        let old = Config::initial("h");
+        let mut new = old.clone();
+        assert!(!stream_changed(&old, &new, "tx-1"));
+        new.tx_streams[0].name = "x".into();
+        assert!(stream_changed(&old, &new, "tx-1"));
+        assert!(!stream_changed(&old, &new, "rx-1"));
+        new.rx_streams.push(RxStreamConfig {
+            id: "rx-1".into(),
+            ..RxStreamConfig::default()
+        });
+        assert!(stream_changed(&old, &new, "rx-1"));
+        let mut b = old.clone();
+        b.api.bind = "127.0.0.1:47801".into();
+        assert!(check_api_only_fields(&old, &b).is_err());
+        assert!(check_api_only_fields(&b, &old).is_ok());
+        let mut i = old.clone();
+        i.interface = "no-such-if0".into();
+        assert_eq!(check_api_only_fields(&old, &i).unwrap_err().status, 400);
+        i.interface = "lo".into();
+        if cfg!(target_os = "linux") {
+            check_api_only_fields(&old, &i).unwrap();
+        }
+    }
 
     #[test]
     fn dbfs_conversion() {

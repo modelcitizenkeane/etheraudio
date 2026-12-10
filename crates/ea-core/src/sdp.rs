@@ -43,6 +43,11 @@ pub struct SdpStream {
     pub session_id: u64,
     /// Origin session version.
     pub session_version: u64,
+    /// Origin username (`o=` first field; `-` when none).
+    pub origin_username: String,
+    /// Origin session id exactly as written (it may exceed u64, in which
+    /// case `session_id` is 0).
+    pub origin_session: String,
     /// Destination address (`c=`; media-level overrides session-level).
     pub dest_ip: Ipv4Addr,
     /// Multicast TTL from `c=addr/ttl` (None for unicast or when absent).
@@ -99,6 +104,8 @@ impl SdpStream {
             origin_ip,
             session_id,
             session_version,
+            origin_username: "-".to_owned(),
+            origin_session: session_id.to_string(),
             dest_ip,
             ttl: mc.then_some(16),
             port,
@@ -134,7 +141,7 @@ impl SdpStream {
     /// emitted for multicast when `source_filter_ip` is set;
     /// `a=ts-refclk` only when a grandmaster identity is set;
     /// `a=framecount` / `a=mediaclk` only when set. Newlines in `name` are
-    /// replaced by spaces.
+    /// replaced by spaces; an empty name is written as a single space.
     pub fn generate(&self) -> String {
         let mut s = String::with_capacity(512);
         let conn = if self.is_multicast() {
@@ -142,11 +149,16 @@ impl SdpStream {
         } else {
             format!("IN IP4 {}", self.dest_ip)
         };
-        let name: String = self
+        let mut name: String = self
             .name
             .chars()
             .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
             .collect();
+        if name.trim().is_empty() {
+            // RFC 4566 5.3: s= must not be empty; a single space is the
+            // "no name" value.
+            name = " ".to_owned();
+        }
         let domain = self.ts_refclk_domain.unwrap_or(0);
         // Writing to a String cannot fail.
         let _ = write!(
@@ -205,20 +217,18 @@ impl SdpStream {
     /// media-level `c=` (media wins); `a=rtpmap` L16/L24; float `a=ptime`;
     /// `a=framecount`; `a=ts-refclk` (IEEE1588-2008/2019); `a=mediaclk`
     /// with offset; `a=source-filter`; `i=`; unknown lines and attributes
-    /// are ignored. Only the first `m=audio` section is used; attributes
-    /// may be session- or media-level (media wins).
+    /// are ignored. Every `m=` section is evaluated on its own (with
+    /// session-level `c=`, `i=` and attributes as defaults; media wins) and
+    /// the first `m=audio` section with an L16/L24 payload type is used, so
+    /// a video section or an AM824 section before it does not hide it. If
+    /// none qualifies, the error of the first `m=audio` section is returned.
     pub fn parse(text: &str) -> Result<SdpStream, SdpError> {
-        let mut origin: Option<(u64, u64, Ipv4Addr)> = None;
+        let mut origin: Option<Origin> = None;
         let mut name: Option<String> = None;
         let mut session_info: Option<String> = None;
-        let mut media_info: Option<String> = None;
         let mut session_conn: Option<(Ipv4Addr, Option<u8>)> = None;
-        let mut media_conn: Option<(Ipv4Addr, Option<u8>)> = None;
-        let mut media: Option<(u16, Vec<u8>)> = None;
         let mut session_attrs = Attrs::default();
-        let mut media_attrs = Attrs::default();
-        // 0 = session level, 1 = in our audio section, 2 = after it / other media.
-        let mut level = 0u8;
+        let mut sections: Vec<MediaSection<'_>> = Vec::new();
 
         for raw_line in text.split('\n') {
             let line = raw_line.trim_end_matches('\r').trim_start();
@@ -227,37 +237,140 @@ impl SdpStream {
             }
             let (kind, value) = (line.as_bytes()[0], &line[2..]);
             if kind == b'm' {
-                if level == 0 && value.starts_with("audio ") {
-                    media = Some(parse_media(line, value)?);
-                    level = 1;
-                } else {
-                    level = 2;
-                }
+                sections.push(MediaSection {
+                    line,
+                    value,
+                    audio: value.starts_with("audio "),
+                    lines: Vec::new(),
+                });
                 continue;
             }
-            if level == 2 {
+            if let Some(sec) = sections.last_mut() {
+                sec.lines.push((kind, value, line));
                 continue;
             }
-            match (kind, level) {
-                (b'o', 0) => origin = Some(parse_origin(line, value)?),
-                (b's', 0) => name = Some(value.trim().to_owned()),
-                (b'i', 0) => session_info = Some(value.trim().to_owned()),
-                (b'i', _) => media_info = Some(value.trim().to_owned()),
-                (b'c', 0) => session_conn = Some(parse_conn(line, value)?),
-                (b'c', _) => media_conn = Some(parse_conn(line, value)?),
-                (b'a', 0) => session_attrs.apply(value),
-                (b'a', _) => media_attrs.apply(value),
+            match kind {
+                b'o' => origin = Some(parse_origin(line, value)?),
+                b's' => name = Some(value.trim().to_owned()),
+                b'i' => session_info = Some(value.trim().to_owned()),
+                b'c' => session_conn = Some(parse_conn(line, value)?),
+                b'a' => session_attrs.apply(value),
                 _ => {}
             }
         }
 
-        let (session_id, session_version, origin_ip) =
-            origin.ok_or(SdpError::Missing("o= origin"))?;
-        let (port, pts) = media.ok_or(SdpError::Missing("m=audio"))?;
-        let (dest_ip, ttl) = media_conn
+        let origin = origin.ok_or(SdpError::Missing("o= origin"))?;
+        let mut first_err: Option<SdpError> = None;
+        for sec in sections.iter().filter(|s| s.audio) {
+            match sec.evaluate(session_conn, &session_attrs) {
+                Ok(m) => {
+                    return Ok(SdpStream {
+                        name: name.unwrap_or_default(),
+                        info: m.info.or(session_info),
+                        origin_ip: origin.ip,
+                        session_id: origin.id,
+                        session_version: origin.version,
+                        origin_username: origin.username,
+                        origin_session: origin.session,
+                        dest_ip: m.dest_ip,
+                        ttl: if m.dest_ip.is_multicast() {
+                            m.ttl
+                        } else {
+                            None
+                        },
+                        port: m.port,
+                        payload_type: m.payload_type,
+                        encoding: m.encoding,
+                        sample_rate: m.sample_rate,
+                        channels: m.channels,
+                        ptime_ms: m.ptime_ms,
+                        framecount: m.attrs.framecount,
+                        mediaclk_offset: m.attrs.mediaclk_offset,
+                        ts_refclk_gm: m.attrs.gm,
+                        ts_refclk_domain: m.attrs.gm_domain.or(m.attrs.clock_domain),
+                        source_filter_ip: m.attrs.source_filter,
+                        raw: text.to_owned(),
+                    });
+                }
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                }
+            }
+        }
+        Err(first_err.unwrap_or(SdpError::Missing("m=audio")))
+    }
+
+    /// The SAP/SDP session identity (RFC 4566 `o=` username, session id
+    /// text and origin address): announcements with the same identity
+    /// describe the same session (SPEC 5).
+    pub fn session_identity(&self) -> (String, String, Ipv4Addr) {
+        let session = if self.origin_session.is_empty() {
+            self.session_id.to_string()
+        } else {
+            self.origin_session.clone()
+        };
+        let user = if self.origin_username.is_empty() {
+            "-".to_owned()
+        } else {
+            self.origin_username.clone()
+        };
+        (user, session, self.origin_ip)
+    }
+}
+
+/// The parsed `o=` line.
+struct Origin {
+    username: String,
+    session: String,
+    id: u64,
+    version: u64,
+    ip: Ipv4Addr,
+}
+
+/// One `m=` section: its line and the lines that follow it.
+struct MediaSection<'a> {
+    line: &'a str,
+    value: &'a str,
+    audio: bool,
+    lines: Vec<(u8, &'a str, &'a str)>,
+}
+
+/// What one usable audio section yields.
+struct AudioMedia {
+    info: Option<String>,
+    dest_ip: Ipv4Addr,
+    ttl: Option<u8>,
+    port: u16,
+    payload_type: u8,
+    encoding: Encoding,
+    sample_rate: u32,
+    channels: u16,
+    ptime_ms: f64,
+    attrs: Attrs,
+}
+
+impl MediaSection<'_> {
+    fn evaluate(
+        &self,
+        session_conn: Option<(Ipv4Addr, Option<u8>)>,
+        session_attrs: &Attrs,
+    ) -> Result<AudioMedia, SdpError> {
+        let (port, pts) = parse_media(self.line, self.value)?;
+        let mut info = None;
+        let mut conn = None;
+        let mut attrs = Attrs::default();
+        for &(kind, value, line) in &self.lines {
+            match kind {
+                b'i' => info = Some(value.trim().to_owned()),
+                b'c' => conn = Some(parse_conn(line, value)?),
+                b'a' => attrs.apply(value),
+                _ => {}
+            }
+        }
+        let (dest_ip, ttl) = conn
             .or(session_conn)
             .ok_or(SdpError::Missing("c= connection"))?;
-        let a = media_attrs.merged_over(session_attrs);
+        let a = attrs.merged_over(session_attrs.clone());
 
         // Pick the first payload type of the m= line that has an L16/L24 rtpmap.
         let mut unsupported: Option<String> = None;
@@ -281,7 +394,6 @@ impl SdpStream {
         if sample_rate == 0 || channels == 0 {
             return Err(SdpError::Missing("valid rtpmap rate/channels"));
         }
-
         let ptime_ms = a
             .ptime
             .or_else(|| {
@@ -289,33 +401,23 @@ impl SdpStream {
                     .map(|fc| fc as f64 * 1000.0 / sample_rate as f64)
             })
             .unwrap_or(1.0);
-
-        Ok(SdpStream {
-            name: name.unwrap_or_default(),
-            info: media_info.or(session_info),
-            origin_ip,
-            session_id,
-            session_version,
+        Ok(AudioMedia {
+            info,
             dest_ip,
-            ttl: if dest_ip.is_multicast() { ttl } else { None },
+            ttl,
             port,
             payload_type,
             encoding,
             sample_rate,
             channels,
             ptime_ms,
-            framecount: a.framecount,
-            mediaclk_offset: a.mediaclk_offset,
-            ts_refclk_gm: a.gm,
-            ts_refclk_domain: a.gm_domain.or(a.clock_domain),
-            source_filter_ip: a.source_filter,
-            raw: text.to_owned(),
+            attrs: a,
         })
     }
 }
 
 /// Attribute values collected at one level (session or media).
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Attrs {
     rtpmaps: Vec<(u8, String, u32, u16)>,
     ptime: Option<f64>,
@@ -407,7 +509,7 @@ fn malformed(line: &str) -> SdpError {
 }
 
 /// `o=<user> <sess-id> <sess-version> IN IP4 <addr>`
-fn parse_origin(line: &str, v: &str) -> Result<(u64, u64, Ipv4Addr), SdpError> {
+fn parse_origin(line: &str, v: &str) -> Result<Origin, SdpError> {
     let f: Vec<&str> = v.split_whitespace().collect();
     if f.len() < 6 || !f[3].eq_ignore_ascii_case("IN") {
         return Err(malformed(line));
@@ -420,7 +522,13 @@ fn parse_origin(line: &str, v: &str) -> Result<(u64, u64, Ipv4Addr), SdpError> {
     let id = f[1].parse().unwrap_or(0);
     let ver = f[2].parse().unwrap_or(0);
     let ip = f[5].parse().map_err(|_| malformed(line))?;
-    Ok((id, ver, ip))
+    Ok(Origin {
+        username: f[0].to_owned(),
+        session: f[1].to_owned(),
+        id,
+        version: ver,
+        ip,
+    })
 }
 
 /// `c=IN IP4 <addr>[/<ttl>[/<count>]]`
@@ -766,6 +874,112 @@ a=ts-refclk:ptp=traceable\r\n";
             SdpStream::parse(bad_c),
             Err(SdpError::Malformed(_))
         ));
+    }
+
+    #[test]
+    fn first_usable_audio_section_wins() {
+        // RT-6: an ST 2110 session with video first, then L24 audio.
+        let combo = "v=0\r\n\
+o=- 7 1 IN IP4 10.0.0.9\r\n\
+s=Cam 1\r\n\
+t=0 0\r\n\
+m=video 5000 RTP/AVP 96\r\n\
+c=IN IP4 239.1.1.1/32\r\n\
+a=rtpmap:96 raw/90000\r\n\
+a=ptime:9\r\n\
+m=audio 5004 RTP/AVP 97\r\n\
+c=IN IP4 239.1.1.2/32\r\n\
+a=rtpmap:97 L24/48000/2\r\n\
+a=ptime:1\r\n";
+        let s = SdpStream::parse(combo).unwrap();
+        assert_eq!(s.dest_ip, Ipv4Addr::new(239, 1, 1, 2));
+        assert_eq!((s.port, s.payload_type, s.channels), (5004, 97, 2));
+        assert_eq!(s.ptime_ms, 1.0);
+        // AM824 first, then L24: the L24 section is used, with its own
+        // attributes (not the AM824 section's).
+        let am = "v=0\n\
+o=- 8 1 IN IP4 10.0.0.9\n\
+s=AES3\n\
+c=IN IP4 239.1.1.5/32\n\
+t=0 0\n\
+a=ptime:1\n\
+m=audio 5004 RTP/AVP 96\n\
+a=rtpmap:96 AM824/48000/2\n\
+a=framecount:6\n\
+m=audio 5006 RTP/AVP 98\n\
+c=IN IP4 239.1.1.6/32\n\
+a=rtpmap:98 L24/48000/8\n";
+        let s = SdpStream::parse(am).unwrap();
+        assert_eq!((s.dest_ip, s.port), (Ipv4Addr::new(239, 1, 1, 6), 5006));
+        assert_eq!((s.encoding, s.channels), (Encoding::L24, 8));
+        assert_eq!(s.framecount, None);
+        assert_eq!(s.ptime_ms, 1.0, "session-level ptime inherited");
+        // Session-level c= is inherited by a later section.
+        let inherit = am.replace("c=IN IP4 239.1.1.6/32\n", "");
+        assert_eq!(
+            SdpStream::parse(&inherit).unwrap().dest_ip,
+            Ipv4Addr::new(239, 1, 1, 5)
+        );
+        // Only unusable sections: the first audio section's error.
+        let only_am = am.split("m=audio 5006").next().unwrap().to_owned();
+        assert_eq!(
+            SdpStream::parse(&only_am),
+            Err(SdpError::UnsupportedEncoding("AM824".into()))
+        );
+    }
+
+    #[test]
+    fn origin_identity() {
+        let t = "o=alice 99999999999999999999 3 IN IP4 10.7.7.7\nc=IN IP4 239.1.1.1/1\nm=audio 5004 RTP/AVP 97\na=rtpmap:97 L24/48000/2\n";
+        let s = SdpStream::parse(t).unwrap();
+        assert_eq!(s.session_id, 0);
+        assert_eq!(s.origin_username, "alice");
+        assert_eq!(s.origin_session, "99999999999999999999");
+        assert_eq!(
+            s.session_identity(),
+            (
+                "alice".to_owned(),
+                "99999999999999999999".to_owned(),
+                Ipv4Addr::new(10, 7, 7, 7)
+            )
+        );
+        let ours = SdpStream::aes67_tx(
+            "x",
+            Ipv4Addr::LOCALHOST,
+            42,
+            1,
+            Ipv4Addr::new(239, 69, 0, 1),
+            5004,
+            1,
+            GM,
+            0,
+        );
+        assert_eq!(ours.session_identity().0, "-");
+        assert_eq!(ours.session_identity().1, "42");
+        let back = SdpStream::parse(&ours.generate()).unwrap();
+        assert_eq!(back.session_identity(), ours.session_identity());
+    }
+
+    #[test]
+    fn empty_name_is_a_space() {
+        let s = SdpStream::aes67_tx(
+            " ",
+            Ipv4Addr::LOCALHOST,
+            1,
+            1,
+            Ipv4Addr::new(239, 69, 0, 1),
+            5004,
+            1,
+            GM,
+            0,
+        );
+        let g = s.generate();
+        assert!(g.contains("\r\ns= \r\n"), "{g}");
+        let s = SdpStream {
+            name: String::new(),
+            ..s
+        };
+        assert!(s.generate().contains("\r\ns= \r\n"));
     }
 
     #[test]

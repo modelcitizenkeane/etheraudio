@@ -89,7 +89,8 @@ private:
         SendFailed,    // request could not be sent
         NoReply,       // timed out or receive error
         BadReply,      // malformed reply
-        EngineError,   // engine replied with a nonzero status
+        EngineNotReady,   // engine replied EA_SHM_STATUS_NOT_READY
+        EngineBadVersion, // engine replied EA_SHM_STATUS_BAD_VERSION
         MapFailed,     // mach_vm_map failed
         BadHeader,     // region failed validation
     };

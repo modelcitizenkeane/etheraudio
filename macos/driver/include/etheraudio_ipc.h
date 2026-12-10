@@ -24,11 +24,9 @@
 #ifndef ETHERAUDIO_IPC_H
 #define ETHERAUDIO_IPC_H
 
-#include <mach/mach.h>
-#include <stddef.h>
-#include <stdint.h>
-
-#include "etheraudio_shm.h"
+/* The constants below need no Mach headers, so platform-independent code
+ * (DriverCore.hpp and its Linux unit tests) can use them; the message
+ * structs further down are Apple only. */
 
 /** launchd Mach service name of the engine's shm server. */
 #define EA_MACH_SERVICE "church.thebarn.etheraudio.engine.shm"
@@ -40,12 +38,23 @@
 /** Driver-side receive timeout for the reply, milliseconds. */
 #define EA_IPC_RCV_TIMEOUT_MS 2000u
 
+/* ea_shm_reply_t.status values (SPEC 4). On any nonzero status the entry
+ * descriptor carries MACH_PORT_NULL. Mirrored in mach_ipc.rs, whose tests
+ * compare them with this file. */
 /** ea_shm_reply_t.status: success, `entry` carries the memory entry. */
 #define EA_SHM_STATUS_OK 0
 /** ea_shm_reply_t.status: the engine has not initialised the header yet. */
 #define EA_SHM_STATUS_NOT_READY 1
 /** ea_shm_reply_t.status: unsupported proto_version in the request. */
 #define EA_SHM_STATUS_BAD_VERSION 2
+
+#if defined(__APPLE__)
+
+#include <mach/mach.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "etheraudio_shm.h"
 
 /** Request: driver -> engine. */
 typedef struct {
@@ -94,5 +103,7 @@ EA_IPC_STATIC_ASSERT(offsetof(ea_shm_reply_t, size) == 40, "reply size");
 EA_IPC_STATIC_ASSERT(offsetof(ea_shm_reply_t, shm_version) == 48, "reply shm_version");
 EA_IPC_STATIC_ASSERT(offsetof(ea_shm_reply_t, status) == 52, "reply status");
 EA_IPC_STATIC_ASSERT(sizeof(ea_shm_reply_t) == 56, "ea_shm_reply_t size");
+
+#endif /* __APPLE__ */
 
 #endif /* ETHERAUDIO_IPC_H */

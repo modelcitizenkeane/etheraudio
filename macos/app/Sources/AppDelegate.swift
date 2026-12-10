@@ -18,6 +18,8 @@
 //   Open Audio MIDI Setup
 //   View Log
 //   ---
+//   Open at Login                   (check mark; LoginItemController)
+//   ---
 //   Quit EtherAudio                 Cmd-Q
 //
 // All UI work happens on the main thread. The poller performs its network
@@ -43,6 +45,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// Separator after the status lines; status items are inserted before it.
     private let statusSeparator = NSMenuItem.separator()
     private var routingWindow: RoutingWindowController?
+    /// "Open at Login" toggle; its check mark is refreshed when the menu opens.
+    private var loginItemMenuItem: NSMenuItem?
     /// Last presentation applied, to skip redundant UI updates.
     private var lastPresentation: StatusPresentation?
 
@@ -50,6 +54,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         installMainMenu()
+        // Register as a login item on the first launch of the installed
+        // copy, so the status icon comes back after a reboot (SPEC 10).
+        LoginItemController.applyFirstLaunchDefault()
         buildStatusItem()
 
         client.onUpdate = { [weak self] connection in
@@ -98,6 +105,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(actionItem("Open in Browser", #selector(openInBrowser(_:))))
         menu.addItem(actionItem("Open Audio MIDI Setup", #selector(openAudioMIDISetup(_:))))
         menu.addItem(actionItem("View Log", #selector(viewLog(_:))))
+        menu.addItem(NSMenuItem.separator())
+        let loginItem = actionItem(LoginItemPolicy.menuTitle, #selector(toggleOpenAtLogin(_:)))
+        LoginItemController.update(loginItem)
+        menu.addItem(loginItem)
+        loginItemMenuItem = loginItem
         menu.addItem(NSMenuItem.separator())
         menu.addItem(actionItem("Quit EtherAudio", #selector(quit(_:)), key: "q"))
     }
@@ -160,6 +172,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // Fresh data while the user looks at the menu; the result arrives
         // asynchronously and updates the open menu.
         client.refreshNow()
+        // The user may have changed it in System Settings meanwhile.
+        if let item = loginItemMenuItem {
+            LoginItemController.update(item)
+        }
     }
 
     // MARK: - Actions
@@ -181,6 +197,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func viewLog(_ sender: Any?) {
         SystemActions.openLogFile()
+    }
+
+    @objc func toggleOpenAtLogin(_ sender: Any?) {
+        LoginItemController.toggle()
+        if let item = loginItemMenuItem {
+            LoginItemController.update(item)
+        }
     }
 
     @objc func quit(_ sender: Any?) {

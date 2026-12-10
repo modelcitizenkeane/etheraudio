@@ -15,6 +15,7 @@
 //   - header validation and engine liveness (SPEC 3, 3.2)
 //   - ring index math and ring copy helpers for the IO paths (SPEC 3, 3.1)
 //   - host tick <-> ns conversion (mach_timebase_info numer/denom)
+//   - classification of the engine's Mach reply status (SPEC 4)
 //   - DeviceClock: origin / seed / free-run state machine (SPEC 3.2)
 //
 // Real-time safety: every function marked "RT-safe" performs no allocation,
@@ -23,6 +24,7 @@
 
 #pragma once
 
+#include "etheraudio_ipc.h"
 #include "etheraudio_shm.h"
 
 #include <algorithm>
@@ -399,6 +401,22 @@ inline void RingWrite(float* ring, uint64_t t, const float* src, uint32_t frames
     }
 }
 
+/// Sets `frames` frames of `ring` starting at media time t to silence,
+/// wrapping at the end. At most EA_RING_FRAMES frames are cleared. RT-safe.
+inline void RingZero(float* ring, uint64_t t, uint64_t frames) noexcept
+{
+    if (frames == 0) {
+        return;
+    }
+    const uint32_t n = uint32_t(std::min<uint64_t>(frames, EA_RING_FRAMES));
+    const uint32_t idx = RingFrameIndex(t, EA_RING_FRAMES);
+    const uint32_t first = std::min<uint32_t>(n, EA_RING_FRAMES - idx);
+    std::memset(ring + size_t(idx) * EA_MAX_CHANNELS, 0, size_t(first) * kBytesPerFrame);
+    if (first < n) {
+        std::memset(ring, 0, size_t(n - first) * kBytesPerFrame);
+    }
+}
+
 /// Copies `frames` interleaved frames out of `ring` starting at media time t,
 /// wrapping. frames must be <= EA_RING_FRAMES. RT-safe.
 inline void RingRead(const float* ring, uint64_t t, float* dst, uint32_t frames) noexcept
@@ -430,16 +448,56 @@ inline bool DeviceToMedia(uint64_t origin, double deviceSampleTime, uint64_t* ou
     return true;
 }
 
+/// The play ring frames [lo, hi) WritePlayback must zero before it publishes
+/// play_written_until, given the value it held before (`prevWrittenUntil`).
+///
+/// SPEC 3.1: the engine sends every play ring frame S with
+/// play_written_until - ring_frames/2 <= S < play_written_until as audio, so
+/// every frame in that window must belong to the current timeline. The window
+/// after this write ends at
+///   pwu = newTimeline ? end : max(prev, end)      (end = mediaStart + frames)
+/// and starts at pwu - ring_frames/2. Frames [mediaStart, end) are written
+/// now. Below mediaStart:
+///   - new timeline: nothing in the window was written on this timeline, so
+///     [pwu - ring_frames/2, mediaStart) is zeroed (StartIO, engine change,
+///     clock epoch change);
+///   - same timeline: frames below `prev` are valid (written or zeroed earlier
+///     on this timeline), so only a gap [max(prev, pwu - ring_frames/2),
+///     mediaStart) left by skipped HAL cycles or an engine-stale period is
+///     zeroed; contiguous writes zero nothing.
+/// Returns lo == hi when nothing has to be zeroed. RT-safe.
+inline void PlaybackZeroRange(uint64_t prevWrittenUntil,
+    uint64_t mediaStart,
+    uint32_t frames,
+    bool newTimeline,
+    uint64_t* outLo,
+    uint64_t* outHi) noexcept
+{
+    constexpr uint64_t kHalf = EA_RING_FRAMES / 2;
+    const uint64_t end = mediaStart + frames;
+    const uint64_t pwu = newTimeline ? end : std::max(prevWrittenUntil, end);
+    const uint64_t windowLo = pwu > kHalf ? pwu - kHalf : 0;
+    const uint64_t lo = newTimeline ? windowLo : std::max(prevWrittenUntil, windowLo);
+    *outLo = lo;
+    *outHi = lo < mediaStart ? mediaStart : lo;
+}
+
 /// Playback (SPEC 3.1): writes `frames` frames for media time mediaStart into
-/// the play ring of the region at `base`, then publishes
-/// play_written_until = max(play_written_until, mediaStart + frames) with
-/// release ordering.
+/// the play ring of the region at `base`, zeroes the frames of the engine's
+/// send window this timeline never wrote (see PlaybackZeroRange), then
+/// publishes play_written_until = max(play_written_until, mediaStart + frames)
+/// with release ordering, so the engine never sees the new value with stale
+/// frames below it.
 ///
 /// `newTimeline` must be true for the first write after the device clock
-/// started a new timeline (new origin after a clock step or engine change):
-/// play_written_until is then stored as is, so a backward clock step cannot
-/// leave it stuck in the "future" of the new timeline (where the engine would
-/// treat every new frame as stale and send silence). RT-safe.
+/// started a new timeline (StartIO, new origin after a clock step, or engine
+/// change): play_written_until is then stored as is, so a backward clock step
+/// cannot leave it stuck in the "future" of the new timeline (where the engine
+/// would treat every new frame as stale and send silence).
+///
+/// RT-safe. Cost: the zeroing is at most ring_frames/2 frames (2 MB memset),
+/// and only on the first write of a timeline or after a gap; contiguous
+/// writes only copy the HAL buffer.
 inline void WritePlayback(void* base,
     uint64_t mediaStart,
     const float* src,
@@ -450,7 +508,14 @@ inline void WritePlayback(void* base,
         return;
     }
     auto* h = static_cast<ea_shm_header_t*>(base);
-    RingWrite(PlayRing(base), mediaStart, src, frames);
+    float* ring = PlayRing(base);
+    // The driver is the only writer of play_written_until: relaxed is enough.
+    const uint64_t prev = h->play_written_until.load(std::memory_order_relaxed);
+    uint64_t zlo = 0;
+    uint64_t zhi = 0;
+    PlaybackZeroRange(prev, mediaStart, frames, newTimeline, &zlo, &zhi);
+    RingZero(ring, zlo, zhi - zlo);
+    RingWrite(ring, mediaStart, src, frames);
     if (newTimeline) {
         h->play_written_until.store(mediaStart + frames, std::memory_order_release);
     } else {
@@ -491,6 +556,38 @@ inline uint32_t ReadRecord(const void* base, uint64_t mediaStart, float* dst, ui
         std::memset(dst + size_t(lead + count) * EA_MAX_CHANNELS, 0, size_t(tail) * kBytesPerFrame);
     }
     return count;
+}
+
+// ---------------------------------------------------------------------------
+// Mach reply status (SPEC 4)
+// ---------------------------------------------------------------------------
+
+/// What the driver makes of a well-formed ea_shm_reply_t.
+enum class ShmReplyVerdict
+{
+    Ok,         ///< status 0, version matches, entry is a valid send right: map it
+    NotReady,   ///< status 1: engine header not initialised yet, retry later
+    BadVersion, ///< status 2: engine does not speak our protocol version
+    Malformed,  ///< anything else (unknown status, right on error, bad version)
+};
+
+/// Classifies the status fields of an ea_shm_reply_t (SPEC 4: 0 ok,
+/// 1 NOT_READY, 2 BAD_VERSION; on error the descriptor carries
+/// MACH_PORT_NULL). `entryValid` is MACH_PORT_VALID(entry.name). Every
+/// verdict other than Ok means the caller destroys the message's rights.
+inline ShmReplyVerdict ClassifyShmReply(int32_t status, uint32_t shmVersion, bool entryValid) noexcept
+{
+    switch (status) {
+    case EA_SHM_STATUS_OK:
+        return entryValid && shmVersion == EA_SHM_VERSION ? ShmReplyVerdict::Ok
+                                                          : ShmReplyVerdict::Malformed;
+    case EA_SHM_STATUS_NOT_READY:
+        return entryValid ? ShmReplyVerdict::Malformed : ShmReplyVerdict::NotReady;
+    case EA_SHM_STATUS_BAD_VERSION:
+        return entryValid ? ShmReplyVerdict::Malformed : ShmReplyVerdict::BadVersion;
+    default:
+        return ShmReplyVerdict::Malformed;
+    }
 }
 
 // ---------------------------------------------------------------------------

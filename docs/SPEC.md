@@ -61,6 +61,8 @@ EA_SAMPLE_RATE      = 48000
 EA_MAX_CHANNELS     = 64
 EA_RING_FRAMES      = 16384        // power of two
 EA_ZERO_TS_PERIOD   = 16384        // HAL zero timestamp period, frames
+EA_MAX_IO_FRAMES    = 6144         // largest single play ring write (HAL limit: 3/8 of the zero timestamp period)
+EA_PLAY_VALID_FRAMES = EA_RING_FRAMES − EA_MAX_IO_FRAMES = 10240
 ```
 
 Header (offsets in bytes):
@@ -105,7 +107,9 @@ Media sample time `M(host_ns) = anchor_sample + (host_ns − anchor_host_ns) / n
 
 The engine re-publishes the anchor at least every 100 ms. Small servo corrections change `ns_per_sample` and the anchor smoothly (the new anchor must agree with the previous mapping at the current instant within 1 µs). A step larger than 1 ms increments `clock_epoch`.
 
-Playback (apps → network): Core Audio hands the driver output for device sample time T (meaning "present at T"). The driver writes those frames into the play ring at media time T + origin (see 3.2) and then stores `play_written_until = max(...)` (release). Exception: on the first write of a new timeline (new StartIO, engine change, or `clock_epoch` change) the driver stores the value directly, so it may move backwards. The engine must tolerate `play_written_until` decreasing. The engine TX thread sends a packet covering media samples [S, S+48) once `M_now ≥ S + 48`. For any sample ≥ `play_written_until`, or when `driver_state != 1`, or when the frame is older than `play_written_until − ring_frames/2`, the engine sends silence.
+Playback (apps → network): Core Audio hands the driver output for device sample time T (meaning "present at T"). The driver writes those frames into the play ring at media time T + origin (see 3.2) and then stores `play_written_until = max(...)` (release). Exception: on the first write of a new timeline (new StartIO, engine change, or `clock_epoch` change) the driver stores the value directly, so it may move backwards. The engine must tolerate `play_written_until` decreasing. The engine TX thread sends a packet covering media samples [S, S+48) once `M_now ≥ S + 48`. For any sample ≥ `play_written_until`, or when `driver_state != 1`, or when the frame is older than `play_written_until − EA_PLAY_VALID_FRAMES`, the engine sends silence. (The window is wider than ring_frames/2 so HAL IO buffers up to 4096 frames, where `play_written_until` runs about two buffers ahead of the frames being sent, are not partly muted. It stays safe because a single driver write never exceeds EA_MAX_IO_FRAMES frames, so frames inside the window cannot be overwritten by a write that is not yet published; the driver must split or truncate larger writes.) The heartbeat play meters use the same window.
+
+Play ring hygiene (engine): the TX thread zeroes every play ring frame (all channels) once it is more than 5760 samples (100 ms meter window + 20 packets of TX catch-up) behind `M_now`, at most 2048 frames per wake, and zeroes the whole play ring when `clock_epoch` changes. So a frame the driver did not write on the current timeline (between `M_now` and the first write after StartIO, or a gap left by skipped HAL cycles) reads as silence, never as audio from an earlier IO session or timeline. This needs the driver to write at most `ring_frames − 5760` samples ahead of `M_now` (about two IO buffers of up to 4096 frames). Driver-side zeroing of unwritten frames on a new timeline is allowed and harmless.
 
 Recording (network → apps): an RTP packet with extended timestamp R is written into the rec ring at media time `R + rx_latency_samples` (default 5 ms = 240). The driver reads input for device sample time T from media time T + origin. The engine keeps the "future" half of the rec ring clean: on every RX thread wake it zeroes all frames in `[rec_zeroed_until, M_now + ring_frames/2)` and advances `rec_zeroed_until` (release). Packets landing at or after `M_now + ring_frames/2` or before `M_now` are counted as late/early and dropped.
 
@@ -162,7 +166,7 @@ RTP transmit:
 RTP receive:
 - Accept L24 and L16, 48 kHz, 1–8 ms or 125/250/333 µs packet times (frames = payload_len / (channels × bytes_per_sample)), up to 64 channels per stream.
 - Extend the 32-bit timestamp to 64 bits as the value congruent mod 2^32 closest to `M_now`.
-- Join the multicast group on the selected interface (`IP_ADD_MEMBERSHIP`; `IP_ADD_SOURCE_MEMBERSHIP` when the SDP has a source-filter). Bind `0.0.0.0:port` with `SO_REUSEADDR` and `SO_REUSEPORT`, and filter packets by destination via `IP_PKTINFO` (Linux) / `IP_RECVDSTADDR` (macOS) when several groups share a port.
+- Join the multicast group on the selected interface (`IP_ADD_MEMBERSHIP`; `IP_ADD_SOURCE_MEMBERSHIP` when the SDP has a source-filter). Multicast streams bind `group:port`, unicast streams bind `0.0.0.0:port`, all with `SO_REUSEADDR` and `SO_REUSEPORT`, and packets are filtered by destination via `IP_PKTINFO` (Linux) / `IP_RECVDSTADDR` (macOS) when several groups share a port. (Unicast datagrams go to only one socket of a reuse group, so a multicast stream's socket must never be bound to the wildcard address.)
 - Counters per stream: packets, bytes, lost (sequence gaps), late, early, malformed.
 
 SDP generated for each transmit stream (CRLF line endings):
@@ -186,14 +190,18 @@ a=recvonly
 a=source-filter: incl IN IP4 {dest_ip} {source_ip}     (multicast only)
 ```
 
-`gm_identity_hex_dashed` = 8-byte clock identity as `XX-XX-XX-XX-XX-XX-XX-XX` (uppercase). session_id = hash of stream id; session_version increments on change.
+`gm_identity_hex_dashed` = 8-byte clock identity as `XX-XX-XX-XX-XX-XX-XX-XX` (uppercase). session_id = hash of stream id; session_version increments on change. `stream_name` is never empty (RFC 4566): a blank configured name is announced as `{hostname} {first}-{last}`.
 
-SDP parser accepts the above plus common Dante/RAVENNA variants: session-level or media-level `c=`, `a=rtpmap` L16/L24, `a=ptime` float, `a=framecount`, `a=ts-refclk`, `a=mediaclk` with offset, `a=source-filter`, `i=`, extra unknown attributes ignored, LF or CRLF.
+The announced grandmaster follows the PTP role: the followed grandmaster while following, our own identity while leading. While listening (no master) the last announced value is kept (holdover). Until PTP has followed or led once, SAP announcements are held for at most the auto-mode listen period + 1 s (9 s) after start; then, or at once when PTP is disabled, our own identity is used.
+
+SDP parser accepts the above plus common Dante/RAVENNA variants: session-level or media-level `c=`, `a=rtpmap` L16/L24, `a=ptime` float, `a=framecount`, `a=ts-refclk`, `a=mediaclk` with offset, `a=source-filter`, `i=`, extra unknown attributes ignored, LF or CRLF. Each `m=` section is evaluated on its own (session-level `c=` and attributes as defaults); the first `m=audio` section with an L16/L24 payload type is used, whatever sections come before it.
 
 SAP (RFC 2974):
 - Send to 239.255.255.255:9875 (TTL 16), every 30 s per stream, plus once immediately on creation; send a deletion message (T bit) on removal and on clean shutdown.
 - Header: V=1, A=0 (IPv4), R=0, T, E=0, C=0, auth len 0, msg id hash = 16-bit hash of SDP origin line, originating source = interface IPv4, then `application/sdp\0`, then SDP.
-- Listen on the same group/port; keep a table of discovered streams keyed by (origin ip, msg id hash); when an announcement arrives whose SDP `o=` username, session id and origin address match an existing entry, it replaces that entry (a new session_version changes the hash, so the old entry must not linger); expire entries after 120 s without an announcement; delete on deletion message. Our own announcements are listed too, flagged `local: true`.
+- Listen on the same group/port; keep a table of discovered streams keyed by (origin ip, msg id hash); when an announcement arrives whose SDP `o=` username, session id and origin address match an existing entry, it replaces that entry (a new session_version changes the hash, so the old entry must not linger); expire entries after 120 s without an announcement; delete on deletion message. A deletion removes the entry with the same (SAP origin, msg id hash), or the entry with the same `o=` identity if the deletion's session_version is ≥ the entry's (deleting an older version never removes its replacement). Our own announcements are listed too, flagged `local: true`; received packets never replace or remove those entries (only our announcer does).
+- Discovered ids are `{origin_ip}-{sess-id}` for `o=- <digits>`, else `{origin_ip}-h{16 hex digits}` (hash of username and session id), so every `o=` identity gets its own URL-safe id.
+- Flood limits: at most 512 remote entries (new sessions beyond that are dropped and counted until entries expire), SDPs up to 4096 bytes, and at most 64 datagrams read per loop iteration so our announcements, expiry and shutdown are never starved.
 
 ## 6. PTP (ea_core::ptp)
 
@@ -202,7 +210,7 @@ SAP (RFC 2974):
 - Software timestamps: Linux `SO_TIMESTAMPNS` (CLOCK_REALTIME → converted to host_ns using a sampled REALTIME−MONOTONIC offset); macOS `SO_TIMESTAMP` (µs) similarly converted. If no kernel timestamp is available, use `host_ns` immediately after recv.
 - BMCA: dataset comparison per 1588 9.3.4 (priority1, clockClass, clockAccuracy, offsetScaledLogVariance, priority2, clockIdentity, then stepsRemoved). Foreign master qualification: 2 Announces within 4 announce intervals. Announce timeout 3 intervals.
 - Follower servo: offset = t2 − t1 − mean_path_delay; delay = ((t2 − t1) + (t4 − t3)) / 2 using two-step correction fields. Median-of-5 filter on delay, PI servo on offset (kp 0.7, ki 0.3 per sync, frequency clamp ±500 ppm). Step if |offset| > 1 ms (increment epoch). Locked when |offset| < 50 µs for 8 consecutive syncs; unlocked after one announceReceiptTimeout (3 announce intervals with no Announce, which also drops the master), after no Sync for max(2 s, 16 sync intervals), or when |offset| > 1 ms.
-- Leader mode (config `ptp.mode`: `follower` | `auto` | `leader`; default `auto`): in `auto`, become leader if no qualified foreign master after 4 announce intervals AND our dataset wins BMCA against any that appear later. Our defaults: priority1 250, clockClass 248, accuracy 0xFE, variance 0xFFFF, priority2 250, so any Dante or dedicated grandmaster wins. Leader sends Announce every 1 s (logAnnounceInterval 0), two-step Sync + Follow_Up every 125 ms (logSyncInterval −3), answers Delay_Req with Delay_Resp. Our time = free-run media clock (CLOCK_REALTIME-based, TAI offset 37 s, currentUtcOffsetValid set). Set DSCP EF (0xB8) on PTP sockets, TTL 1.
+- Leader mode (config `ptp.mode`: `follower` | `auto` | `leader`; default `auto`): in `auto`, become leader if no qualified foreign master after 4 announce intervals AND our dataset wins BMCA against any that appear later. Our defaults: priority1 250, clockClass 248, accuracy 0xFE, variance 0xFFFF, priority2 250, so any Dante or dedicated grandmaster wins. Leader sends Announce every 1 s (logAnnounceInterval 0), two-step Sync + Follow_Up every 125 ms (logSyncInterval −3), answers Delay_Req with Delay_Resp. Our time = free-run media clock (CLOCK_REALTIME-based, TAI offset 37 s, currentUtcOffsetValid set). The auto-mode listen period is max(4 announce intervals, 8 s) (8 s = 4 × the AES67 default announce interval of 2 s, so one lost Announce does not make us lead), and an auto port does not start leading while a foreign master that beats our dataset is still announcing (not timed out per its own interval), even if not yet qualified. Set DSCP EF (0xB8) on PTP sockets, TTL 1.
 - Clock identity: EUI-64 from the interface MAC (insert FF FE), or random if unavailable.
 - Pure logic (parse, serialize, BMCA, servo) is platform-independent and unit tested; sockets live in the engine.
 
@@ -242,8 +250,9 @@ Config file (JSON, created with defaults if missing; written atomically via temp
 }
 ```
 
-- `interface` empty = first non-loopback, up, IPv4 interface with multicast (prefer wired names en*/eth*/enp*).
-- `dest` empty at creation = auto `239.69.{ip_octet4}.{n}`, where n is the lowest value 1..254 not used by another TX stream's resolved destination. The engine resolves it once, when the stream is created (or when the config is first loaded), and saves the concrete address in the config, so deleting other streams never moves a stream's address. Dante receivers subscribe by address, so it must stay stable.
+- `interface` empty = first non-loopback, up, IPv4 interface with multicast (prefer wired names en*/eth*/enp*). At start the engine waits up to 30 s for such an interface (launchd starts it before DHCP is done) and only then falls back to loopback, with a warning in the status (`interface_error`). A configured interface that is missing or has no IPv4 falls back to automatic selection the same way. While running, the engine checks the interface every 3 s and exits with status 1 (launchd restarts it) when the selected interface vanished or its IPv4 address changed, or, for an automatic choice, when a better interface appeared (a real one while on loopback, a wired one while on another, or the configured one).
+- An existing config file that cannot be parsed or validated is renamed to `config.json.bad-<unix seconds>` and replaced by the defaults, so the API always comes up.
+- `dest` empty at creation = auto `239.69.{ip_octet4}.{n}`, where n is the lowest value 1..254 not used by another TX stream's resolved destination. The engine resolves it once, when the stream is created (or when the config is first loaded), and saves the concrete address in the config, so deleting other streams never moves a stream's address. Dante receivers subscribe by address, so it must stay stable. Exception: while the engine runs on loopback only as a fallback, empty destinations are resolved in memory and not saved.
 - `first_channel` is 1-based. TX channels read play ring channels first_channel..first_channel+channels−1. RX streams write rec ring channels starting at first_channel.
 - rx stream: `{ "id", "name", "enabled", "first_channel", "sdp" }`.
 
@@ -264,7 +273,9 @@ HTTP API (JSON, UTF-8; errors `{ "error": "message" }` with 4xx/5xx):
 | GET | `/api/v1/meters` | `{ play: [dBFS × channels_play], rec: [dBFS × channels_rec] }` peak over last 100 ms, floor −120 |
 | GET | `/`, `/app.js`, `/style.css` | web UI |
 
-Validation: channel ranges inside 1..64, TX channels 1..8, ids unique, addresses valid IPv4, port 1..65535. The API binds 127.0.0.1 only in 0.0.1 and rejects requests whose Host header is not `127.0.0.1:port` or `localhost:port` (DNS-rebinding guard).
+Validation: channel ranges inside 1..64, TX channels 1..8, ids unique, addresses valid IPv4, port 1..65535. Names at most 128 characters on one line; a TX name set through the API must not be blank; a name taken from a discovered SDP is shortened to 128 characters, not rejected. No two TX streams may use the same (dest, port). Streams may not use UDP ports 319, 320 or 9875, the SAP groups 239.255.255.255 and 224.2.127.254, the PTP groups 224.0.1.129–132, 224.0.0.0/24 or 240.0.0.0/4. `api.bind` must be `127.0.0.1:port` (the API rejects changing it to anything but the default), and a changed `interface` must exist with IPv4. The API binds 127.0.0.1 only in 0.0.1 and rejects requests whose Host header is not `127.0.0.1:port` or `localhost:port` (DNS-rebinding guard).
+
+Socket failures: the config held by the engine is always the user's. A stream whose socket cannot be created (port in use, failed join) is left out, reported as `error` on its entry in `/api/v1/status` (null otherwise), and retried every 5 s; the other streams keep running. An API request fails (5xx, nothing applied or saved) only if the stream it added or changed cannot get its socket.
 
 ## 8. CLI (`etheraudio`)
 

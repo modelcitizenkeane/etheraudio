@@ -139,6 +139,7 @@ for arch in $ARCHS; do
         $OPT_FLAGS \
         -framework AppKit \
         -framework WebKit \
+        -framework ServiceManagement \
         -o "$out" \
         "${SOURCES[@]}"
     SLICES+=("$out")

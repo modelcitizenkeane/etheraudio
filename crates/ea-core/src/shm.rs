@@ -34,6 +34,15 @@ pub const EA_MAX_CHANNELS: u32 = 64;
 pub const EA_RING_FRAMES: u32 = 16_384;
 /// HAL zero time stamp period in frames.
 pub const EA_ZERO_TS_PERIOD: u32 = 16_384;
+/// Largest number of frames the driver writes into the play ring in one
+/// write (SPEC 3.1). The HAL limits client IO buffers to about 3/8 of the
+/// zero time stamp period (6144 frames for 16384).
+pub const EA_MAX_IO_FRAMES: u32 = 6_144;
+/// The engine reads play ring frames `S` only when
+/// `play_written_until − EA_PLAY_VALID_FRAMES <= S < play_written_until`
+/// (SPEC 3.1). Frames further back may already be overwritten by a write
+/// of up to [`EA_MAX_IO_FRAMES`] frames that has not been published yet.
+pub const EA_PLAY_VALID_FRAMES: u32 = EA_RING_FRAMES - EA_MAX_IO_FRAMES;
 
 /// Byte size of one ring: frames × channels × 4.
 pub const EA_RING_BYTES: usize = EA_RING_FRAMES as usize * EA_MAX_CHANNELS as usize * 4;

@@ -681,6 +681,55 @@ mod tests {
         }
     }
 
+    /// The C mirror the driver compiles against.
+    const C_IPC_HEADER: &str = include_str!("../../../macos/driver/include/etheraudio_ipc.h");
+
+    /// Value of `#define NAME value` in the C header (first token after
+    /// the name), or None.
+    fn c_define(name: &str) -> Option<String> {
+        C_IPC_HEADER.lines().find_map(|line| {
+            let mut it = line.split_whitespace();
+            if it.next() == Some("#define") && it.next() == Some(name) {
+                it.next().map(str::to_owned)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn c_int(name: &str) -> i64 {
+        let v = c_define(name).unwrap_or_else(|| panic!("{name} not defined in etheraudio_ipc.h"));
+        let v = v.trim_end_matches(['u', 'U']);
+        match v.strip_prefix("0x") {
+            Some(hex) => i64::from_str_radix(hex, 16).unwrap(),
+            None => v.parse().unwrap(),
+        }
+    }
+
+    /// SPEC 4: status 0 ok / 1 NOT_READY / 2 BAD_VERSION, message ids and
+    /// service name agree with the C header.
+    #[test]
+    fn constants_match_c_header() {
+        assert_eq!(EA_SHM_STATUS_OK, 0);
+        assert_eq!(EA_SHM_STATUS_NOT_READY, 1);
+        assert_eq!(EA_SHM_STATUS_BAD_VERSION, 2);
+        assert_eq!(c_int("EA_SHM_STATUS_OK"), i64::from(EA_SHM_STATUS_OK));
+        assert_eq!(
+            c_int("EA_SHM_STATUS_NOT_READY"),
+            i64::from(EA_SHM_STATUS_NOT_READY)
+        );
+        assert_eq!(
+            c_int("EA_SHM_STATUS_BAD_VERSION"),
+            i64::from(EA_SHM_STATUS_BAD_VERSION)
+        );
+        assert_eq!(c_int("EA_MSG_ID_REQUEST"), i64::from(EA_MSG_ID_REQUEST));
+        assert_eq!(c_int("EA_MSG_ID_REPLY"), i64::from(EA_MSG_ID_REPLY));
+        assert_eq!(
+            c_define("EA_MACH_SERVICE").unwrap(),
+            format!("\"{EA_MACH_SERVICE}\"")
+        );
+    }
+
     #[test]
     fn allocate_is_page_aligned_and_zeroed() {
         let shm = MachShm::allocate(EA_SHM_TOTAL_SIZE).unwrap();
@@ -731,8 +780,9 @@ mod tests {
 
         // Wrong protocol version.
         let r = request(server.port, 99, EA_MSG_ID_REQUEST).unwrap();
-        let status = r.status;
+        let (status, name) = (r.status, r.entry.name);
         assert_eq!(status, EA_SHM_STATUS_BAD_VERSION);
+        assert_eq!(name, MACH_PORT_NULL);
 
         // Malformed message (wrong id): destroyed, the server keeps running.
         // Destroying our send-once reply right makes the kernel send a

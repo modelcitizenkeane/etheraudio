@@ -130,6 +130,32 @@ sign() {
     codesign --verify --strict --verbose=1 "$path"
 }
 
+# gatekeeper_note PKG SIGN_ID INSTALLER_SIGN_ID NOTARY_PROFILE: explains how
+# to install a pkg that is not notarized on another Mac. Prints nothing for a
+# notarized build. Gatekeeper blocks every non-notarized pkg that arrives with
+# a quarantine flag (AirDrop, browser, mail), signed or not, and macOS 15
+# removed the Control-click > Open override. See README.md, "Installing on
+# other Macs". Tested by tests/test-gatekeeper-note.sh.
+gatekeeper_note() {
+    local pkg_name
+    pkg_name="$(basename "$1")"
+    [ -z "$4" ] || return 0
+    if [ "$2" = "-" ]; then
+        echo "    note: contents ad-hoc signed (fine for testing)."
+    fi
+    if [ -z "$3" ]; then
+        echo "    note: installer unsigned and not notarized."
+    else
+        echo "    note: installer signed but not notarized."
+    fi
+    echo "    Gatekeeper blocks it on other Macs if it arrives by AirDrop, browser or mail."
+    echo "    To install there, use one of:"
+    echo "      sudo installer -pkg $pkg_name -target /"
+    echo "      xattr -d com.apple.quarantine $pkg_name   (then double-click it)"
+    echo "      double-click, then System Settings > Privacy & Security > Open Anyway"
+    echo "    Details: macos/packaging/README.md, \"Installing on other Macs\"."
+}
+
 # copy_clean SRC DST: copies a file or bundle without resource forks or
 # extended attributes (quarantine, Finder info), which break codesign.
 copy_clean() {
@@ -376,6 +402,4 @@ fi
 step "Done: $PRODUCT_PKG"
 ls -l "$PRODUCT_PKG"
 shasum -a 256 "$PRODUCT_PKG"
-if [ "$SIGN_ID" = "-" ]; then
-    echo "    note: ad-hoc signed; Gatekeeper will block it on other Macs (fine for local testing)"
-fi
+gatekeeper_note "$PRODUCT_PKG" "$SIGN_ID" "$INSTALLER_SIGN_ID" "$NOTARY_PROFILE"

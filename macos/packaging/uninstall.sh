@@ -154,3 +154,10 @@ log "Restarting coreaudiod"
 killall coreaudiod 2>/dev/null || warn "coreaudiod was not running"
 
 log "EtherAudio has been removed."
+
+# The app registers itself as a per-user login item (SMAppService). Root
+# cannot remove another user's login item; without the app it launches
+# nothing.
+echo "    Note: an \"EtherAudio\" entry may remain under System Settings > General >"
+echo "    Login Items. It does nothing now and can be removed there."
+

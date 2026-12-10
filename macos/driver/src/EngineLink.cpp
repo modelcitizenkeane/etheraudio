@@ -281,10 +281,20 @@ EngineLink::ConnectResult EngineLink::Connect(Mapping** out)
         mach_msg_destroy(&rcv.msg.header);
         return ConnectResult::BadReply;
     }
-    if (msg.status != EA_SHM_STATUS_OK || msg.shm_version != EA_SHM_VERSION ||
-        !MACH_PORT_VALID(msg.entry.name)) {
+    // SPEC 4: status 0 ok, 1 NOT_READY, 2 BAD_VERSION; on error the
+    // descriptor carries MACH_PORT_NULL.
+    switch (ClassifyShmReply(msg.status, msg.shm_version, MACH_PORT_VALID(msg.entry.name))) {
+    case ShmReplyVerdict::Ok:
+        break;
+    case ShmReplyVerdict::NotReady:
         mach_msg_destroy(&rcv.msg.header);
-        return ConnectResult::EngineError;
+        return ConnectResult::EngineNotReady;
+    case ShmReplyVerdict::BadVersion:
+        mach_msg_destroy(&rcv.msg.header);
+        return ConnectResult::EngineBadVersion;
+    case ShmReplyVerdict::Malformed:
+        mach_msg_destroy(&rcv.msg.header);
+        return ConnectResult::BadReply;
     }
     if (msg.size < EA_SHM_TOTAL_SIZE || msg.size > kMaxRegionSize) {
         mach_msg_destroy(&rcv.msg.header);
@@ -347,8 +357,10 @@ const char* EngineLink::ConnectResultName(ConnectResult r) noexcept
         return "no reply from engine";
     case ConnectResult::BadReply:
         return "malformed reply";
-    case ConnectResult::EngineError:
-        return "engine not ready or version mismatch";
+    case ConnectResult::EngineNotReady:
+        return "engine not ready (shared memory not initialised yet)";
+    case ConnectResult::EngineBadVersion:
+        return "engine protocol version mismatch (reinstall matching engine and driver)";
     case ConnectResult::MapFailed:
         return "mach_vm_map failed";
     case ConnectResult::BadHeader:
