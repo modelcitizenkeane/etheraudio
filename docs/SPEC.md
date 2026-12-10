@@ -101,11 +101,11 @@ Host monotonic clock (`host_ns`): macOS `clock_gettime_nsec_np(CLOCK_UPTIME_RAW)
 
 ### 3.1 Timing model
 
-Media sample time `M(host_ns) = anchor_sample + (host_ns − anchor_host_ns) / ns_per_sample`. When PTP-locked, `M = round(ptp_time_ns × 48000 / 1e9)` (AES67 `mediaclk:direct=0`). When free-running, the engine uses `ptp_time_ns := host_ns + (CLOCK_REALTIME − host_ns at engine start)` and keeps it continuous. RTP timestamp = M mod 2^32.
+Media sample time `M(host_ns) = anchor_sample + (host_ns − anchor_host_ns) / ns_per_sample`. When PTP-locked, `M = round(ptp_time_ns × 48000 / 1e9)` (AES67 `mediaclk:direct=0`). When free-running, the engine uses `ptp_time_ns := host_ns + (CLOCK_REALTIME − host_ns at engine start) + 37 s` (TAI, matching what leader mode announces, so locking or leading causes no step) and keeps it continuous. RTP timestamp = M mod 2^32.
 
 The engine re-publishes the anchor at least every 100 ms. Small servo corrections change `ns_per_sample` and the anchor smoothly (the new anchor must agree with the previous mapping at the current instant within 1 µs). A step larger than 1 ms increments `clock_epoch`.
 
-Playback (apps → network): Core Audio hands the driver output for device sample time T (meaning "present at T"). The driver writes those frames into the play ring at media time T + origin (see 3.2) and then stores `play_written_until = max(...)` (release). The engine TX thread sends a packet covering media samples [S, S+48) once `M_now ≥ S + 48`. For any sample ≥ `play_written_until`, or when `driver_state != 1`, or when the frame is older than `play_written_until − ring_frames/2`, the engine sends silence.
+Playback (apps → network): Core Audio hands the driver output for device sample time T (meaning "present at T"). The driver writes those frames into the play ring at media time T + origin (see 3.2) and then stores `play_written_until = max(...)` (release). Exception: on the first write of a new timeline (new StartIO, engine change, or `clock_epoch` change) the driver stores the value directly, so it may move backwards. The engine must tolerate `play_written_until` decreasing. The engine TX thread sends a packet covering media samples [S, S+48) once `M_now ≥ S + 48`. For any sample ≥ `play_written_until`, or when `driver_state != 1`, or when the frame is older than `play_written_until − ring_frames/2`, the engine sends silence.
 
 Recording (network → apps): an RTP packet with extended timestamp R is written into the rec ring at media time `R + rx_latency_samples` (default 5 ms = 240). The driver reads input for device sample time T from media time T + origin. The engine keeps the "future" half of the rec ring clean: on every RX thread wake it zeroes all frames in `[rec_zeroed_until, M_now + ring_frames/2)` and advances `rec_zeroed_until` (release). Packets landing at or after `M_now + ring_frames/2` or before `M_now` are counted as late/early and dropped.
 
@@ -141,7 +141,7 @@ typedef struct {
     mach_msg_port_descriptor_t entry;  // memory entry send right
     uint64_t                   size;   // total_size
     uint32_t                   shm_version;
-    int32_t                    status; // 0 ok, else error
+    int32_t                    status; // 0 ok, 1 NOT_READY (magic not stored yet), 2 BAD_VERSION; on error the descriptor carries MACH_PORT_NULL
 } ea_shm_reply_t;
 ```
 
@@ -193,7 +193,7 @@ SDP parser accepts the above plus common Dante/RAVENNA variants: session-level o
 SAP (RFC 2974):
 - Send to 239.255.255.255:9875 (TTL 16), every 30 s per stream, plus once immediately on creation; send a deletion message (T bit) on removal and on clean shutdown.
 - Header: V=1, A=0 (IPv4), R=0, T, E=0, C=0, auth len 0, msg id hash = 16-bit hash of SDP origin line, originating source = interface IPv4, then `application/sdp\0`, then SDP.
-- Listen on the same group/port; keep a table of discovered streams keyed by (origin ip, msg id hash); expire entries after 120 s without an announcement; delete on deletion message. Our own announcements are listed too, flagged `local: true`.
+- Listen on the same group/port; keep a table of discovered streams keyed by (origin ip, msg id hash); when an announcement arrives whose SDP `o=` username, session id and origin address match an existing entry, it replaces that entry (a new session_version changes the hash, so the old entry must not linger); expire entries after 120 s without an announcement; delete on deletion message. Our own announcements are listed too, flagged `local: true`.
 
 ## 6. PTP (ea_core::ptp)
 
@@ -201,7 +201,7 @@ SAP (RFC 2974):
 - Message types: Sync, Delay_Req, Follow_Up, Delay_Resp, Announce. Ignore others (incl. Management, Signaling, PTPv1 packets).
 - Software timestamps: Linux `SO_TIMESTAMPNS` (CLOCK_REALTIME → converted to host_ns using a sampled REALTIME−MONOTONIC offset); macOS `SO_TIMESTAMP` (µs) similarly converted. If no kernel timestamp is available, use `host_ns` immediately after recv.
 - BMCA: dataset comparison per 1588 9.3.4 (priority1, clockClass, clockAccuracy, offsetScaledLogVariance, priority2, clockIdentity, then stepsRemoved). Foreign master qualification: 2 Announces within 4 announce intervals. Announce timeout 3 intervals.
-- Follower servo: offset = t2 − t1 − mean_path_delay; delay = ((t2 − t1) + (t4 − t3)) / 2 using two-step correction fields. Median-of-5 filter on delay, PI servo on offset (kp 0.7, ki 0.3 per sync, frequency clamp ±500 ppm). Step if |offset| > 1 ms (increment epoch). Locked when |offset| < 50 µs for 8 consecutive syncs; unlocked after 3 announce timeouts or |offset| > 1 ms.
+- Follower servo: offset = t2 − t1 − mean_path_delay; delay = ((t2 − t1) + (t4 − t3)) / 2 using two-step correction fields. Median-of-5 filter on delay, PI servo on offset (kp 0.7, ki 0.3 per sync, frequency clamp ±500 ppm). Step if |offset| > 1 ms (increment epoch). Locked when |offset| < 50 µs for 8 consecutive syncs; unlocked after one announceReceiptTimeout (3 announce intervals with no Announce, which also drops the master), after no Sync for max(2 s, 16 sync intervals), or when |offset| > 1 ms.
 - Leader mode (config `ptp.mode`: `follower` | `auto` | `leader`; default `auto`): in `auto`, become leader if no qualified foreign master after 4 announce intervals AND our dataset wins BMCA against any that appear later. Our defaults: priority1 250, clockClass 248, accuracy 0xFE, variance 0xFFFF, priority2 250, so any Dante or dedicated grandmaster wins. Leader sends Announce every 1 s (logAnnounceInterval 0), two-step Sync + Follow_Up every 125 ms (logSyncInterval −3), answers Delay_Req with Delay_Resp. Our time = free-run media clock (CLOCK_REALTIME-based, TAI offset 37 s, currentUtcOffsetValid set). Set DSCP EF (0xB8) on PTP sockets, TTL 1.
 - Clock identity: EUI-64 from the interface MAC (insert FF FE), or random if unavailable.
 - Pure logic (parse, serialize, BMCA, servo) is platform-independent and unit tested; sockets live in the engine.
@@ -243,7 +243,7 @@ Config file (JSON, created with defaults if missing; written atomically via temp
 ```
 
 - `interface` empty = first non-loopback, up, IPv4 interface with multicast (prefer wired names en*/eth*/enp*).
-- `dest` empty = auto `239.69.{ip_octet4}.{stream_index+1}`.
+- `dest` empty at creation = auto `239.69.{ip_octet4}.{n}`, where n is the lowest value 1..254 not used by another TX stream's resolved destination. The engine resolves it once, when the stream is created (or when the config is first loaded), and saves the concrete address in the config, so deleting other streams never moves a stream's address. Dante receivers subscribe by address, so it must stay stable.
 - `first_channel` is 1-based. TX channels read play ring channels first_channel..first_channel+channels−1. RX streams write rec ring channels starting at first_channel.
 - rx stream: `{ "id", "name", "enabled", "first_channel", "sdp" }`.
 
@@ -251,7 +251,7 @@ HTTP API (JSON, UTF-8; errors `{ "error": "message" }` with 4xx/5xx):
 
 | Method | Path | Body / result |
 | --- | --- | --- |
-| GET | `/api/v1/status` | `{ version, hostname, interface, ip, engine_state, sample_rate, channels_play, channels_rec, uptime_s, clock: { mode, role: "follower"|"leader"|"freerun", locked, gm_identity, offset_ns, mean_path_delay_ns, epoch }, driver: { connected, io_running }, tx: [ {id, name, enabled, dest, port, channels, first_channel, packets, bytes, underruns} ], rx: [ {id, name, enabled, first_channel, channels, source, packets, lost, late, early, malformed, receiving} ] }` |
+| GET | `/api/v1/status` | `{ version, hostname, interface, ip, engine_state (number: 0 stopped, 1 free-run, 2 PTP-locked), sample_rate, channels_play, channels_rec, uptime_s, clock: { mode, role: "follower"|"leader"|"freerun", locked, gm_identity, offset_ns, mean_path_delay_ns, epoch }, driver: { connected, io_running }, tx: [ {id, name, enabled, dest, port, channels, first_channel, packets, bytes, underruns} ], rx: [ {id, name, enabled, first_channel, channels, source, packets, lost, late, early, malformed, receiving} ] }` |
 | GET | `/api/v1/config` | config JSON |
 | PUT | `/api/v1/config` | full config JSON → validated, applied, saved; returns config |
 | GET | `/api/v1/discovered` | `[ { id, name, origin_ip, dest, port, channels, encoding, sample_rate, ptime_ms, local, last_seen_s, sdp } ]` |
@@ -298,7 +298,7 @@ etheraudio shm meter                                           # prints rec ring
 
 ## 11. Packaging
 
-- `macos/packaging/build.sh`: builds the engine universal binary (cargo, two targets + lipo), the driver (cmake), the app (swiftc, two arches + lipo), stages `/Library/Audio/Plug-Ins/HAL/EtherAudio.driver`, `/Applications/EtherAudio.app`, `/Library/Application Support/EtherAudio/etheraudiod`, `/Library/LaunchDaemons/...plist`, signs (`SIGN_ID` env: Developer ID Application identity; default ad-hoc `-`), builds `EtherAudio-0.0.1.pkg` with pkgbuild + productbuild (`INSTALLER_SIGN_ID` optional), notarizes and staples when `NOTARY_PROFILE` is set (`xcrun notarytool submit --keychain-profile`).
+- `macos/packaging/build.sh`: builds the engine universal binary (cargo, two targets + lipo), the driver (cmake), the app (swiftc, two arches + lipo), stages `/Library/Audio/Plug-Ins/HAL/EtherAudio.driver`, `/Applications/EtherAudio.app`, `/Library/Application Support/EtherAudio/etheraudiod`, `/Library/LaunchDaemons/...plist`, signs (`SIGN_ID` env: Developer ID Application identity; default ad-hoc `-`), builds `EtherAudio-0.0.1.pkg` (package identifier `church.thebarn.etheraudio.pkg`) with pkgbuild + productbuild (`INSTALLER_SIGN_ID` optional), notarizes and staples when `NOTARY_PROFILE` is set (`xcrun notarytool submit --keychain-profile`).
 - postinstall: `launchctl bootout` old daemon if loaded, `launchctl bootstrap system <plist>`, `killall coreaudiod` (not `launchctl kickstart`, blocked since macOS 14.4).
 - `install-dev.sh`: same result without a pkg (sudo), for test builds (no quarantine flag).
 - `uninstall.sh`: removes all installed files, boots out the daemon, restarts coreaudiod.
