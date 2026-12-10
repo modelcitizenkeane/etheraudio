@@ -1,0 +1,27 @@
+[workspace]
+resolver = "2"
+members = ["crates/ea-core", "crates/ea-engine", "crates/ea-cli"]
+
+[workspace.package]
+version = "0.0.1"
+edition = "2021"
+license = "MPL-2.0"
+rust-version = "1.80"
+
+[workspace.dependencies]
+libc = "0.2"
+socket2 = { version = "0.5", features = ["all"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "1"
+log = "0.4"
+env_logger = "0.11"
+tiny_http = "0.12"
+getrandom = "0.2"
+mach2 = "0.4"
+ureq = { version = "2", default-features = false, features = ["json"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"

@@ -1,0 +1,7 @@
+/target
+/build
+/macos/driver/build
+/macos/app/build
+/dist
+*.pkg
+.DS_Store

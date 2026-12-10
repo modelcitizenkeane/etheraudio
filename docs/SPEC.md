@@ -1,0 +1,305 @@
+# EtherAudio 0.0.1 alpha — implementation spec
+
+This file is the contract between components. Code must match it. If code and spec disagree, fix the code, or change the spec in the same commit and say why.
+
+Version string everywhere: `0.0.1`. License: MPL-2.0 for everything in this repo except third-party code fetched at build time (libASPL, MIT).
+
+## 1. Scope of 0.0.1
+
+- macOS virtual soundcard "EtherAudio": 64 output channels (apps play into it) and 64 input channels (apps record from it), 48 kHz, float32.
+- Background engine `etheraudiod` (Rust) that sends and receives AES67 audio: RTP, L24 (receive L16 and L24), 48 kHz, 1 ms packets, max 8 channels per transmit stream, multicast or unicast destination.
+- PTPv2 (IEEE 1588-2008, domain 0, E2E, two-step and one-step masters) follower, with optional leader mode so two EtherAudio Macs work without Dante gear.
+- SAP/SDP announce and discovery.
+- Local HTTP JSON API plus a web routing UI on `127.0.0.1:47800`. No remote access, no auth in 0.0.1 (pairing and TLS are phase 1).
+- Menu bar app `EtherAudio.app` (status + window showing the web UI).
+- `.pkg` installer and a no-pkg developer install script.
+- Linux: engine runs with POSIX shared memory for tests and development. No Linux audio device yet.
+
+Out of scope for 0.0.1: Windows, WAN profile, Opus, NMOS, redundancy, encryption, sample rates other than 48 kHz, adaptive resampling.
+
+## 2. Repository layout and ownership
+
+```
+Cargo.toml                 workspace
+crates/ea-core/            library: shm layout, clock math, rings, RTP, L24/L16, SDP, SAP, PTP, mach IPC (macOS)
+crates/ea-engine/          binary `etheraudiod`, plus ui/ (web UI, embedded with include_str!)
+crates/ea-cli/             binary `etheraudio` (API client + shm test tools)
+macos/driver/              AudioServerPlugIn (C++17, libASPL), CMake
+macos/app/                 menu bar app (Swift, built with swiftc by script)
+macos/packaging/           launchd plist, pkg scripts, build.sh, install-dev.sh, uninstall.sh
+docs/                      SPEC.md (this), BUILDING-macOS.md
+tests/                     (reserved)
+```
+
+Bundle and service identifiers:
+
+| Item | Value |
+| --- | --- |
+| Driver bundle | `EtherAudio.driver`, CFBundleIdentifier `church.thebarn.etheraudio.driver` |
+| Driver install path | `/Library/Audio/Plug-Ins/HAL/EtherAudio.driver` |
+| App bundle | `/Applications/EtherAudio.app`, id `church.thebarn.etheraudio.app` |
+| Engine binary | `/Library/Application Support/EtherAudio/etheraudiod` |
+| launchd daemon label | `church.thebarn.etheraudio.engine`, plist `/Library/LaunchDaemons/church.thebarn.etheraudio.engine.plist` |
+| Mach service (shm) | `church.thebarn.etheraudio.engine.shm` |
+| Config (macOS) | `/Library/Application Support/EtherAudio/config.json` |
+| Config (Linux) | `$XDG_CONFIG_HOME/etheraudio/config.json`, else `~/.config/etheraudio/config.json` |
+| Logs (macOS) | `/Library/Logs/EtherAudio/etheraudiod.log` (launchd stdout/stderr) |
+| Device name / UID | `EtherAudio` / `church.thebarn.etheraudio.device` |
+| POSIX shm name (Linux) | `/etheraudio-v1` (override with `--shm-name`) |
+
+## 3. Shared memory (engine ⇄ driver)
+
+The engine creates and owns one shared memory region. The driver (or any client, e.g. `etheraudio shm tone`) maps it read/write. All integers are native little-endian. Atomics are naturally aligned and accessed with acquire/release ordering as stated. The C mirror is `macos/driver/include/etheraudio_shm.h`; the Rust definition is `ea_core::shm`. A unit test in ea-core asserts every offset below.
+
+Constants:
+
+```
+EA_SHM_MAGIC        = 0x31484145   // bytes "EAH1"
+EA_SHM_VERSION      = 1
+EA_SHM_HEADER_SIZE  = 4096
+EA_SAMPLE_RATE      = 48000
+EA_MAX_CHANNELS     = 64
+EA_RING_FRAMES      = 16384        // power of two
+EA_ZERO_TS_PERIOD   = 16384        // HAL zero timestamp period, frames
+```
+
+Header (offsets in bytes):
+
+| Off | Type | Name | Writer | Meaning |
+| --- | --- | --- | --- | --- |
+| 0 | u32 | magic | engine | EA_SHM_MAGIC |
+| 4 | u32 | version | engine | EA_SHM_VERSION |
+| 8 | u32 | header_size | engine | 4096 |
+| 12 | u32 | sample_rate | engine | 48000 |
+| 16 | u32 | channels_play | engine | channels apps play into (device output) = 64 |
+| 20 | u32 | channels_rec | engine | channels apps record from (device input) = 64 |
+| 24 | u32 | ring_frames | engine | EA_RING_FRAMES |
+| 28 | u32 | flags | engine | 0 |
+| 32 | u64 | play_ring_offset | engine | byte offset of play ring from region start (= 4096) |
+| 40 | u64 | rec_ring_offset | engine | byte offset of rec ring |
+| 48 | u64 | total_size | engine | total region bytes |
+| 56 | u64 | engine_instance | engine | random nonzero id, new every engine start |
+| 64 | atomic u32 | engine_state | engine | 0 stopped, 1 running free-run clock, 2 running PTP-locked |
+| 68 | atomic u32 | driver_state | driver | 0 idle, 1 IO running |
+| 72 | atomic u64 | engine_heartbeat_ns | engine | host ns, updated ≥ every 100 ms |
+| 80 | atomic u64 | driver_heartbeat_ns | driver | host ns, updated each IO cycle while running |
+| 128 | atomic u32 | clock_seq | engine | seqlock counter: odd while writing |
+| 132 | u32 | clock_epoch | engine | increments on clock discontinuity (step) |
+| 136 | u64 | anchor_host_ns | engine | host monotonic ns at anchor |
+| 144 | u64 | anchor_sample | engine | media sample time at anchor |
+| 152 | f64 | ns_per_sample | engine | host ns per media sample (nominal 20833.333…) |
+| 192 | atomic u64 | play_written_until | driver | one past the highest sample time written into play ring (release) |
+| 200 | atomic u64 | rec_written_until | engine | one past the highest sample time written into rec ring (release) |
+| 208 | atomic u64 | rec_zeroed_until | engine | rec ring frames below this sample time (and ≥ it minus ring_frames) are zeroed or valid |
+| 216..4095 | | reserved | | zero |
+
+Seqlock: writer increments clock_seq (becomes odd, release), writes 132..159, increments clock_seq (even, release). Reader loops: s1 = load(acquire); if odd retry; read fields; fence acquire; s2 = load; retry if s1 != s2. Readers on real-time threads retry at most 4 times, then use their last good copy.
+
+Rings: float32 interleaved. Frame for media sample time `t` sits at frame index `t & (ring_frames - 1)`; channel `c` (0-based) at float index `frame_index * channels + c`. Play ring size = ring_frames × channels_play × 4 bytes. Rec ring follows the play ring, 64-byte aligned. total_size = 4096 + 2 × 16384 × 64 × 4 = 8,392,704.
+
+Host monotonic clock (`host_ns`): macOS `clock_gettime_nsec_np(CLOCK_UPTIME_RAW)` (same timebase as `mach_absolute_time`, converted to ns). Linux `CLOCK_MONOTONIC`. The driver converts ns to host ticks with `mach_timebase_info`.
+
+### 3.1 Timing model
+
+Media sample time `M(host_ns) = anchor_sample + (host_ns − anchor_host_ns) / ns_per_sample`. When PTP-locked, `M = round(ptp_time_ns × 48000 / 1e9)` (AES67 `mediaclk:direct=0`). When free-running, the engine uses `ptp_time_ns := host_ns + (CLOCK_REALTIME − host_ns at engine start)` and keeps it continuous. RTP timestamp = M mod 2^32.
+
+The engine re-publishes the anchor at least every 100 ms. Small servo corrections change `ns_per_sample` and the anchor smoothly (the new anchor must agree with the previous mapping at the current instant within 1 µs). A step larger than 1 ms increments `clock_epoch`.
+
+Playback (apps → network): Core Audio hands the driver output for device sample time T (meaning "present at T"). The driver writes those frames into the play ring at media time T + origin (see 3.2) and then stores `play_written_until = max(...)` (release). The engine TX thread sends a packet covering media samples [S, S+48) once `M_now ≥ S + 48`. For any sample ≥ `play_written_until`, or when `driver_state != 1`, or when the frame is older than `play_written_until − ring_frames/2`, the engine sends silence.
+
+Recording (network → apps): an RTP packet with extended timestamp R is written into the rec ring at media time `R + rx_latency_samples` (default 5 ms = 240). The driver reads input for device sample time T from media time T + origin. The engine keeps the "future" half of the rec ring clean: on every RX thread wake it zeroes all frames in `[rec_zeroed_until, M_now + ring_frames/2)` and advances `rec_zeroed_until` (release). Packets landing at or after `M_now + ring_frames/2` or before `M_now` are counted as late/early and dropped.
+
+### 3.2 Driver clock and HAL zero timestamps
+
+- The driver reports device sample times relative to `origin` = the media sample time at first StartIO rounded down to a multiple of EA_ZERO_TS_PERIOD. Device sample time = media − origin. A new origin is chosen when `clock_epoch` or `engine_instance` changes (the zero-timestamp seed increments then).
+- GetZeroTimeStamp: compute `m = M(now)`; `k = floor((m − origin) / P)`; sample = k × P; host_ns = anchor_host_ns + (origin + sample − anchor_sample) × ns_per_sample; convert to host ticks. Seed = 1 + clock_epoch + (engine_instance low bits).
+- Engine absent (no mapping, or `engine_heartbeat_ns` older than 2 s): driver free-runs on the host clock at the nominal rate from an anchor it captured itself, outputs silence on input, discards output.
+
+## 4. Mach IPC (macOS only)
+
+launchd plist declares `MachServices = { "church.thebarn.etheraudio.engine.shm" = true }`. The driver's Info.plist lists the same name under `AudioServerPlugIn_MachServices`.
+
+Engine (Rust, `ea_core::mach_ipc`, `cfg(target_os = "macos")`):
+1. Allocate the region with `mach_vm_allocate` (page-aligned, zero-filled), initialise the header.
+2. `mach_make_memory_entry_64(mach_task_self(), &size, addr, VM_PROT_READ | VM_PROT_WRITE, &entry, MACH_PORT_NULL)`.
+3. `bootstrap_check_in(bootstrap_port, "church.thebarn.etheraudio.engine.shm", &service_port)`. If the check-in fails (engine not started by launchd, e.g. run by hand), log a warning and keep running without driver IPC. Developers test the driver through `install-dev.sh`, which runs the engine under launchd.
+4. Serve loop on its own thread: `mach_msg` receive `ea_shm_request_t`; reply with `ea_shm_reply_t` to `msgh_remote_port` using `MACH_MSG_TYPE_MOVE_SEND_ONCE` for the reply header and `MACH_MSG_TYPE_COPY_SEND` for the entry descriptor.
+
+Messages (C layout, shared by both sides):
+
+```c
+#define EA_MACH_SERVICE      "church.thebarn.etheraudio.engine.shm"
+#define EA_MSG_ID_REQUEST    0x45410001
+#define EA_MSG_ID_REPLY      0x45410002
+typedef struct {
+    mach_msg_header_t header;          // msgh_id = EA_MSG_ID_REQUEST, local port = reply port (MAKE_SEND_ONCE)
+    uint32_t          proto_version;   // = EA_SHM_VERSION
+} ea_shm_request_t;
+typedef struct {
+    mach_msg_header_t          header; // msgh_id = EA_MSG_ID_REPLY, MACH_MSGH_BITS_COMPLEX
+    mach_msg_body_t            body;   // msgh_descriptor_count = 1
+    mach_msg_port_descriptor_t entry;  // memory entry send right
+    uint64_t                   size;   // total_size
+    uint32_t                   shm_version;
+    int32_t                    status; // 0 ok, else error
+} ea_shm_reply_t;
+```
+
+Receivers allocate the message size plus `sizeof(mach_msg_max_trailer_t)` and use a timeout (`MACH_RCV_TIMEOUT`, 2000 ms) on the driver side.
+
+Driver: a non-real-time connector thread (or dispatch queue) does `bootstrap_look_up`, sends the request, receives the reply, `mach_vm_map`s the entry (`VM_FLAGS_ANYWHERE`, cur/max prot READ|WRITE, `VM_INHERIT_NONE`), validates magic/version/size, then publishes the mapping with an atomic pointer store (release). It retries every 1 s while unmapped, and remaps when `engine_heartbeat_ns` is stale for 2 s and the lookup returns a new region. The IO thread only ever does an atomic acquire load of the current mapping pointer. Old mappings are never unmapped while IO is running; they are queued and unmapped after StopIO (bounded leak of 8 MB per engine restart during continuous IO is acceptable in 0.0.1).
+
+Linux: the engine creates POSIX shm `/etheraudio-v1` (`shm_open(O_CREAT|O_RDWR, 0660)`, `ftruncate`, `mmap`), unlinks and recreates it at start. Clients `shm_open(O_RDWR)` and mmap.
+
+## 5. Network formats (AES67 profile, Dante-compatible)
+
+RTP transmit:
+- Version 2, no padding/extension/CSRC, marker 0, payload type 98, random SSRC and initial sequence per stream (from the OS RNG).
+- Payload: L24 big-endian, interleaved, 48 frames per packet (1 ms). Max 8 channels per stream.
+- float → L24: clamp to [−1, 1), `round(x × 8388608)` clamped to [−8388608, 8388607].
+- UDP destination: configured address and port (default port 5004). Multicast default range 239.69.0.0/16. Multicast TTL 16 (`IP_MULTICAST_TTL`), `IP_MULTICAST_IF` = selected interface address, loopback on (so local monitoring works). DSCP AF41 → `IP_TOS = 0x88`.
+
+RTP receive:
+- Accept L24 and L16, 48 kHz, 1–8 ms or 125/250/333 µs packet times (frames = payload_len / (channels × bytes_per_sample)), up to 64 channels per stream.
+- Extend the 32-bit timestamp to 64 bits as the value congruent mod 2^32 closest to `M_now`.
+- Join the multicast group on the selected interface (`IP_ADD_MEMBERSHIP`; `IP_ADD_SOURCE_MEMBERSHIP` when the SDP has a source-filter). Bind `0.0.0.0:port` with `SO_REUSEADDR` and `SO_REUSEPORT`, and filter packets by destination via `IP_PKTINFO` (Linux) / `IP_RECVDSTADDR` (macOS) when several groups share a port.
+- Counters per stream: packets, bytes, lost (sequence gaps), late, early, malformed.
+
+SDP generated for each transmit stream (CRLF line endings):
+
+```
+v=0
+o=- {session_id} {session_version} IN IP4 {source_ip}
+s={stream_name}
+c=IN IP4 {dest_ip}/{ttl}            (unicast: c=IN IP4 {dest_ip})
+t=0 0
+a=clock-domain:PTPv2 0
+m=audio {port} RTP/AVP 98
+c=IN IP4 {dest_ip}/{ttl}
+a=rtpmap:98 L24/48000/{channels}
+a=sync-time:0
+a=framecount:48
+a=ptime:1
+a=mediaclk:direct=0
+a=ts-refclk:ptp=IEEE1588-2008:{gm_identity_hex_dashed}:0
+a=recvonly
+a=source-filter: incl IN IP4 {dest_ip} {source_ip}     (multicast only)
+```
+
+`gm_identity_hex_dashed` = 8-byte clock identity as `XX-XX-XX-XX-XX-XX-XX-XX` (uppercase). session_id = hash of stream id; session_version increments on change.
+
+SDP parser accepts the above plus common Dante/RAVENNA variants: session-level or media-level `c=`, `a=rtpmap` L16/L24, `a=ptime` float, `a=framecount`, `a=ts-refclk`, `a=mediaclk` with offset, `a=source-filter`, `i=`, extra unknown attributes ignored, LF or CRLF.
+
+SAP (RFC 2974):
+- Send to 239.255.255.255:9875 (TTL 16), every 30 s per stream, plus once immediately on creation; send a deletion message (T bit) on removal and on clean shutdown.
+- Header: V=1, A=0 (IPv4), R=0, T, E=0, C=0, auth len 0, msg id hash = 16-bit hash of SDP origin line, originating source = interface IPv4, then `application/sdp\0`, then SDP.
+- Listen on the same group/port; keep a table of discovered streams keyed by (origin ip, msg id hash); expire entries after 120 s without an announcement; delete on deletion message. Our own announcements are listed too, flagged `local: true`.
+
+## 6. PTP (ea_core::ptp)
+
+- IEEE 1588-2008 (PTPv2) over UDP/IPv4, multicast 224.0.1.129, event port 319, general port 320, domain 0 (configurable), E2E delay mechanism. Also accept PTPv2.1 (1588-2019) messages (versionPTP minor 1).
+- Message types: Sync, Delay_Req, Follow_Up, Delay_Resp, Announce. Ignore others (incl. Management, Signaling, PTPv1 packets).
+- Software timestamps: Linux `SO_TIMESTAMPNS` (CLOCK_REALTIME → converted to host_ns using a sampled REALTIME−MONOTONIC offset); macOS `SO_TIMESTAMP` (µs) similarly converted. If no kernel timestamp is available, use `host_ns` immediately after recv.
+- BMCA: dataset comparison per 1588 9.3.4 (priority1, clockClass, clockAccuracy, offsetScaledLogVariance, priority2, clockIdentity, then stepsRemoved). Foreign master qualification: 2 Announces within 4 announce intervals. Announce timeout 3 intervals.
+- Follower servo: offset = t2 − t1 − mean_path_delay; delay = ((t2 − t1) + (t4 − t3)) / 2 using two-step correction fields. Median-of-5 filter on delay, PI servo on offset (kp 0.7, ki 0.3 per sync, frequency clamp ±500 ppm). Step if |offset| > 1 ms (increment epoch). Locked when |offset| < 50 µs for 8 consecutive syncs; unlocked after 3 announce timeouts or |offset| > 1 ms.
+- Leader mode (config `ptp.mode`: `follower` | `auto` | `leader`; default `auto`): in `auto`, become leader if no qualified foreign master after 4 announce intervals AND our dataset wins BMCA against any that appear later. Our defaults: priority1 250, clockClass 248, accuracy 0xFE, variance 0xFFFF, priority2 250, so any Dante or dedicated grandmaster wins. Leader sends Announce every 1 s (logAnnounceInterval 0), two-step Sync + Follow_Up every 125 ms (logSyncInterval −3), answers Delay_Req with Delay_Resp. Our time = free-run media clock (CLOCK_REALTIME-based, TAI offset 37 s, currentUtcOffsetValid set). Set DSCP EF (0xB8) on PTP sockets, TTL 1.
+- Clock identity: EUI-64 from the interface MAC (insert FF FE), or random if unavailable.
+- Pure logic (parse, serialize, BMCA, servo) is platform-independent and unit tested; sockets live in the engine.
+
+## 7. Engine (`etheraudiod`)
+
+CLI: `etheraudiod [--config PATH] [--interface NAME] [--api-bind ADDR] [--shm-name NAME] [--no-ptp] [--log-level LEVEL] [--version]`.
+
+Threads:
+
+| Thread | Priority | Job |
+| --- | --- | --- |
+| tx | real-time (macOS: `thread_policy_set` TIME_CONSTRAINT, period 1 ms; Linux: SCHED_FIFO 70 if permitted, else normal) | wake each 1 ms on an absolute deadline; for every enabled TX stream send all due packets |
+| rx | real-time | poll all RX sockets (1 ms timeout), write samples into rec ring, zero future rec frames, update counters |
+| ptp | normal | PTP follower/leader, publishes clock anchor ≥ every 100 ms |
+| sap | normal | announce + discovery |
+| api | normal | HTTP server (tiny_http), config changes |
+| mach (macOS) | normal | shm IPC server |
+| heartbeat | normal | engine_heartbeat_ns every 50 ms, meters |
+
+Real-time rules (tx, rx): no allocation, no locks, no logging, no syscalls other than socket send/recv/poll and clock reads. Streams are preallocated; config changes publish a new immutable stream table through an atomic pointer swap (RCU style: old table freed by the api thread after a 100 ms grace period). Counters are atomics.
+
+Config file (JSON, created with defaults if missing; written atomically via temp file + rename):
+
+```json
+{
+  "version": 1,
+  "device_name": "EtherAudio",
+  "interface": "",
+  "rx_latency_ms": 5.0,
+  "ptp": { "mode": "auto", "domain": 0, "priority1": 250, "priority2": 250 },
+  "api": { "bind": "127.0.0.1:47800" },
+  "tx_streams": [
+    { "id": "tx-1", "name": "{hostname} 1-8", "enabled": true, "first_channel": 1, "channels": 8,
+      "dest": "", "port": 5004 }
+  ],
+  "rx_streams": []
+}
+```
+
+- `interface` empty = first non-loopback, up, IPv4 interface with multicast (prefer wired names en*/eth*/enp*).
+- `dest` empty = auto `239.69.{ip_octet4}.{stream_index+1}`.
+- `first_channel` is 1-based. TX channels read play ring channels first_channel..first_channel+channels−1. RX streams write rec ring channels starting at first_channel.
+- rx stream: `{ "id", "name", "enabled", "first_channel", "sdp" }`.
+
+HTTP API (JSON, UTF-8; errors `{ "error": "message" }` with 4xx/5xx):
+
+| Method | Path | Body / result |
+| --- | --- | --- |
+| GET | `/api/v1/status` | `{ version, hostname, interface, ip, engine_state, sample_rate, channels_play, channels_rec, uptime_s, clock: { mode, role: "follower"|"leader"|"freerun", locked, gm_identity, offset_ns, mean_path_delay_ns, epoch }, driver: { connected, io_running }, tx: [ {id, name, enabled, dest, port, channels, first_channel, packets, bytes, underruns} ], rx: [ {id, name, enabled, first_channel, channels, source, packets, lost, late, early, malformed, receiving} ] }` |
+| GET | `/api/v1/config` | config JSON |
+| PUT | `/api/v1/config` | full config JSON → validated, applied, saved; returns config |
+| GET | `/api/v1/discovered` | `[ { id, name, origin_ip, dest, port, channels, encoding, sample_rate, ptime_ms, local, last_seen_s, sdp } ]` |
+| POST | `/api/v1/tx` | `{ name, first_channel, channels, dest?, port? }` → created stream |
+| PATCH | `/api/v1/tx/{id}` | partial update (name, enabled, first_channel, channels, dest, port) |
+| DELETE | `/api/v1/tx/{id}` | 204 |
+| POST | `/api/v1/rx` | `{ first_channel, discovered_id? , sdp?, name? }` → created stream |
+| PATCH | `/api/v1/rx/{id}` | partial update (name, enabled, first_channel) |
+| DELETE | `/api/v1/rx/{id}` | 204 |
+| GET | `/api/v1/meters` | `{ play: [dBFS × channels_play], rec: [dBFS × channels_rec] }` peak over last 100 ms, floor −120 |
+| GET | `/`, `/app.js`, `/style.css` | web UI |
+
+Validation: channel ranges inside 1..64, TX channels 1..8, ids unique, addresses valid IPv4, port 1..65535. The API binds 127.0.0.1 only in 0.0.1 and rejects requests whose Host header is not `127.0.0.1:port` or `localhost:port` (DNS-rebinding guard).
+
+## 8. CLI (`etheraudio`)
+
+```
+etheraudio status
+etheraudio streams                     # discovered
+etheraudio tx add --name N --first-channel 1 --channels 8 [--dest IP] [--port P]
+etheraudio tx rm ID
+etheraudio rx add (--discovered ID | --sdp-file F) --first-channel 1
+etheraudio rx rm ID
+etheraudio shm tone [--channel 1] [--freq 1000] [--level -12]   # fake driver: writes a sine into the play ring and keeps driver_state=1
+etheraudio shm meter                                           # prints rec ring peaks
+```
+
+`--api URL` overrides `http://127.0.0.1:47800`; `--shm-name` for Linux.
+
+## 9. macOS driver (AudioServerPlugIn)
+
+- C++17, libASPL (MIT) fetched by CMake FetchContent at a pinned tag, built as a universal (arm64 + x86_64) CFPlugin bundle, deployment target macOS 13.0.
+- One device "EtherAudio": output stream 64 ch, input stream 64 ch, float32 48 kHz only, no volume/mute controls in 0.0.1. Device UID per section 2. `ZeroTimeStampPeriod` = 16384. Safety offsets 0, latency 0 (engine adds network latency).
+- Overrides GetZeroTimeStampImpl per 3.2, StartIOImpl/StopIOImpl (driver_state), and implements an IORequestHandler: OnWriteMixedOutput → play ring, OnReadClientInput → rec ring (silence if unmapped or engine stale).
+- No allocation, locks, logging or IPC on the IO path.
+- Info.plist: CFPlugInFactories / CFPlugInTypes with a fixed factory UUID, `AudioServerPlugIn_MachServices` = [EA_MACH_SERVICE].
+
+## 10. macOS app
+
+- `EtherAudio.app`, LSUIElement (menu bar only), Swift + AppKit + WebKit, macOS 13+.
+- Menu: status line (engine running / clock locked / driver IO), "Open Routing…" (window with WKWebView on http://127.0.0.1:47800/), "Open in Browser", "Open Audio MIDI Setup", "View Log", "Quit".
+- Polls `/api/v1/status` every 2 s; shows a warning symbol when the engine is unreachable.
+- Info.plist: `NSAppTransportSecurity` → `NSAllowsLocalNetworking = true`.
+
+## 11. Packaging
+
+- `macos/packaging/build.sh`: builds the engine universal binary (cargo, two targets + lipo), the driver (cmake), the app (swiftc, two arches + lipo), stages `/Library/Audio/Plug-Ins/HAL/EtherAudio.driver`, `/Applications/EtherAudio.app`, `/Library/Application Support/EtherAudio/etheraudiod`, `/Library/LaunchDaemons/...plist`, signs (`SIGN_ID` env: Developer ID Application identity; default ad-hoc `-`), builds `EtherAudio-0.0.1.pkg` with pkgbuild + productbuild (`INSTALLER_SIGN_ID` optional), notarizes and staples when `NOTARY_PROFILE` is set (`xcrun notarytool submit --keychain-profile`).
+- postinstall: `launchctl bootout` old daemon if loaded, `launchctl bootstrap system <plist>`, `killall coreaudiod` (not `launchctl kickstart`, blocked since macOS 14.4).
+- `install-dev.sh`: same result without a pkg (sudo), for test builds (no quarantine flag).
+- `uninstall.sh`: removes all installed files, boots out the daemon, restarts coreaudiod.
+- launchd plist: `RunAtLoad`, `KeepAlive`, `ProcessType = Interactive`, `MachServices`, stdout/stderr to the log path, `ProgramArguments` = engine path + `--config` path.
