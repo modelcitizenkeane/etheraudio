@@ -1,0 +1,381 @@
+#!/bin/bash
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# Builds everything and produces the installer dist/EtherAudio-0.0.1.pkg
+# (docs/SPEC.md section 11):
+#
+#   1. engine   cargo build --release (aarch64 + x86_64 apple-darwin), lipo
+#   2. driver   cmake configure/build of macos/driver into macos/driver/build
+#   3. app      macos/app/build-app.sh (swiftc, arm64 + x86_64, lipo)
+#   4. stage    dist/root/{Applications,Library/...} = the installed layout
+#   5. sign     SIGN_ID (Developer ID Application) or ad-hoc "-"
+#   6. package  pkgbuild (scripts, non-relocatable bundles) + productbuild
+#   7. notarize optional: xcrun notarytool submit --wait, xcrun stapler staple
+#
+# Usage: macos/packaging/build.sh [options]
+#   --no-pkg        stop after staging and signing dist/root (for install-dev.sh)
+#   --skip-engine   reuse dist/build/etheraudiod from a previous run
+#   --skip-driver   reuse the driver bundle already in macos/driver/build
+#   --skip-app      reuse dist/build/EtherAudio.app from a previous run
+#   -h, --help      show this help
+#
+# Environment:
+#   SIGN_ID            codesign identity, e.g. "Developer ID Application: Name (TEAMID)".
+#                      Default "-" (ad-hoc). Hardened runtime and secure
+#                      timestamps are used only with a real identity.
+#   INSTALLER_SIGN_ID  optional "Developer ID Installer: ..." identity for productbuild --sign.
+#   NOTARY_PROFILE     optional notarytool keychain profile (xcrun notarytool
+#                      store-credentials); requires SIGN_ID and INSTALLER_SIGN_ID.
+#   DIST_DIR           output directory (default: <repo>/dist).
+#   DRIVER_BUILD_DIR   driver CMake build directory (default: macos/driver/build).
+#   CARGO_TARGET_DIR   honoured when locating the engine binaries.
+
+set -euo pipefail
+
+VERSION="0.0.1"
+PKG_ID="church.thebarn.etheraudio.pkg"
+LABEL="church.thebarn.etheraudio.engine"
+MIN_MACOS="13.0"
+RUST_TARGETS="aarch64-apple-darwin x86_64-apple-darwin"
+
+PACKAGING_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+REPO_ROOT="$(cd "$PACKAGING_DIR/../.." && pwd)"
+DIST_DIR="${DIST_DIR:-$REPO_ROOT/dist}"
+BUILD_DIR="$DIST_DIR/build"
+ROOT_DIR="$DIST_DIR/root"
+DRIVER_SRC="$REPO_ROOT/macos/driver"
+DRIVER_BUILD="${DRIVER_BUILD_DIR:-$DRIVER_SRC/build}"
+CARGO_TARGET="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
+PLISTBUDDY="${PLISTBUDDY:-/usr/libexec/PlistBuddy}"
+
+COMPONENT_PKG="EtherAudio-component.pkg"
+PRODUCT_PKG="$DIST_DIR/EtherAudio-$VERSION.pkg"
+
+SIGN_ID="${SIGN_ID:--}"
+INSTALLER_SIGN_ID="${INSTALLER_SIGN_ID:-}"
+NOTARY_PROFILE="${NOTARY_PROFILE:-}"
+
+MAKE_PKG=1
+SKIP_ENGINE=0
+SKIP_DRIVER=0
+SKIP_APP=0
+
+# Installed locations, relative to the volume root (SPEC section 2).
+REL_DRIVER="Library/Audio/Plug-Ins/HAL/EtherAudio.driver"
+REL_APP="Applications/EtherAudio.app"
+REL_SUPPORT="Library/Application Support/EtherAudio"
+REL_ENGINE="$REL_SUPPORT/etheraudiod"
+REL_UNINSTALL="$REL_SUPPORT/uninstall.sh"
+REL_PLIST="Library/LaunchDaemons/$LABEL.plist"
+
+# --- Helpers -----------------------------------------------------------------
+
+usage() {
+    sed -n '/^# Usage:/,/^#   CARGO_TARGET_DIR/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+}
+
+step() {
+    echo
+    echo "==> $*"
+}
+
+die() {
+    echo "build.sh: error: $*" >&2
+    exit 1
+}
+
+require_tool() {
+    command -v "$1" >/dev/null 2>&1 || die "'$1' not found. $2"
+}
+
+# require_archs FILE: the Mach-O file must contain both arm64 and x86_64.
+require_archs() {
+    local archs
+    archs=" $(lipo -archs "$1" 2>/dev/null || true) "
+    case "$archs" in
+        *" arm64 "*) ;;
+        *) die "$1 lacks an arm64 slice (has:$archs)" ;;
+    esac
+    case "$archs" in
+        *" x86_64 "*) ;;
+        *) die "$1 lacks an x86_64 slice (has:$archs)" ;;
+    esac
+    echo "    $1:$archs"
+}
+
+# plist_value PLIST KEY: prints a top-level value, or nothing.
+plist_value() {
+    "$PLISTBUDDY" -c "Print :$2" "$1" 2>/dev/null || true
+}
+
+# plist_set_bool PLIST KEYPATH VALUE: sets or adds a boolean.
+plist_set_bool() {
+    "$PLISTBUDDY" -c "Set :$2 $3" "$1" 2>/dev/null \
+        || "$PLISTBUDDY" -c "Add :$2 bool $3" "$1"
+}
+
+# sign PATH [codesign options...]: codesign with SIGN_ID. Hardened runtime and
+# a secure timestamp only with a real identity (ad-hoc signatures cannot be
+# timestamped and are not notarized anyway).
+sign() {
+    local path="$1"
+    shift
+    if [ "$SIGN_ID" = "-" ]; then
+        codesign --force --sign - "$@" "$path"
+    else
+        codesign --force --sign "$SIGN_ID" --options runtime --timestamp "$@" "$path"
+    fi
+    codesign --verify --strict --verbose=1 "$path"
+}
+
+# copy_clean SRC DST: copies a file or bundle without resource forks or
+# extended attributes (quarantine, Finder info), which break codesign.
+copy_clean() {
+    rm -rf "$2"
+    mkdir -p "$(dirname "$2")"
+    ditto --norsrc --noextattr "$1" "$2"
+}
+
+# --- Arguments -----------------------------------------------------------------
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --no-pkg) MAKE_PKG=0 ;;
+        --skip-engine) SKIP_ENGINE=1 ;;
+        --skip-driver) SKIP_DRIVER=1 ;;
+        --skip-app) SKIP_APP=1 ;;
+        -h|--help) usage; exit 0 ;;
+        *) die "unknown option: $1 (see --help)" ;;
+    esac
+    shift
+done
+
+# --- Preflight -----------------------------------------------------------------
+
+[ "$(uname -s)" = "Darwin" ] || die "the macOS build must run on macOS"
+require_tool xcrun "Install the Xcode command line tools: xcode-select --install"
+require_tool lipo "Install the Xcode command line tools: xcode-select --install"
+require_tool codesign "Install the Xcode command line tools: xcode-select --install"
+require_tool ditto "This script needs macOS."
+[ -x "$PLISTBUDDY" ] || die "$PLISTBUDDY not found"
+if [ "$SKIP_ENGINE" -eq 0 ]; then
+    require_tool cargo "Install Rust from https://rustup.rs"
+fi
+if [ "$SKIP_DRIVER" -eq 0 ]; then
+    require_tool cmake "Install CMake (e.g. brew install cmake)"
+fi
+if [ "$MAKE_PKG" -eq 1 ]; then
+    require_tool pkgbuild "Install the Xcode command line tools."
+    require_tool productbuild "Install the Xcode command line tools."
+fi
+
+if [ -n "$NOTARY_PROFILE" ] && [ "$MAKE_PKG" -eq 1 ]; then
+    [ "$SIGN_ID" != "-" ] || die "NOTARY_PROFILE is set but SIGN_ID is ad-hoc; notarization needs a Developer ID Application identity"
+    [ -n "$INSTALLER_SIGN_ID" ] || die "NOTARY_PROFILE is set but INSTALLER_SIGN_ID is empty; notarization needs a signed installer"
+fi
+
+JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
+export MACOSX_DEPLOYMENT_TARGET="$MIN_MACOS"
+
+echo "EtherAudio $VERSION macOS build"
+echo "    repo:      $REPO_ROOT"
+echo "    output:    $DIST_DIR"
+echo "    sign id:   $SIGN_ID"
+echo "    installer: ${INSTALLER_SIGN_ID:-(unsigned)}"
+echo "    notarize:  ${NOTARY_PROFILE:-(no)}"
+
+mkdir -p "$BUILD_DIR"
+
+# --- 1. Engine -----------------------------------------------------------------
+
+ENGINE_OUT="$BUILD_DIR/etheraudiod"
+if [ "$SKIP_ENGINE" -eq 0 ]; then
+    step "Building engine (etheraudiod) for $RUST_TARGETS"
+    if command -v rustup >/dev/null 2>&1; then
+        installed_targets="$(rustup target list --installed 2>/dev/null || true)"
+        for t in $RUST_TARGETS; do
+            case $'\n'"$installed_targets"$'\n' in
+                *$'\n'"$t"$'\n'*) ;;
+                *) die "Rust target $t is not installed. Run: rustup target add $t" ;;
+            esac
+        done
+    fi
+    slices=()
+    for t in $RUST_TARGETS; do
+        echo "--> cargo build --release --target $t"
+        cargo build --manifest-path "$REPO_ROOT/Cargo.toml" --release \
+            -p ea-engine --bin etheraudiod --target "$t"
+        slice="$CARGO_TARGET/$t/release/etheraudiod"
+        [ -f "$slice" ] || die "cargo did not produce $slice"
+        slices+=("$slice")
+    done
+    lipo -create -output "$ENGINE_OUT" "${slices[@]}"
+fi
+[ -f "$ENGINE_OUT" ] || die "$ENGINE_OUT not found (run without --skip-engine)"
+require_archs "$ENGINE_OUT"
+
+# --- 2. Driver -----------------------------------------------------------------
+
+if [ "$SKIP_DRIVER" -eq 0 ]; then
+    step "Building driver (macos/driver -> macos/driver/build)"
+    [ -f "$DRIVER_SRC/CMakeLists.txt" ] || die "$DRIVER_SRC/CMakeLists.txt not found"
+    cmake -S "$DRIVER_SRC" -B "$DRIVER_BUILD" \
+        -DCMAKE_BUILD_TYPE=Release \
+        "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" \
+        -DCMAKE_OSX_DEPLOYMENT_TARGET="$MIN_MACOS"
+    cmake --build "$DRIVER_BUILD" --config Release --parallel "$JOBS"
+fi
+
+# Locate the bundle the driver build produced (its exact subdirectory depends
+# on the generator), ignoring copies inside fetched dependencies.
+found_drivers="$(find "$DRIVER_BUILD" -type d -name EtherAudio.driver -not -path '*/_deps/*' -prune 2>/dev/null || true)"
+[ -n "$found_drivers" ] || die "no EtherAudio.driver found under $DRIVER_BUILD (run without --skip-driver)"
+DRIVER_OUT="$(printf '%s\n' "$found_drivers" | sed -n '1p')"
+if [ "$DRIVER_OUT" != "$found_drivers" ]; then
+    echo "    note: several EtherAudio.driver bundles found; using $DRIVER_OUT"
+fi
+DRIVER_ID="$(plist_value "$DRIVER_OUT/Contents/Info.plist" CFBundleIdentifier)"
+DRIVER_EXE="$(plist_value "$DRIVER_OUT/Contents/Info.plist" CFBundleExecutable)"
+[ "$DRIVER_ID" = "church.thebarn.etheraudio.driver" ] \
+    || die "driver CFBundleIdentifier is '$DRIVER_ID', expected church.thebarn.etheraudio.driver"
+[ -n "$DRIVER_EXE" ] && [ -f "$DRIVER_OUT/Contents/MacOS/$DRIVER_EXE" ] \
+    || die "driver executable '$DRIVER_EXE' missing in $DRIVER_OUT/Contents/MacOS"
+require_archs "$DRIVER_OUT/Contents/MacOS/$DRIVER_EXE"
+
+# --- 3. App --------------------------------------------------------------------
+
+APP_OUT="$BUILD_DIR/EtherAudio.app"
+if [ "$SKIP_APP" -eq 0 ]; then
+    step "Building EtherAudio.app"
+    /bin/bash "$REPO_ROOT/macos/app/build-app.sh" --output "$BUILD_DIR" --no-sign
+fi
+[ -d "$APP_OUT" ] || die "$APP_OUT not found (run without --skip-app)"
+APP_VERSION="$(plist_value "$APP_OUT/Contents/Info.plist" CFBundleShortVersionString)"
+[ "$APP_VERSION" = "$VERSION" ] || die "app version is '$APP_VERSION', expected $VERSION"
+require_archs "$APP_OUT/Contents/MacOS/EtherAudio"
+
+# --- 4. Stage ------------------------------------------------------------------
+
+step "Staging install layout in $ROOT_DIR"
+umask 022
+rm -rf "$ROOT_DIR"
+mkdir -p "$ROOT_DIR"
+
+copy_clean "$DRIVER_OUT" "$ROOT_DIR/$REL_DRIVER"
+copy_clean "$APP_OUT" "$ROOT_DIR/$REL_APP"
+copy_clean "$ENGINE_OUT" "$ROOT_DIR/$REL_ENGINE"
+copy_clean "$PACKAGING_DIR/uninstall.sh" "$ROOT_DIR/$REL_UNINSTALL"
+copy_clean "$PACKAGING_DIR/$LABEL.plist" "$ROOT_DIR/$REL_PLIST"
+
+plutil -lint "$ROOT_DIR/$REL_PLIST" >/dev/null || die "$REL_PLIST is not a valid property list"
+chmod 755 "$ROOT_DIR/$REL_ENGINE" "$ROOT_DIR/$REL_UNINSTALL"
+chmod 644 "$ROOT_DIR/$REL_PLIST"
+# Directories as on a stock system (/Applications is root:admin 0775).
+find "$ROOT_DIR" -type d -exec chmod 755 {} +
+chmod 775 "$ROOT_DIR/Applications"
+chmod -R go-w "$ROOT_DIR/$REL_DRIVER" "$ROOT_DIR/$REL_APP"
+xattr -cr "$ROOT_DIR" 2>/dev/null || true
+
+# --- 5. Sign -------------------------------------------------------------------
+
+step "Signing (identity: $SIGN_ID)"
+# Inside-out: standalone binary and bundles; each bundle signature covers its
+# own main executable and Info.plist.
+sign "$ROOT_DIR/$REL_ENGINE" --identifier "$LABEL"
+sign "$ROOT_DIR/$REL_DRIVER"
+sign "$ROOT_DIR/$REL_APP"
+
+if [ "$MAKE_PKG" -eq 0 ]; then
+    step "Done (no pkg). Staged and signed tree: $ROOT_DIR"
+    echo "    Install it with: sudo $PACKAGING_DIR/install-dev.sh"
+    exit 0
+fi
+
+# --- 6. Package ----------------------------------------------------------------
+
+step "Building component package"
+SCRIPTS_STAGE="$BUILD_DIR/scripts"
+rm -rf "$SCRIPTS_STAGE"
+mkdir -p "$SCRIPTS_STAGE"
+cp "$PACKAGING_DIR/scripts/preinstall" "$PACKAGING_DIR/scripts/postinstall" "$SCRIPTS_STAGE/"
+chmod 755 "$SCRIPTS_STAGE/preinstall" "$SCRIPTS_STAGE/postinstall"
+
+# Component plist: start from pkgbuild's analysis of the staged bundles, then
+# make every bundle non-relocatable (Installer must not "follow" a copy of the
+# app or driver found elsewhere on disk) and always overwrite.
+COMPONENT_PLIST="$BUILD_DIR/components.plist"
+rm -f "$COMPONENT_PLIST"
+pkgbuild --analyze --root "$ROOT_DIR" "$COMPONENT_PLIST"
+n=0
+while "$PLISTBUDDY" -c "Print :$n" "$COMPONENT_PLIST" >/dev/null 2>&1; do
+    plist_set_bool "$COMPONENT_PLIST" "$n:BundleIsRelocatable" false
+    plist_set_bool "$COMPONENT_PLIST" "$n:BundleIsVersionChecked" false
+    echo "    $(plist_value "$COMPONENT_PLIST" "$n:RootRelativeBundlePath"): relocatable=false"
+    n=$((n + 1))
+done
+[ "$n" -gt 0 ] || die "pkgbuild --analyze found no bundles in $ROOT_DIR"
+
+rm -f "$BUILD_DIR/$COMPONENT_PKG"
+pkgbuild \
+    --root "$ROOT_DIR" \
+    --component-plist "$COMPONENT_PLIST" \
+    --scripts "$SCRIPTS_STAGE" \
+    --identifier "$PKG_ID" \
+    --version "$VERSION" \
+    --install-location / \
+    --ownership recommended \
+    "$BUILD_DIR/$COMPONENT_PKG"
+
+step "Building product archive"
+RESOURCES_STAGE="$BUILD_DIR/resources"
+rm -rf "$RESOURCES_STAGE"
+mkdir -p "$RESOURCES_STAGE"
+cp "$REPO_ROOT/LICENSE" "$RESOURCES_STAGE/LICENSE.txt"
+sed -e "s|@VERSION@|$VERSION|g" \
+    -e "s|@PKG_ID@|$PKG_ID|g" \
+    -e "s|@COMPONENT_PKG@|$COMPONENT_PKG|g" \
+    "$PACKAGING_DIR/distribution.xml" > "$BUILD_DIR/distribution.xml"
+
+rm -f "$PRODUCT_PKG"
+if [ -n "$INSTALLER_SIGN_ID" ]; then
+    productbuild \
+        --distribution "$BUILD_DIR/distribution.xml" \
+        --resources "$RESOURCES_STAGE" \
+        --package-path "$BUILD_DIR" \
+        --sign "$INSTALLER_SIGN_ID" \
+        --timestamp \
+        "$PRODUCT_PKG"
+    pkgutil --check-signature "$PRODUCT_PKG"
+else
+    productbuild \
+        --distribution "$BUILD_DIR/distribution.xml" \
+        --resources "$RESOURCES_STAGE" \
+        --package-path "$BUILD_DIR" \
+        "$PRODUCT_PKG"
+fi
+
+# --- 7. Notarize ---------------------------------------------------------------
+
+if [ -n "$NOTARY_PROFILE" ]; then
+    step "Notarizing with keychain profile '$NOTARY_PROFILE' (this can take minutes)"
+    notary_out="$(xcrun notarytool submit "$PRODUCT_PKG" \
+        --keychain-profile "$NOTARY_PROFILE" --wait --output-format json)" \
+        || die "notarytool submit failed"
+    echo "$notary_out"
+    compact="$(printf '%s' "$notary_out" | tr -d ' \t\r\n')"
+    case "$compact" in
+        *'"status":"Accepted"'*) ;;
+        *) die "notarization was not accepted; inspect with: xcrun notarytool log <id> --keychain-profile '$NOTARY_PROFILE'" ;;
+    esac
+    xcrun stapler staple "$PRODUCT_PKG"
+    xcrun stapler validate "$PRODUCT_PKG"
+fi
+
+step "Done: $PRODUCT_PKG"
+ls -l "$PRODUCT_PKG"
+shasum -a 256 "$PRODUCT_PKG"
+if [ "$SIGN_ID" = "-" ]; then
+    echo "    note: ad-hoc signed; Gatekeeper will block it on other Macs (fine for local testing)"
+fi

@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  This Source Code Form is subject to the terms of the Mozilla Public
+  License, v. 2.0. If a copy of the MPL was not distributed with this
+  file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+  Info.plist template for EtherAudio.driver (AudioServerPlugIn).
+  Configured by CMake (configure_file @ONLY), see CMakeLists.txt.
+  - CFPlugInFactories maps the factory UUID to the exported factory function.
+  - CFPlugInTypes registers that factory for kAudioServerPlugInTypeUUID
+    (443ABAB8-E7B3-491A-B985-BEB9187030DB).
+  - AudioServerPlugIn_MachServices lists the engine's Mach service so the
+    sandboxed driver host may bootstrap_look_up it (AudioServerPlugIn.h).
+-->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>AudioServerPlugIn_MachServices</key>
+	<array>
+		<string>@EA_MACH_SERVICE@</string>
+	</array>
+	<key>CFBundleDevelopmentRegion</key>
+	<string>en</string>
+	<key>CFBundleExecutable</key>
+	<string>@EA_DRIVER_EXECUTABLE@</string>
+	<key>CFBundleIdentifier</key>
+	<string>@EA_DRIVER_BUNDLE_ID@</string>
+	<key>CFBundleInfoDictionaryVersion</key>
+	<string>6.0</string>
+	<key>CFBundleName</key>
+	<string>@EA_DRIVER_NAME@</string>
+	<key>CFBundlePackageType</key>
+	<string>BNDL</string>
+	<key>CFBundleShortVersionString</key>
+	<string>@EA_VERSION@</string>
+	<key>CFBundleSignature</key>
+	<string>????</string>
+	<key>CFBundleSupportedPlatforms</key>
+	<array>
+		<string>MacOSX</string>
+	</array>
+	<key>CFBundleVersion</key>
+	<string>@EA_VERSION@</string>
+	<key>CFPlugInDynamicRegistration</key>
+	<string>NO</string>
+	<key>CFPlugInFactories</key>
+	<dict>
+		<key>@EA_DRIVER_FACTORY_UUID@</key>
+		<string>@EA_DRIVER_FACTORY_FUNCTION@</string>
+	</dict>
+	<key>CFPlugInTypes</key>
+	<dict>
+		<key>443ABAB8-E7B3-491A-B985-BEB9187030DB</key>
+		<array>
+			<string>@EA_DRIVER_FACTORY_UUID@</string>
+		</array>
+	</dict>
+	<key>LSMinimumSystemVersion</key>
+	<string>@CMAKE_OSX_DEPLOYMENT_TARGET@</string>
+	<key>NSHumanReadableCopyright</key>
+	<string>EtherAudio contributors. Licensed under MPL-2.0.</string>
+</dict>
+</plist>

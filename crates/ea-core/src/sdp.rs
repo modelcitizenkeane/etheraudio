@@ -2,4 +2,818 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! TODO: see docs/SPEC.md
+//! SDP (RFC 4566 / AES67 / RAVENNA / Dante) generation and tolerant parsing
+//! for single-audio-stream sessions (SPEC 5).
+//!
+//! Not real-time: these functions allocate.
+
+use std::fmt::Write as _;
+use std::net::Ipv4Addr;
+use thiserror::Error;
+
+pub use crate::l24::Encoding;
+
+/// Errors from [`SdpStream::parse`].
+#[derive(Debug, Error, Clone, PartialEq, Eq)]
+pub enum SdpError {
+    /// A required line or attribute is missing.
+    #[error("SDP is missing {0}")]
+    Missing(&'static str),
+    /// A required line is malformed; contains the offending line.
+    #[error("malformed SDP line: {0}")]
+    Malformed(String),
+    /// The audio encoding is not L16/L24; contains the rtpmap encoding.
+    #[error("unsupported audio encoding: {0}")]
+    UnsupportedEncoding(String),
+    /// Only IPv4 (`IN IP4`) addresses are supported.
+    #[error("unsupported address type: {0}")]
+    UnsupportedAddress(String),
+}
+
+/// One audio stream described by an SDP session.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SdpStream {
+    /// Session name (`s=`).
+    pub name: String,
+    /// Media or session information (`i=`), media-level preferred.
+    pub info: Option<String>,
+    /// Origin unicast address (`o=` ... `IN IP4 <addr>`).
+    pub origin_ip: Ipv4Addr,
+    /// Origin session id.
+    pub session_id: u64,
+    /// Origin session version.
+    pub session_version: u64,
+    /// Destination address (`c=`; media-level overrides session-level).
+    pub dest_ip: Ipv4Addr,
+    /// Multicast TTL from `c=addr/ttl` (None for unicast or when absent).
+    pub ttl: Option<u8>,
+    /// Destination UDP port (`m=audio <port>`).
+    pub port: u16,
+    /// RTP payload type.
+    pub payload_type: u8,
+    /// L16 or L24.
+    pub encoding: Encoding,
+    /// Sample rate in Hz from `a=rtpmap`.
+    pub sample_rate: u32,
+    /// Channel count from `a=rtpmap` (default 1).
+    pub channels: u16,
+    /// Packet time in milliseconds (`a=ptime`, may be fractional). When
+    /// absent it is derived from `a=framecount`, else 1.0.
+    pub ptime_ms: f64,
+    /// `a=framecount` if present.
+    pub framecount: Option<u32>,
+    /// RTP timestamp offset from `a=mediaclk:direct=<offset>`.
+    pub mediaclk_offset: Option<u64>,
+    /// PTP grandmaster identity from `a=ts-refclk:ptp=IEEE1588-20xx:<id>:<dom>`.
+    pub ts_refclk_gm: Option<[u8; 8]>,
+    /// PTP domain from `a=ts-refclk` (or `a=clock-domain:PTPv2 <dom>`).
+    pub ts_refclk_domain: Option<u8>,
+    /// Source address from `a=source-filter: incl IN IP4 <dest> <src>`.
+    pub source_filter_ip: Option<Ipv4Addr>,
+    /// The SDP text as parsed (empty for streams built in code until
+    /// [`SdpStream::generate`] output is stored by the caller).
+    pub raw: String,
+}
+
+impl SdpStream {
+    /// Builds the description of one of our AES67 transmit streams with the
+    /// SPEC 5 defaults: payload type 98, L24/48000, ptime 1 ms, framecount
+    /// 48, `mediaclk:direct=0`; multicast destinations get TTL 16 and a
+    /// source filter on `origin_ip`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn aes67_tx(
+        name: &str,
+        origin_ip: Ipv4Addr,
+        session_id: u64,
+        session_version: u64,
+        dest_ip: Ipv4Addr,
+        port: u16,
+        channels: u16,
+        gm_identity: [u8; 8],
+        domain: u8,
+    ) -> SdpStream {
+        let mc = dest_ip.is_multicast();
+        SdpStream {
+            name: name.to_owned(),
+            info: None,
+            origin_ip,
+            session_id,
+            session_version,
+            dest_ip,
+            ttl: mc.then_some(16),
+            port,
+            payload_type: crate::rtp::AES67_PAYLOAD_TYPE,
+            encoding: Encoding::L24,
+            sample_rate: 48_000,
+            channels,
+            ptime_ms: 1.0,
+            framecount: Some(48),
+            mediaclk_offset: Some(0),
+            ts_refclk_gm: Some(gm_identity),
+            ts_refclk_domain: Some(domain),
+            source_filter_ip: mc.then_some(origin_ip),
+            raw: String::new(),
+        }
+    }
+
+    /// True if the destination is an IPv4 multicast group.
+    pub fn is_multicast(&self) -> bool {
+        self.dest_ip.is_multicast()
+    }
+
+    /// Frames per packet: `framecount` if present, else
+    /// `round(ptime_ms * sample_rate / 1000)`.
+    pub fn frames_per_packet(&self) -> u32 {
+        self.framecount
+            .unwrap_or_else(|| (self.ptime_ms * self.sample_rate as f64 / 1000.0).round() as u32)
+    }
+
+    /// Generates SDP text exactly per the SPEC 5 template, CRLF line
+    /// endings. The `c=` lines carry `/ttl` for multicast (TTL defaults to
+    /// 16 if `ttl` is None) and no TTL for unicast; `a=source-filter` is
+    /// emitted for multicast when `source_filter_ip` is set;
+    /// `a=ts-refclk` only when a grandmaster identity is set;
+    /// `a=framecount` / `a=mediaclk` only when set. Newlines in `name` are
+    /// replaced by spaces.
+    pub fn generate(&self) -> String {
+        let mut s = String::with_capacity(512);
+        let conn = if self.is_multicast() {
+            format!("IN IP4 {}/{}", self.dest_ip, self.ttl.unwrap_or(16))
+        } else {
+            format!("IN IP4 {}", self.dest_ip)
+        };
+        let name: String = self
+            .name
+            .chars()
+            .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+            .collect();
+        let domain = self.ts_refclk_domain.unwrap_or(0);
+        // Writing to a String cannot fail.
+        let _ = write!(
+            s,
+            "v=0\r\n\
+             o=- {} {} IN IP4 {}\r\n\
+             s={}\r\n\
+             c={}\r\n\
+             t=0 0\r\n\
+             a=clock-domain:PTPv2 {}\r\n\
+             m=audio {} RTP/AVP {}\r\n\
+             c={}\r\n\
+             a=rtpmap:{} {}/{}/{}\r\n\
+             a=sync-time:0\r\n",
+            self.session_id,
+            self.session_version,
+            self.origin_ip,
+            name,
+            conn,
+            domain,
+            self.port,
+            self.payload_type,
+            conn,
+            self.payload_type,
+            self.encoding,
+            self.sample_rate,
+            self.channels,
+        );
+        if let Some(fc) = self.framecount {
+            let _ = write!(s, "a=framecount:{fc}\r\n");
+        }
+        let _ = write!(s, "a=ptime:{}\r\n", format_ptime(self.ptime_ms));
+        if let Some(off) = self.mediaclk_offset {
+            let _ = write!(s, "a=mediaclk:direct={off}\r\n");
+        }
+        if let Some(gm) = self.ts_refclk_gm {
+            let _ = write!(
+                s,
+                "a=ts-refclk:ptp=IEEE1588-2008:{}:{}\r\n",
+                format_gm_identity(&gm),
+                domain
+            );
+        }
+        s.push_str("a=recvonly\r\n");
+        if let (true, Some(src)) = (self.is_multicast(), self.source_filter_ip) {
+            let _ = write!(
+                s,
+                "a=source-filter: incl IN IP4 {} {}\r\n",
+                self.dest_ip, src
+            );
+        }
+        s
+    }
+
+    /// Parses SDP text tolerantly (SPEC 5): LF or CRLF; session- or
+    /// media-level `c=` (media wins); `a=rtpmap` L16/L24; float `a=ptime`;
+    /// `a=framecount`; `a=ts-refclk` (IEEE1588-2008/2019); `a=mediaclk`
+    /// with offset; `a=source-filter`; `i=`; unknown lines and attributes
+    /// are ignored. Only the first `m=audio` section is used; attributes
+    /// may be session- or media-level (media wins).
+    pub fn parse(text: &str) -> Result<SdpStream, SdpError> {
+        let mut origin: Option<(u64, u64, Ipv4Addr)> = None;
+        let mut name: Option<String> = None;
+        let mut session_info: Option<String> = None;
+        let mut media_info: Option<String> = None;
+        let mut session_conn: Option<(Ipv4Addr, Option<u8>)> = None;
+        let mut media_conn: Option<(Ipv4Addr, Option<u8>)> = None;
+        let mut media: Option<(u16, Vec<u8>)> = None;
+        let mut session_attrs = Attrs::default();
+        let mut media_attrs = Attrs::default();
+        // 0 = session level, 1 = in our audio section, 2 = after it / other media.
+        let mut level = 0u8;
+
+        for raw_line in text.split('\n') {
+            let line = raw_line.trim_end_matches('\r').trim_start();
+            if line.len() < 2 || line.as_bytes()[1] != b'=' {
+                continue;
+            }
+            let (kind, value) = (line.as_bytes()[0], &line[2..]);
+            if kind == b'm' {
+                if level == 0 && value.starts_with("audio ") {
+                    media = Some(parse_media(line, value)?);
+                    level = 1;
+                } else {
+                    level = 2;
+                }
+                continue;
+            }
+            if level == 2 {
+                continue;
+            }
+            match (kind, level) {
+                (b'o', 0) => origin = Some(parse_origin(line, value)?),
+                (b's', 0) => name = Some(value.trim().to_owned()),
+                (b'i', 0) => session_info = Some(value.trim().to_owned()),
+                (b'i', _) => media_info = Some(value.trim().to_owned()),
+                (b'c', 0) => session_conn = Some(parse_conn(line, value)?),
+                (b'c', _) => media_conn = Some(parse_conn(line, value)?),
+                (b'a', 0) => session_attrs.apply(value),
+                (b'a', _) => media_attrs.apply(value),
+                _ => {}
+            }
+        }
+
+        let (session_id, session_version, origin_ip) =
+            origin.ok_or(SdpError::Missing("o= origin"))?;
+        let (port, pts) = media.ok_or(SdpError::Missing("m=audio"))?;
+        let (dest_ip, ttl) = media_conn
+            .or(session_conn)
+            .ok_or(SdpError::Missing("c= connection"))?;
+        let a = media_attrs.merged_over(session_attrs);
+
+        // Pick the first payload type of the m= line that has an L16/L24 rtpmap.
+        let mut unsupported: Option<String> = None;
+        let mut chosen: Option<(u8, Encoding, u32, u16)> = None;
+        for pt in &pts {
+            if let Some((_, enc, rate, ch)) = a.rtpmaps.iter().find(|m| m.0 == *pt) {
+                match Encoding::from_name(enc) {
+                    Some(e) => {
+                        chosen = Some((*pt, e, *rate, *ch));
+                        break;
+                    }
+                    None => unsupported = unsupported.or_else(|| Some(enc.clone())),
+                }
+            }
+        }
+        let (payload_type, encoding, sample_rate, channels) = match (chosen, unsupported) {
+            (Some(c), _) => c,
+            (None, Some(enc)) => return Err(SdpError::UnsupportedEncoding(enc)),
+            (None, None) => return Err(SdpError::Missing("a=rtpmap for the audio payload type")),
+        };
+        if sample_rate == 0 || channels == 0 {
+            return Err(SdpError::Missing("valid rtpmap rate/channels"));
+        }
+
+        let ptime_ms = a
+            .ptime
+            .or_else(|| {
+                a.framecount
+                    .map(|fc| fc as f64 * 1000.0 / sample_rate as f64)
+            })
+            .unwrap_or(1.0);
+
+        Ok(SdpStream {
+            name: name.unwrap_or_default(),
+            info: media_info.or(session_info),
+            origin_ip,
+            session_id,
+            session_version,
+            dest_ip,
+            ttl: if dest_ip.is_multicast() { ttl } else { None },
+            port,
+            payload_type,
+            encoding,
+            sample_rate,
+            channels,
+            ptime_ms,
+            framecount: a.framecount,
+            mediaclk_offset: a.mediaclk_offset,
+            ts_refclk_gm: a.gm,
+            ts_refclk_domain: a.gm_domain.or(a.clock_domain),
+            source_filter_ip: a.source_filter,
+            raw: text.to_owned(),
+        })
+    }
+}
+
+/// Attribute values collected at one level (session or media).
+#[derive(Default)]
+struct Attrs {
+    rtpmaps: Vec<(u8, String, u32, u16)>,
+    ptime: Option<f64>,
+    framecount: Option<u32>,
+    mediaclk_offset: Option<u64>,
+    gm: Option<[u8; 8]>,
+    gm_domain: Option<u8>,
+    clock_domain: Option<u8>,
+    source_filter: Option<Ipv4Addr>,
+}
+
+impl Attrs {
+    /// Applies one `a=` value; malformed or unknown attributes are ignored.
+    fn apply(&mut self, value: &str) {
+        let (key, val) = match value.split_once(':') {
+            Some((k, v)) => (k.trim(), v.trim()),
+            None => (value.trim(), ""),
+        };
+        match key.to_ascii_lowercase().as_str() {
+            "rtpmap" => {
+                if let Some(m) = parse_rtpmap(val) {
+                    self.rtpmaps.push(m);
+                }
+            }
+            "ptime" => {
+                if let Ok(p) = val.parse::<f64>() {
+                    if p.is_finite() && p > 0.0 {
+                        self.ptime = Some(p);
+                    }
+                }
+            }
+            "framecount" => self.framecount = val.parse().ok().filter(|&n| n > 0),
+            "mediaclk" => {
+                // "direct=<offset>[ rate=...]" ; "sender" etc. carry no offset.
+                if let Some(rest) = val.strip_prefix("direct=") {
+                    let num = rest.split_whitespace().next().unwrap_or("");
+                    self.mediaclk_offset = num.parse().ok();
+                }
+            }
+            "ts-refclk" => {
+                if let Some((gm, dom)) = parse_ts_refclk(val) {
+                    self.gm = Some(gm);
+                    self.gm_domain = dom;
+                }
+            }
+            "clock-domain" => {
+                // "PTPv2 <domain>"
+                let mut it = val.split_whitespace();
+                if it.next().is_some_and(|p| p.eq_ignore_ascii_case("PTPv2")) {
+                    self.clock_domain = it.next().and_then(|d| d.parse().ok());
+                }
+            }
+            "source-filter" => {
+                // "incl IN IP4 <dest> <src> [<src>...]"
+                let f: Vec<&str> = val.split_whitespace().collect();
+                if f.len() >= 5
+                    && f[0].eq_ignore_ascii_case("incl")
+                    && f[2].eq_ignore_ascii_case("IP4")
+                {
+                    self.source_filter = f[4].parse().ok();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Media-level values (self) win over session-level ones.
+    fn merged_over(mut self, s: Attrs) -> Attrs {
+        self.rtpmaps.extend(s.rtpmaps);
+        Attrs {
+            rtpmaps: self.rtpmaps,
+            ptime: self.ptime.or(s.ptime),
+            framecount: self.framecount.or(s.framecount),
+            mediaclk_offset: self.mediaclk_offset.or(s.mediaclk_offset),
+            gm: self.gm.or(s.gm),
+            gm_domain: if self.gm.is_some() {
+                self.gm_domain
+            } else {
+                s.gm_domain
+            },
+            clock_domain: self.clock_domain.or(s.clock_domain),
+            source_filter: self.source_filter.or(s.source_filter),
+        }
+    }
+}
+
+fn malformed(line: &str) -> SdpError {
+    SdpError::Malformed(line.to_owned())
+}
+
+/// `o=<user> <sess-id> <sess-version> IN IP4 <addr>`
+fn parse_origin(line: &str, v: &str) -> Result<(u64, u64, Ipv4Addr), SdpError> {
+    let f: Vec<&str> = v.split_whitespace().collect();
+    if f.len() < 6 || !f[3].eq_ignore_ascii_case("IN") {
+        return Err(malformed(line));
+    }
+    if !f[4].eq_ignore_ascii_case("IP4") {
+        return Err(SdpError::UnsupportedAddress(line.to_owned()));
+    }
+    // Some senders use ids beyond u64; tolerate them as 0 (the origin line
+    // text, not the number, identifies the session for SAP).
+    let id = f[1].parse().unwrap_or(0);
+    let ver = f[2].parse().unwrap_or(0);
+    let ip = f[5].parse().map_err(|_| malformed(line))?;
+    Ok((id, ver, ip))
+}
+
+/// `c=IN IP4 <addr>[/<ttl>[/<count>]]`
+fn parse_conn(line: &str, v: &str) -> Result<(Ipv4Addr, Option<u8>), SdpError> {
+    let f: Vec<&str> = v.split_whitespace().collect();
+    if f.len() < 3 || !f[0].eq_ignore_ascii_case("IN") {
+        return Err(malformed(line));
+    }
+    if !f[1].eq_ignore_ascii_case("IP4") {
+        return Err(SdpError::UnsupportedAddress(line.to_owned()));
+    }
+    let mut parts = f[2].split('/');
+    let ip: Ipv4Addr = parts
+        .next()
+        .unwrap_or("")
+        .parse()
+        .map_err(|_| malformed(line))?;
+    let ttl = parts.next().and_then(|t| t.parse().ok());
+    Ok((ip, ttl))
+}
+
+/// `m=audio <port>[/<n>] RTP/AVP <pt> [<pt>...]`
+fn parse_media(line: &str, v: &str) -> Result<(u16, Vec<u8>), SdpError> {
+    let f: Vec<&str> = v.split_whitespace().collect();
+    if f.len() < 4 {
+        return Err(malformed(line));
+    }
+    let port = f[1]
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .parse()
+        .map_err(|_| malformed(line))?;
+    let pts: Vec<u8> = f[3..].iter().filter_map(|p| p.parse().ok()).collect();
+    if pts.is_empty() {
+        return Err(malformed(line));
+    }
+    Ok((port, pts))
+}
+
+/// `<pt> <enc>/<rate>[/<channels>]`
+fn parse_rtpmap(v: &str) -> Option<(u8, String, u32, u16)> {
+    let (pt, rest) = v.split_once(char::is_whitespace)?;
+    let mut p = rest.trim().split('/');
+    let enc = p.next()?.trim().to_owned();
+    let rate = p.next()?.trim().parse().ok()?;
+    let ch = match p.next() {
+        Some(c) => c.trim().parse().ok()?,
+        None => 1,
+    };
+    Some((pt.parse().ok()?, enc, rate, ch))
+}
+
+/// `ptp=IEEE1588-2008:<gm>[:<domain>]` (also -2019 / -2002). Returns None
+/// for `traceable`, `localmac=` and other clock sources.
+fn parse_ts_refclk(v: &str) -> Option<([u8; 8], Option<u8>)> {
+    let rest = v.strip_prefix("ptp=")?;
+    let mut it = rest.split(':');
+    let ver = it.next()?;
+    if !ver.to_ascii_uppercase().starts_with("IEEE1588") {
+        return None;
+    }
+    let gm = parse_gm_identity(it.next()?)?;
+    let dom = it.next().and_then(|d| d.trim().parse().ok());
+    Some((gm, dom))
+}
+
+/// Formats an 8-byte PTP clock identity as `XX-XX-XX-XX-XX-XX-XX-XX`
+/// (uppercase hex).
+pub fn format_gm_identity(id: &[u8; 8]) -> String {
+    let mut s = String::with_capacity(23);
+    for (i, b) in id.iter().enumerate() {
+        if i > 0 {
+            s.push('-');
+        }
+        let _ = write!(s, "{b:02X}");
+    }
+    s
+}
+
+/// Parses a clock identity written as 8 hex byte pairs separated by `-`
+/// or `:`, or as 16 contiguous hex digits. Case-insensitive.
+pub fn parse_gm_identity(s: &str) -> Option<[u8; 8]> {
+    let s = s.trim();
+    let mut out = [0u8; 8];
+    let parts: Vec<&str> = s.split(['-', ':']).collect();
+    if parts.len() == 8 {
+        for (o, p) in out.iter_mut().zip(&parts) {
+            if p.len() != 2 {
+                return None;
+            }
+            *o = u8::from_str_radix(p, 16).ok()?;
+        }
+        Some(out)
+    } else if parts.len() == 1 && s.len() == 16 && s.is_ascii() {
+        for (i, o) in out.iter_mut().enumerate() {
+            *o = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+        }
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Formats a packet time in ms without trailing zeros ("1", "0.125",
+/// "0.333").
+fn format_ptime(p: f64) -> String {
+    if p.fract() == 0.0 && p.abs() < 1e15 {
+        format!("{}", p as i64)
+    } else {
+        let s = format!("{p:.3}");
+        s.trim_end_matches('0').trim_end_matches('.').to_owned()
+    }
+}
+
+/// 64-bit FNV-1a hash.
+pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// SDP session id for a stream id (SPEC 5: "hash of stream id"): FNV-1a 64
+/// folded to 32 bits, never 0. Kept within 32 bits for compatibility with
+/// devices that store session ids in 32-bit fields.
+pub fn session_id_for(stream_id: &str) -> u64 {
+    let h = fnv1a64(stream_id.as_bytes());
+    let v = ((h >> 32) ^ (h & 0xFFFF_FFFF)) as u32;
+    if v == 0 {
+        1
+    } else {
+        v as u64
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const GM: [u8; 8] = [0x00, 0x1D, 0xC1, 0xFF, 0xFE, 0x12, 0x34, 0x56];
+
+    #[test]
+    fn generate_multicast_exact() {
+        let s = SdpStream::aes67_tx(
+            "studio-mac 1-8",
+            Ipv4Addr::new(192, 168, 1, 20),
+            123_456,
+            2,
+            Ipv4Addr::new(239, 69, 20, 1),
+            5004,
+            8,
+            GM,
+            0,
+        );
+        let expected = "v=0\r\n\
+o=- 123456 2 IN IP4 192.168.1.20\r\n\
+s=studio-mac 1-8\r\n\
+c=IN IP4 239.69.20.1/16\r\n\
+t=0 0\r\n\
+a=clock-domain:PTPv2 0\r\n\
+m=audio 5004 RTP/AVP 98\r\n\
+c=IN IP4 239.69.20.1/16\r\n\
+a=rtpmap:98 L24/48000/8\r\n\
+a=sync-time:0\r\n\
+a=framecount:48\r\n\
+a=ptime:1\r\n\
+a=mediaclk:direct=0\r\n\
+a=ts-refclk:ptp=IEEE1588-2008:00-1D-C1-FF-FE-12-34-56:0\r\n\
+a=recvonly\r\n\
+a=source-filter: incl IN IP4 239.69.20.1 192.168.1.20\r\n";
+        assert_eq!(s.generate(), expected);
+        // And it parses back to the same stream.
+        let p = SdpStream::parse(expected).unwrap();
+        assert_eq!(
+            SdpStream {
+                raw: String::new(),
+                ..p
+            },
+            s
+        );
+    }
+
+    #[test]
+    fn generate_unicast() {
+        let s = SdpStream::aes67_tx(
+            "u",
+            Ipv4Addr::new(10, 0, 0, 1),
+            1,
+            1,
+            Ipv4Addr::new(10, 0, 0, 2),
+            5006,
+            2,
+            GM,
+            0,
+        );
+        let g = s.generate();
+        assert!(g.contains("\r\nc=IN IP4 10.0.0.2\r\nt=0 0\r\n"));
+        assert!(g.contains("m=audio 5006 RTP/AVP 98\r\nc=IN IP4 10.0.0.2\r\n"));
+        assert!(!g.contains("source-filter"));
+        assert!(g.ends_with("a=recvonly\r\n"));
+        assert!(!g.contains("10.0.0.2/"));
+        let p = SdpStream::parse(&g).unwrap();
+        assert_eq!(p.ttl, None);
+        assert_eq!(p.source_filter_ip, None);
+        assert_eq!(p.channels, 2);
+    }
+
+    #[test]
+    fn parse_dante() {
+        let dante = "v=0\r\n\
+o=- 1423986 1423994 IN IP4 169.254.98.63\r\n\
+s=AOIP44-serial-1614 : 2\r\n\
+c=IN IP4 239.65.125.63/32\r\n\
+t=0 0\r\n\
+a=keywds:Dante\r\n\
+m=audio 5004 RTP/AVP 97\r\n\
+i=2 channels: Left, Right\r\n\
+a=recvonly\r\n\
+a=rtpmap:97 L24/48000/2\r\n\
+a=ptime:1\r\n\
+a=ts-refclk:ptp=IEEE1588-2008:00-1D-C1-FF-FE-12-34-56:0\r\n\
+a=mediaclk:direct=0\r\n";
+        let s = SdpStream::parse(dante).unwrap();
+        assert_eq!(s.name, "AOIP44-serial-1614 : 2");
+        assert_eq!(s.info.as_deref(), Some("2 channels: Left, Right"));
+        assert_eq!(s.origin_ip, Ipv4Addr::new(169, 254, 98, 63));
+        assert_eq!((s.session_id, s.session_version), (1_423_986, 1_423_994));
+        assert_eq!(s.dest_ip, Ipv4Addr::new(239, 65, 125, 63));
+        assert_eq!(s.ttl, Some(32));
+        assert_eq!(s.port, 5004);
+        assert_eq!(s.payload_type, 97);
+        assert_eq!(s.encoding, Encoding::L24);
+        assert_eq!((s.sample_rate, s.channels), (48_000, 2));
+        assert_eq!(s.ptime_ms, 1.0);
+        assert_eq!(s.framecount, None);
+        assert_eq!(s.frames_per_packet(), 48);
+        assert_eq!(s.mediaclk_offset, Some(0));
+        assert_eq!(s.ts_refclk_gm, Some(GM));
+        assert_eq!(s.ts_refclk_domain, Some(0));
+        assert_eq!(s.source_filter_ip, None);
+        assert_eq!(s.raw, dante);
+    }
+
+    #[test]
+    fn parse_ravenna_session_level_and_lf() {
+        // Session-level c= and source-filter, L16, fractional ptime, mediaclk
+        // offset with rate, IEEE1588-2019, extra media section, LF only.
+        let rav = "v=0\n\
+o=- 1311738121 1311738121 IN IP4 192.168.0.155\n\
+s=Stage Box 1\n\
+i=Ravenna session\n\
+c=IN IP4 239.1.16.51/15\n\
+t=0 0\n\
+a=clock-domain:PTPv2 3\n\
+a=source-filter: incl IN IP4 239.1.16.51 192.168.0.155\n\
+a=ts-refclk:ptp=IEEE1588-2019:00-1d-c1-ff-fe-12-34-56:3\n\
+m=audio 5004 RTP/AVP 96 98\n\
+a=rtpmap:96 L32/48000/8\n\
+a=rtpmap:98 L16/48000/8\n\
+a=ptime:0.250\n\
+a=framecount:12\n\
+a=mediaclk:direct=963214424 rate=48000/1\n\
+a=x-unknown:whatever\n\
+a=recvonly\n\
+m=video 5006 RTP/AVP 99\n\
+c=IN IP4 239.9.9.9/1\n\
+a=rtpmap:99 raw/90000\n";
+        let s = SdpStream::parse(rav).unwrap();
+        assert_eq!(s.name, "Stage Box 1");
+        assert_eq!(s.info.as_deref(), Some("Ravenna session"));
+        assert_eq!(s.dest_ip, Ipv4Addr::new(239, 1, 16, 51));
+        assert_eq!(s.ttl, Some(15));
+        assert_eq!(s.payload_type, 98);
+        assert_eq!(s.encoding, Encoding::L16);
+        assert_eq!(s.channels, 8);
+        assert_eq!(s.ptime_ms, 0.25);
+        assert_eq!(s.framecount, Some(12));
+        assert_eq!(s.frames_per_packet(), 12);
+        assert_eq!(s.mediaclk_offset, Some(963_214_424));
+        assert_eq!(s.ts_refclk_gm, Some(GM));
+        assert_eq!(s.ts_refclk_domain, Some(3));
+        assert_eq!(s.source_filter_ip, Some(Ipv4Addr::new(192, 168, 0, 155)));
+    }
+
+    #[test]
+    fn parse_tolerates_variants() {
+        // Media-level c= overrides session-level; no ptime but framecount;
+        // traceable refclk; clock-domain supplies the domain; unicast drops TTL.
+        let t = "v=0\r\n\
+o=user 1 1 IN IP4 10.1.1.1\r\n\
+s=x\r\n\
+c=IN IP4 239.0.0.1/8\r\n\
+t=0 0\r\n\
+a=clock-domain:PTPv2 5\r\n\
+m=audio 6000/1 RTP/AVP 100\r\n\
+c=IN IP4 10.1.1.2\r\n\
+a=rtpmap:100 l24/48000\r\n\
+a=framecount:6\r\n\
+a=ts-refclk:ptp=traceable\r\n";
+        let s = SdpStream::parse(t).unwrap();
+        assert_eq!(s.dest_ip, Ipv4Addr::new(10, 1, 1, 2));
+        assert_eq!(s.ttl, None);
+        assert_eq!(s.port, 6000);
+        assert_eq!(s.channels, 1);
+        assert!((s.ptime_ms - 0.125).abs() < 1e-12);
+        assert_eq!(s.ts_refclk_gm, None);
+        assert_eq!(s.ts_refclk_domain, Some(5));
+        assert_eq!(s.mediaclk_offset, None);
+        assert_eq!(s.ptime_ms, 0.125);
+    }
+
+    #[test]
+    fn parse_errors() {
+        assert_eq!(SdpStream::parse(""), Err(SdpError::Missing("o= origin")));
+        let no_m = "v=0\no=- 1 1 IN IP4 1.2.3.4\ns=a\nc=IN IP4 239.1.1.1/1\n";
+        assert_eq!(SdpStream::parse(no_m), Err(SdpError::Missing("m=audio")));
+        let no_c =
+            "v=0\no=- 1 1 IN IP4 1.2.3.4\ns=a\nm=audio 5004 RTP/AVP 97\na=rtpmap:97 L24/48000/2\n";
+        assert_eq!(
+            SdpStream::parse(no_c),
+            Err(SdpError::Missing("c= connection"))
+        );
+        let bad_enc = "o=- 1 1 IN IP4 1.2.3.4\nc=IN IP4 239.1.1.1\nm=audio 5004 RTP/AVP 97\na=rtpmap:97 AM824/48000/2\n";
+        assert_eq!(
+            SdpStream::parse(bad_enc),
+            Err(SdpError::UnsupportedEncoding("AM824".into()))
+        );
+        let no_map = "o=- 1 1 IN IP4 1.2.3.4\nc=IN IP4 239.1.1.1\nm=audio 5004 RTP/AVP 97\n";
+        assert!(matches!(
+            SdpStream::parse(no_map),
+            Err(SdpError::Missing(_))
+        ));
+        let v6 = "o=- 1 1 IN IP6 ::1\n";
+        assert!(matches!(
+            SdpStream::parse(v6),
+            Err(SdpError::UnsupportedAddress(_))
+        ));
+        let bad_c = "o=- 1 1 IN IP4 1.2.3.4\nc=IN IP4 nope\n";
+        assert!(matches!(
+            SdpStream::parse(bad_c),
+            Err(SdpError::Malformed(_))
+        ));
+    }
+
+    #[test]
+    fn gm_identity_formats() {
+        assert_eq!(format_gm_identity(&GM), "00-1D-C1-FF-FE-12-34-56");
+        assert_eq!(parse_gm_identity("00-1d-c1-ff-fe-12-34-56"), Some(GM));
+        assert_eq!(parse_gm_identity("00:1D:C1:FF:FE:12:34:56"), Some(GM));
+        assert_eq!(parse_gm_identity("001DC1FFFE123456"), Some(GM));
+        assert_eq!(parse_gm_identity("00-1D-C1-FF-FE-12-34"), None);
+        assert_eq!(parse_gm_identity("00-1D-C1-FF-FE-12-34-5G"), None);
+        assert_eq!(parse_gm_identity("0-1D-C1-FF-FE-12-34-556"), None);
+    }
+
+    #[test]
+    fn ptime_formatting() {
+        assert_eq!(format_ptime(1.0), "1");
+        assert_eq!(format_ptime(4.0), "4");
+        assert_eq!(format_ptime(0.125), "0.125");
+        assert_eq!(format_ptime(0.25), "0.25");
+        assert_eq!(format_ptime(1.0 / 3.0), "0.333");
+    }
+
+    #[test]
+    fn session_ids() {
+        let a = session_id_for("tx-1");
+        assert_eq!(a, session_id_for("tx-1"));
+        assert_ne!(a, session_id_for("tx-2"));
+        assert!(a > 0 && a <= u32::MAX as u64);
+        assert_eq!(fnv1a64(b""), 0xcbf2_9ce4_8422_2325);
+        assert_eq!(fnv1a64(b"a"), 0xaf63_dc4c_8601_ec8c);
+    }
+
+    #[test]
+    fn name_newlines_sanitised() {
+        let mut s = SdpStream::aes67_tx(
+            "a\r\nb",
+            Ipv4Addr::LOCALHOST,
+            1,
+            1,
+            Ipv4Addr::new(239, 69, 0, 1),
+            5004,
+            1,
+            GM,
+            0,
+        );
+        s.ts_refclk_gm = None;
+        let g = s.generate();
+        assert!(g.contains("\r\ns=a  b\r\n"));
+        assert!(!g.contains("ts-refclk"));
+    }
+}

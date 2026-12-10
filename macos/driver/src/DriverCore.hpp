@@ -1,0 +1,660 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// DriverCore.hpp - platform-independent core of the EtherAudio driver.
+//
+// Everything in this header is pure C++17 with no Apple dependency, so it is
+// unit tested on Linux (tests/test_driver_core.cpp). The Apple-specific code
+// (libASPL device, Mach IPC) only glues these pieces together.
+//
+// Contents:
+//   - ClockAnchor and the media clock math (mirror of crates/ea-core/src/clock.rs)
+//   - HAL zero time stamp computation (SPEC 3.2)
+//   - seqlock read of the shared clock block (SPEC 3)
+//   - header validation and engine liveness (SPEC 3, 3.2)
+//   - ring index math and ring copy helpers for the IO paths (SPEC 3, 3.1)
+//   - host tick <-> ns conversion (mach_timebase_info numer/denom)
+//   - DeviceClock: origin / seed / free-run state machine (SPEC 3.2)
+//
+// Real-time safety: every function marked "RT-safe" performs no allocation,
+// takes no lock, makes no system call and does not log. They are used on the
+// HAL IO thread.
+
+#pragma once
+
+#include "etheraudio_shm.h"
+
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+
+namespace etheraudio {
+
+// ---------------------------------------------------------------------------
+// Constants
+// ---------------------------------------------------------------------------
+
+/// Nominal host ns per media sample at 48 kHz (20833.333...).
+constexpr double kNominalNsPerSample = 1e9 / double(EA_SAMPLE_RATE);
+
+/// Bytes of one interleaved float32 frame of the device streams.
+constexpr uint32_t kBytesPerFrame = EA_MAX_CHANNELS * sizeof(float);
+
+/// When the driver rejoins the engine clock of the same instance/epoch after
+/// free-running, it keeps the existing origin and seed only if both clocks
+/// agree to within this many samples at that instant; otherwise it starts a
+/// new timeline (new origin, new seed) so the HAL resynchronises.
+constexpr double kRejoinToleranceSamples = 2.0;
+
+// ---------------------------------------------------------------------------
+// Integer helpers
+// ---------------------------------------------------------------------------
+
+namespace detail {
+
+/// Clamps a signed 128-bit value to [0, UINT64_MAX]. RT-safe.
+inline uint64_t ClampU64(__int128 v) noexcept
+{
+    if (v < 0) {
+        return 0;
+    }
+    if (v > (__int128)UINT64_MAX) {
+        return UINT64_MAX;
+    }
+    return (uint64_t)v;
+}
+
+/// Converts a double to a signed 128-bit integer with Rust `as` semantics
+/// (truncation toward zero, saturating, NaN -> 0) so the C++ math matches
+/// crates/ea-core/src/clock.rs bit for bit. RT-safe.
+inline __int128 F64ToI128(double v) noexcept
+{
+    if (std::isnan(v)) {
+        return 0;
+    }
+    // 2^126 is far beyond any value we produce; saturate well inside range.
+    constexpr double kLimit = 85070591730234615865843651857942052864.0; // 2^126
+    if (v >= kLimit) {
+        return (__int128)1 << 126;
+    }
+    if (v <= -kLimit) {
+        return -((__int128)1 << 126);
+    }
+    return (__int128)v;
+}
+
+} // namespace detail
+
+// ---------------------------------------------------------------------------
+// Clock anchor (mirror of ea_core::clock::ClockAnchor)
+// ---------------------------------------------------------------------------
+
+/// Linear mapping from host monotonic ns to media sample time:
+/// M(h) = sample + (h - hostNs) / nsPerSample.
+struct ClockAnchor
+{
+    uint64_t hostNs = 0;      ///< anchor_host_ns
+    uint64_t sample = 0;      ///< anchor_sample
+    double nsPerSample = 0.0; ///< ns_per_sample
+    uint32_t epoch = 0;       ///< clock_epoch
+
+    /// Anchor at the nominal 48 kHz rate.
+    static ClockAnchor Nominal(uint64_t hostNs, uint64_t sample, uint32_t epoch) noexcept
+    {
+        return ClockAnchor{hostNs, sample, kNominalNsPerSample, epoch};
+    }
+
+    /// True if nsPerSample is finite and > 0 (an unpublished, all-zero block
+    /// is not valid). RT-safe.
+    bool IsValid() const noexcept
+    {
+        return std::isfinite(nsPerSample) && nsPerSample > 0.0;
+    }
+
+    /// Media samples elapsed since the anchor at host time h (negative before
+    /// the anchor). RT-safe.
+    double SamplesSinceAnchor(uint64_t h) const noexcept
+    {
+        return double((__int128)h - (__int128)hostNs) / nsPerSample;
+    }
+
+    /// floor(M(h)), clamped to [0, UINT64_MAX]. RT-safe.
+    uint64_t MediaAtU64(uint64_t h) const noexcept
+    {
+        const double d = std::floor(SamplesSinceAnchor(h));
+        return detail::ClampU64((__int128)sample + detail::F64ToI128(d));
+    }
+
+    /// Host ns at which M equals integer sample s (rounded half away from
+    /// zero, clamped). RT-safe.
+    uint64_t HostAt(uint64_t s) const noexcept
+    {
+        const double ds = double((__int128)s - (__int128)sample);
+        return detail::ClampU64(
+            (__int128)hostNs + detail::F64ToI128(std::round(ds * nsPerSample)));
+    }
+
+    /// A continuous re-anchoring at `nowNs` with a new rate (mirror of
+    /// ClockAnchor::rebased in Rust): anchored on s = floor(M(now)) at
+    /// HostAt(s), so the old and new mapping agree at that point. RT-safe.
+    ClockAnchor Rebased(uint64_t nowNs, double newNsPerSample) const noexcept
+    {
+        const uint64_t s = MediaAtU64(nowNs);
+        return ClockAnchor{HostAt(s), s, newNsPerSample, epoch};
+    }
+};
+
+/// Origin: media_now rounded down to a multiple of period (SPEC 3.2).
+/// period must be nonzero. RT-safe.
+inline uint64_t ChooseOrigin(uint64_t mediaNow, uint64_t period) noexcept
+{
+    return mediaNow - mediaNow % period;
+}
+
+/// Zero time stamp seed (SPEC 3.2): 1 + clock_epoch + low 32 bits of
+/// engine_instance, wrapping. Mirror of ea_core::clock::zero_ts_seed. RT-safe.
+inline uint64_t ZeroTsSeed(uint32_t clockEpoch, uint64_t engineInstance) noexcept
+{
+    return 1u + (uint64_t)clockEpoch + (engineInstance & 0xFFFFFFFFull);
+}
+
+/// Result of a zero time stamp computation, in host ns (convert to ticks with
+/// HostTimebase before returning it to the HAL).
+struct ZeroTimeStamp
+{
+    double sampleTime = 0.0; ///< device sample time, multiple of the period
+    uint64_t hostNs = 0;     ///< host ns at that sample time
+    uint64_t seed = 0;
+};
+
+/// HAL zero time stamp (SPEC 3.2), bit-exact mirror of
+/// ea_core::clock::hal_zero_timestamp:
+///
+///   x      = (anchor.sample - origin) + (now - anchor.hostNs) / nsPerSample
+///   k      = floor(x / period)
+///   sample = k * period
+///   host   = anchor.hostNs + round((origin + sample - anchor.sample) * nsPerSample)
+///
+/// Returns {sample, host}. period must be nonzero. RT-safe.
+inline void HalZeroTimestamp(const ClockAnchor& anchor,
+    uint64_t nowNs,
+    uint64_t origin,
+    uint64_t period,
+    double* outSample,
+    uint64_t* outHostNs) noexcept
+{
+    const double base = double((__int128)anchor.sample - (__int128)origin);
+    const double x = base + anchor.SamplesSinceAnchor(nowNs);
+    const __int128 k = detail::F64ToI128(std::floor(x / double(period)));
+    const __int128 sample = k * (__int128)period;
+    const __int128 mediaMinusAnchor = (__int128)origin + sample - (__int128)anchor.sample;
+    const __int128 host = (__int128)anchor.hostNs +
+                          detail::F64ToI128(std::round(double(mediaMinusAnchor) * anchor.nsPerSample));
+    *outSample = double(sample);
+    *outHostNs = detail::ClampU64(host);
+}
+
+// ---------------------------------------------------------------------------
+// Host timebase
+// ---------------------------------------------------------------------------
+
+/// mach_timebase_info numer/denom: ns = ticks * numer / denom.
+/// Intel Macs: 1/1. Apple silicon: 125/3 (24 MHz ticks).
+struct HostTimebase
+{
+    uint32_t numer = 1;
+    uint32_t denom = 1;
+
+    /// RT-safe.
+    uint64_t TicksToNs(uint64_t ticks) const noexcept
+    {
+        return detail::ClampU64((__int128)ticks * numer / denom);
+    }
+
+    /// RT-safe. Rounds to the nearest tick.
+    uint64_t NsToTicks(uint64_t ns) const noexcept
+    {
+        const __int128 n = (__int128)ns * denom;
+        return detail::ClampU64((n + numer / 2) / numer);
+    }
+};
+
+// ---------------------------------------------------------------------------
+// Shared memory header access
+// ---------------------------------------------------------------------------
+
+/// Seqlock read of the clock block (SPEC 3): s1 = load(acquire), retry if odd;
+/// read fields (relaxed atomics); acquire fence; s2 = load; retry if s1 != s2.
+/// Tries at most 1 + maxRetries times. Returns false if no consistent snapshot
+/// was obtained or the published anchor is not valid (nothing published yet);
+/// the caller then keeps its last good copy. RT-safe.
+inline bool ReadClock(const ea_shm_header_t* h, unsigned maxRetries, ClockAnchor* out) noexcept
+{
+    for (unsigned attempt = 0; attempt <= maxRetries; attempt++) {
+        const uint32_t s1 = h->clock_seq.load(std::memory_order_acquire);
+        if (s1 & 1u) {
+            continue;
+        }
+        ClockAnchor a;
+        a.epoch = h->clock_epoch.load(std::memory_order_relaxed);
+        a.hostNs = h->anchor_host_ns.load(std::memory_order_relaxed);
+        a.sample = h->anchor_sample.load(std::memory_order_relaxed);
+        const uint64_t bits = h->ns_per_sample_bits.load(std::memory_order_relaxed);
+        std::memcpy(&a.nsPerSample, &bits, sizeof(double));
+        std::atomic_thread_fence(std::memory_order_acquire);
+        const uint32_t s2 = h->clock_seq.load(std::memory_order_relaxed);
+        if (s1 == s2) {
+            if (!a.IsValid()) {
+                return false;
+            }
+            *out = a;
+            return true;
+        }
+    }
+    return false;
+}
+
+/// Writer side of the seqlock (used by tests and tools that emulate the
+/// engine; the real writer is ea_core::shm::ShmHeader::write_clock).
+inline void WriteClock(ea_shm_header_t* h, const ClockAnchor& a) noexcept
+{
+    const uint32_t s = h->clock_seq.load(std::memory_order_relaxed);
+    h->clock_seq.store((s + 1u) | 1u, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    h->clock_epoch.store(a.epoch, std::memory_order_relaxed);
+    h->anchor_host_ns.store(a.hostNs, std::memory_order_relaxed);
+    h->anchor_sample.store(a.sample, std::memory_order_relaxed);
+    uint64_t bits;
+    std::memcpy(&bits, &a.nsPerSample, sizeof(double));
+    h->ns_per_sample_bits.store(bits, std::memory_order_relaxed);
+    h->clock_seq.store(((s + 1u) | 1u) + 1u, std::memory_order_release);
+}
+
+/// Header validation result.
+enum class HeaderStatus
+{
+    Ok,
+    BadMagic,
+    BadVersion,
+    BadLayout,
+    TooSmall,
+};
+
+/// Human readable name of a HeaderStatus (static string).
+inline const char* HeaderStatusName(HeaderStatus s) noexcept
+{
+    switch (s) {
+    case HeaderStatus::Ok:
+        return "ok";
+    case HeaderStatus::BadMagic:
+        return "bad magic";
+    case HeaderStatus::BadVersion:
+        return "bad version";
+    case HeaderStatus::BadLayout:
+        return "layout mismatch";
+    case HeaderStatus::TooSmall:
+        return "region too small";
+    }
+    return "unknown";
+}
+
+/// Validates a mapped header against this build's layout: magic (acquire),
+/// version, geometry, and that `mappedLen` covers EA_SHM_TOTAL_SIZE. RT-safe.
+inline HeaderStatus ValidateHeader(const ea_shm_header_t* h, uint64_t mappedLen) noexcept
+{
+    if (mappedLen < EA_SHM_HEADER_SIZE) {
+        return HeaderStatus::TooSmall;
+    }
+    if (h->magic.load(std::memory_order_acquire) != EA_SHM_MAGIC) {
+        return HeaderStatus::BadMagic;
+    }
+    if (h->version != EA_SHM_VERSION) {
+        return HeaderStatus::BadVersion;
+    }
+    const bool layoutOk = h->header_size == EA_SHM_HEADER_SIZE &&
+                          h->sample_rate == EA_SAMPLE_RATE &&
+                          h->channels_play == EA_MAX_CHANNELS &&
+                          h->channels_rec == EA_MAX_CHANNELS &&
+                          h->ring_frames == EA_RING_FRAMES &&
+                          h->play_ring_offset == EA_PLAY_RING_OFFSET &&
+                          h->rec_ring_offset == EA_REC_RING_OFFSET &&
+                          h->total_size == EA_SHM_TOTAL_SIZE && h->engine_instance != 0;
+    if (!layoutOk) {
+        return HeaderStatus::BadLayout;
+    }
+    if (mappedLen < EA_SHM_TOTAL_SIZE) {
+        return HeaderStatus::TooSmall;
+    }
+    return HeaderStatus::Ok;
+}
+
+/// True if the engine is running and its heartbeat is at most
+/// EA_ENGINE_STALE_NS old at nowNs (SPEC 3.2). RT-safe.
+inline bool EngineAlive(const ea_shm_header_t* h, uint64_t nowNs) noexcept
+{
+    if (h->engine_state.load(std::memory_order_acquire) == EA_ENGINE_STATE_STOPPED) {
+        return false;
+    }
+    const uint64_t hb = h->engine_heartbeat_ns.load(std::memory_order_acquire);
+    const uint64_t age = nowNs > hb ? nowNs - hb : 0;
+    return age <= EA_ENGINE_STALE_NS;
+}
+
+/// Stores max(current, v) with release ordering (lock-free CAS loop; the
+/// driver is the only writer, so it normally succeeds first time). RT-safe.
+inline void StoreMaxRelease(std::atomic<uint64_t>& a, uint64_t v) noexcept
+{
+    uint64_t cur = a.load(std::memory_order_relaxed);
+    while (cur < v &&
+           !a.compare_exchange_weak(
+               cur, v, std::memory_order_release, std::memory_order_relaxed)) {
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rings (SPEC 3): float32 interleaved, frame for media time t at index
+// t & (ring_frames - 1), channel c at float index frame_index * channels + c.
+// ---------------------------------------------------------------------------
+
+/// Frame index of media sample time t in a ring of `ringFrames` (power of two).
+/// RT-safe.
+constexpr uint32_t RingFrameIndex(uint64_t t, uint32_t ringFrames) noexcept
+{
+    return uint32_t(t & uint64_t(ringFrames - 1u));
+}
+
+/// Base of the play ring in a region starting at `base`. RT-safe.
+inline float* PlayRing(void* base) noexcept
+{
+    return reinterpret_cast<float*>(static_cast<uint8_t*>(base) + EA_PLAY_RING_OFFSET);
+}
+
+/// Base of the rec ring in a region starting at `base`. RT-safe.
+inline float* RecRing(void* base) noexcept
+{
+    return reinterpret_cast<float*>(static_cast<uint8_t*>(base) + EA_REC_RING_OFFSET);
+}
+
+/// Copies `frames` interleaved frames (EA_MAX_CHANNELS channels) into `ring`
+/// starting at media time t, wrapping at the end. At most EA_RING_FRAMES
+/// frames are written (the last ones win). RT-safe.
+inline void RingWrite(float* ring, uint64_t t, const float* src, uint32_t frames) noexcept
+{
+    if (frames > EA_RING_FRAMES) {
+        src += size_t(frames - EA_RING_FRAMES) * EA_MAX_CHANNELS;
+        t += frames - EA_RING_FRAMES;
+        frames = EA_RING_FRAMES;
+    }
+    const uint32_t idx = RingFrameIndex(t, EA_RING_FRAMES);
+    const uint32_t first = std::min<uint32_t>(frames, EA_RING_FRAMES - idx);
+    std::memcpy(ring + size_t(idx) * EA_MAX_CHANNELS, src, size_t(first) * kBytesPerFrame);
+    if (first < frames) {
+        std::memcpy(ring,
+            src + size_t(first) * EA_MAX_CHANNELS,
+            size_t(frames - first) * kBytesPerFrame);
+    }
+}
+
+/// Copies `frames` interleaved frames out of `ring` starting at media time t,
+/// wrapping. frames must be <= EA_RING_FRAMES. RT-safe.
+inline void RingRead(const float* ring, uint64_t t, float* dst, uint32_t frames) noexcept
+{
+    const uint32_t idx = RingFrameIndex(t, EA_RING_FRAMES);
+    const uint32_t first = std::min<uint32_t>(frames, EA_RING_FRAMES - idx);
+    std::memcpy(dst, ring + size_t(idx) * EA_MAX_CHANNELS, size_t(first) * kBytesPerFrame);
+    if (first < frames) {
+        std::memcpy(dst + size_t(first) * EA_MAX_CHANNELS,
+            ring,
+            size_t(frames - first) * kBytesPerFrame);
+    }
+}
+
+/// Converts a HAL device sample time to a media sample time:
+/// media = origin + deviceSampleTime (SPEC 3.2). Returns false if the result
+/// would be negative or not finite. RT-safe.
+inline bool DeviceToMedia(uint64_t origin, double deviceSampleTime, uint64_t* outMedia) noexcept
+{
+    if (!std::isfinite(deviceSampleTime)) {
+        return false;
+    }
+    const __int128 m =
+        (__int128)origin + detail::F64ToI128(std::floor(deviceSampleTime + 0.5));
+    if (m < 0 || m > (__int128)UINT64_MAX) {
+        return false;
+    }
+    *outMedia = (uint64_t)m;
+    return true;
+}
+
+/// Playback (SPEC 3.1): writes `frames` frames for media time mediaStart into
+/// the play ring of the region at `base`, then publishes
+/// play_written_until = max(play_written_until, mediaStart + frames) with
+/// release ordering.
+///
+/// `newTimeline` must be true for the first write after the device clock
+/// started a new timeline (new origin after a clock step or engine change):
+/// play_written_until is then stored as is, so a backward clock step cannot
+/// leave it stuck in the "future" of the new timeline (where the engine would
+/// treat every new frame as stale and send silence). RT-safe.
+inline void WritePlayback(void* base,
+    uint64_t mediaStart,
+    const float* src,
+    uint32_t frames,
+    bool newTimeline = false) noexcept
+{
+    if (frames == 0) {
+        return;
+    }
+    auto* h = static_cast<ea_shm_header_t*>(base);
+    RingWrite(PlayRing(base), mediaStart, src, frames);
+    if (newTimeline) {
+        h->play_written_until.store(mediaStart + frames, std::memory_order_release);
+    } else {
+        StoreMaxRelease(h->play_written_until, mediaStart + frames);
+    }
+}
+
+/// Recording (SPEC 3.1): fills `frames` frames for media time mediaStart from
+/// the rec ring of the region at `base`. Only frames t with
+/// rec_zeroed_until - ring_frames <= t < rec_zeroed_until (zeroed-or-valid,
+/// acquire) are copied; all others are set to silence. Returns the number of
+/// frames copied from the ring. RT-safe.
+inline uint32_t ReadRecord(const void* base, uint64_t mediaStart, float* dst, uint32_t frames) noexcept
+{
+    const auto* h = static_cast<const ea_shm_header_t*>(base);
+    const uint64_t z = h->rec_zeroed_until.load(std::memory_order_acquire);
+    const uint64_t lo = z > EA_RING_FRAMES ? z - EA_RING_FRAMES : 0;
+    const uint64_t hi = z;
+    const uint64_t reqLo = mediaStart;
+    const uint64_t reqHi = mediaStart + frames;
+
+    const uint64_t cLo = std::max(lo, reqLo);
+    const uint64_t cHi = std::min(hi, reqHi);
+    if (cLo >= cHi) {
+        std::memset(dst, 0, size_t(frames) * kBytesPerFrame);
+        return 0;
+    }
+    const uint32_t lead = uint32_t(cLo - reqLo);
+    const uint32_t count = uint32_t(cHi - cLo);
+    const uint32_t tail = frames - lead - count;
+    if (lead) {
+        std::memset(dst, 0, size_t(lead) * kBytesPerFrame);
+    }
+    const float* ring = reinterpret_cast<const float*>(
+        static_cast<const uint8_t*>(base) + EA_REC_RING_OFFSET);
+    RingRead(ring, cLo, dst + size_t(lead) * EA_MAX_CHANNELS, count);
+    if (tail) {
+        std::memset(dst + size_t(lead + count) * EA_MAX_CHANNELS, 0, size_t(tail) * kBytesPerFrame);
+    }
+    return count;
+}
+
+// ---------------------------------------------------------------------------
+// DeviceClock (SPEC 3.2)
+// ---------------------------------------------------------------------------
+
+/// What the driver currently observes of the engine clock.
+struct EngineClockObservation
+{
+    /// True if a mapping exists, the engine is alive and `anchor` is a valid
+    /// (current or last good) engine anchor.
+    bool live = false;
+    /// engine_instance of the mapping (only meaningful if live).
+    uint64_t instance = 0;
+    /// Engine anchor (only meaningful if live).
+    ClockAnchor anchor;
+};
+
+/// The driver's device clock: maps device sample time to media time through
+/// `origin`, and produces HAL zero time stamps.
+///
+/// Timelines: a timeline is identified by (engine_instance, clock_epoch);
+/// instance 0 denotes the driver's own free-run timeline (used before the
+/// engine was ever seen). A new timeline gets a new origin
+/// (ChooseOrigin(M(now), period)) and a new seed.
+///
+/// Engine absent: the driver free-runs at the nominal rate from an anchor it
+/// captures itself. If it was following the engine, the free-run anchor is
+/// placed on the engine's current zero time stamp boundary, so the engine
+/// timeline continues seamlessly (same origin, seed and current stamp). When the
+/// same engine instance/epoch comes back it is rejoined seamlessly if both
+/// clocks agree within kRejoinToleranceSamples, otherwise a new timeline is
+/// started and a driver-local reseed counter is added to the SPEC seed so the
+/// seed is guaranteed to change.
+///
+/// Not thread-safe: all calls happen on the HAL IO path, which libASPL
+/// serialises (Device::StartIO, StopIO, GetZeroTimeStamp and DoIOOperation all
+/// lock Device::ioMutex_). All methods are RT-safe.
+class DeviceClock
+{
+public:
+    explicit DeviceClock(uint32_t period = EA_ZERO_TS_PERIOD) noexcept
+        : period_(period)
+    {
+    }
+
+    /// Forgets the current timeline; the next Update() chooses a fresh origin.
+    /// Called at the first StartIO (SPEC 3.2: origin = media time at first
+    /// StartIO rounded down to a multiple of the period).
+    void Reset() noexcept
+    {
+        haveTimeline_ = false;
+        live_ = false;
+    }
+
+    /// Updates the timeline from an engine observation at host time nowNs and
+    /// returns the zero time stamp (host time in ns).
+    ZeroTimeStamp Update(uint64_t nowNs, const EngineClockObservation& eng) noexcept
+    {
+        if (eng.live) {
+            bool same = haveTimeline_ && eng.instance == instance_ && eng.anchor.epoch == epoch_;
+            if (same && !live_) {
+                // Rejoining the engine clock after free-running.
+                const double drift =
+                    double((__int128)eng.anchor.sample - (__int128)anchor_.sample) +
+                    eng.anchor.SamplesSinceAnchor(nowNs) - anchor_.SamplesSinceAnchor(nowNs);
+                if (!(std::fabs(drift) <= kRejoinToleranceSamples)) {
+                    same = false;
+                    reseed_++;
+                }
+            }
+            if (!same) {
+                origin_ = ChooseOrigin(eng.anchor.MediaAtU64(nowNs), period_);
+                instance_ = eng.instance;
+                epoch_ = eng.anchor.epoch;
+                haveTimeline_ = true;
+                generation_++;
+            }
+            anchor_ = eng.anchor;
+            live_ = true;
+        } else {
+            if (!haveTimeline_) {
+                // Never saw the engine: own free-run timeline from media 0.
+                anchor_ = ClockAnchor::Nominal(nowNs, 0, 0);
+                instance_ = 0;
+                epoch_ = 0;
+                origin_ = 0;
+                haveTimeline_ = true;
+                generation_++;
+            } else if (live_) {
+                // Engine just went away: continue its timeline at the nominal
+                // rate, anchored on the current zero time stamp boundary so
+                // the stamp the HAL last saw stays exactly the same.
+                double s = 0;
+                uint64_t h = 0;
+                HalZeroTimestamp(anchor_, nowNs, origin_, period_, &s, &h);
+                const __int128 boundary = (__int128)origin_ + detail::F64ToI128(s);
+                if (boundary >= 0 && h <= nowNs) {
+                    anchor_ = ClockAnchor{h, (uint64_t)boundary, kNominalNsPerSample, epoch_};
+                } else {
+                    anchor_ = anchor_.Rebased(nowNs, kNominalNsPerSample);
+                }
+            }
+            live_ = false;
+        }
+
+        ZeroTimeStamp ts;
+        HalZeroTimestamp(anchor_, nowNs, origin_, period_, &ts.sampleTime, &ts.hostNs);
+        ts.seed = ZeroTsSeed(epoch_, instance_) + reseed_;
+        return ts;
+    }
+
+    /// True if the last Update() followed the live engine clock.
+    bool EngineLive() const noexcept
+    {
+        return haveTimeline_ && live_;
+    }
+
+    /// engine_instance of the current timeline (0 = own free-run timeline).
+    uint64_t Instance() const noexcept
+    {
+        return instance_;
+    }
+
+    /// clock_epoch of the current timeline.
+    uint32_t Epoch() const noexcept
+    {
+        return epoch_;
+    }
+
+    /// Media sample time of device sample time 0.
+    uint64_t Origin() const noexcept
+    {
+        return origin_;
+    }
+
+    /// Anchor in use (engine anchor or own free-run anchor).
+    const ClockAnchor& Anchor() const noexcept
+    {
+        return anchor_;
+    }
+
+    /// True once a timeline exists.
+    bool HasTimeline() const noexcept
+    {
+        return haveTimeline_;
+    }
+
+    /// Increments every time a new timeline (new origin) is started.
+    uint64_t Generation() const noexcept
+    {
+        return generation_;
+    }
+
+private:
+    uint32_t period_;
+    bool haveTimeline_ = false;
+    bool live_ = false;
+    uint64_t instance_ = 0;
+    uint32_t epoch_ = 0;
+    uint64_t origin_ = 0;
+    uint64_t reseed_ = 0;
+    uint64_t generation_ = 0;
+    ClockAnchor anchor_;
+};
+
+} // namespace etheraudio

@@ -1,0 +1,46 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!--
+  This Source Code Form is subject to the terms of the Mozilla Public
+  License, v. 2.0. If a copy of the MPL was not distributed with this
+  file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+  launchd daemon for the EtherAudio engine (docs/SPEC.md sections 4 and 11).
+  Installed as /Library/LaunchDaemons/church.thebarn.etheraudio.engine.plist,
+  owner root:wheel, mode 0644.
+
+  MachServices registers the shared-memory IPC service that the HAL driver
+  (running inside coreaudiod) looks up; the engine checks in with
+  bootstrap_check_in().
+-->
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>church.thebarn.etheraudio.engine</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>/Library/Application Support/EtherAudio/etheraudiod</string>
+		<string>--config</string>
+		<string>/Library/Application Support/EtherAudio/config.json</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<true/>
+	<key>ProcessType</key>
+	<string>Interactive</string>
+	<key>ThrottleInterval</key>
+	<integer>5</integer>
+	<key>MachServices</key>
+	<dict>
+		<key>church.thebarn.etheraudio.engine.shm</key>
+		<true/>
+	</dict>
+	<key>WorkingDirectory</key>
+	<string>/Library/Application Support/EtherAudio</string>
+	<key>StandardOutPath</key>
+	<string>/Library/Logs/EtherAudio/etheraudiod.log</string>
+	<key>StandardErrorPath</key>
+	<string>/Library/Logs/EtherAudio/etheraudiod.log</string>
+</dict>
+</plist>

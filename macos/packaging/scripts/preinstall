@@ -1,0 +1,56 @@
+#!/bin/bash
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# EtherAudio pkg preinstall (docs/SPEC.md section 11). Also run by
+# install-dev.sh. Runs as root.
+#
+#   $1 = package path, $2 = install location, $3 = target volume ("/")
+#
+# Stops a previously installed engine and quits the menu bar app so their
+# files can be replaced, and removes the old driver bundle so no stale files
+# survive an upgrade. Best-effort and idempotent: always exits 0, because a
+# failure here must not abort the installation.
+
+set -euo pipefail
+
+LABEL="church.thebarn.etheraudio.engine"
+TARGET_VOLUME="${3:-/}"
+TARGET_VOLUME="${TARGET_VOLUME%/}"   # "/" -> "", "/Volumes/X/" -> "/Volumes/X"
+
+log() {
+    echo "EtherAudio preinstall: $*"
+}
+
+if [ -z "$TARGET_VOLUME" ]; then
+    # Installing onto the running system: stop the live daemon and app.
+    if launchctl print "system/$LABEL" >/dev/null 2>&1; then
+        log "stopping engine daemon $LABEL"
+        launchctl bootout "system/$LABEL" 2>/dev/null || log "warning: launchctl bootout failed"
+        # bootout returns before the job is fully gone; wait up to 10 s.
+        i=0
+        while [ "$i" -lt 20 ] && launchctl print "system/$LABEL" >/dev/null 2>&1; do
+            sleep 0.5
+            i=$((i + 1))
+        done
+    else
+        log "engine daemon not loaded"
+    fi
+
+    # Quit the menu bar app (it is relaunched by postinstall).
+    if pkill -x EtherAudio >/dev/null 2>&1; then
+        log "quit running EtherAudio.app"
+    fi
+fi
+
+# Remove the old driver bundle so files deleted between versions do not
+# linger (the installer merges directories instead of replacing them).
+# coreaudiod keeps its mapped copy until postinstall restarts it.
+DRIVER="$TARGET_VOLUME/Library/Audio/Plug-Ins/HAL/EtherAudio.driver"
+if [ -d "$DRIVER" ]; then
+    log "removing old $DRIVER"
+    rm -rf "$DRIVER" || log "warning: could not remove $DRIVER"
+fi
+
+exit 0

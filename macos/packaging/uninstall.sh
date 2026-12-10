@@ -1,0 +1,156 @@
+#!/bin/bash
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# Removes EtherAudio from this Mac (docs/SPEC.md section 11): stops and
+# unloads the engine daemon, quits the menu bar app, deletes the driver, app,
+# engine and launchd plist, forgets the installer receipts and restarts
+# coreaudiod. The configuration (/Library/Application Support/EtherAudio/
+# config.json) and the engine log are kept unless --purge is given.
+#
+# Installed copy: /Library/Application Support/EtherAudio/uninstall.sh
+#
+# Usage: uninstall.sh [options]
+#   --purge        also delete the configuration and logs
+#   -y, --yes      do not ask for confirmation
+#   -h, --help     show this help
+#
+# Asks for your password via sudo when not run as root.
+
+set -euo pipefail
+
+LABEL="church.thebarn.etheraudio.engine"
+DRIVER="/Library/Audio/Plug-Ins/HAL/EtherAudio.driver"
+APP="/Applications/EtherAudio.app"
+SUPPORT_DIR="/Library/Application Support/EtherAudio"
+ENGINE="$SUPPORT_DIR/etheraudiod"
+SELF_COPY="$SUPPORT_DIR/uninstall.sh"
+CONFIG="$SUPPORT_DIR/config.json"
+PLIST="/Library/LaunchDaemons/$LABEL.plist"
+LOG_DIR="/Library/Logs/EtherAudio"
+
+PURGE=0
+ASSUME_YES=0
+
+usage() {
+    sed -n '/^# Usage:/,/^#   -h, --help/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+}
+
+die() {
+    echo "uninstall: error: $*" >&2
+    exit 1
+}
+
+log() {
+    echo "==> $*"
+}
+
+warn() {
+    echo "uninstall: warning: $*" >&2
+}
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --purge) PURGE=1 ;;
+        -y|--yes) ASSUME_YES=1 ;;
+        -h|--help) usage; exit 0 ;;
+        *) die "unknown option: $1 (see --help)" ;;
+    esac
+    shift
+done
+
+[ "$(uname -s)" = "Darwin" ] || die "this uninstaller is for macOS"
+
+if [ "$ASSUME_YES" -eq 0 ] && [ -t 0 ]; then
+    if [ "$PURGE" -eq 1 ]; then
+        echo "This removes EtherAudio, including its configuration and logs."
+    else
+        echo "This removes EtherAudio. The configuration and logs are kept (use --purge to delete them)."
+    fi
+    printf "Continue? [y/N] "
+    answer=""
+    read -r answer || true
+    case "$answer" in
+        y|Y|yes|YES|Yes) ;;
+        *) echo "Cancelled."; exit 1 ;;
+    esac
+fi
+
+if [ "$(id -u)" -ne 0 ]; then
+    log "Re-running with sudo"
+    if [ "$PURGE" -eq 1 ]; then
+        exec sudo /bin/bash "${BASH_SOURCE[0]}" --yes --purge
+    else
+        exec sudo /bin/bash "${BASH_SOURCE[0]}" --yes
+    fi
+fi
+
+# --- From here on we are root. --------------------------------------------------
+
+# Engine daemon.
+if launchctl print "system/$LABEL" >/dev/null 2>&1; then
+    log "Stopping engine daemon $LABEL"
+    launchctl bootout "system/$LABEL" 2>/dev/null || warn "launchctl bootout failed"
+    i=0
+    while [ "$i" -lt 20 ] && launchctl print "system/$LABEL" >/dev/null 2>&1; do
+        sleep 0.5
+        i=$((i + 1))
+    done
+else
+    log "Engine daemon not loaded"
+fi
+
+# Menu bar app.
+if pkill -x EtherAudio >/dev/null 2>&1; then
+    log "Quit EtherAudio.app"
+fi
+
+# remove PATH: deletes a file or directory if present.
+remove() {
+    if [ -e "$1" ] || [ -L "$1" ]; then
+        echo "    removing $1"
+        rm -rf "$1" || warn "could not remove $1"
+    fi
+}
+
+log "Removing files"
+remove "$PLIST"
+remove "$DRIVER"
+remove "$APP"
+remove "$ENGINE"
+# Deleting the running script is safe: bash keeps the open file.
+remove "$SELF_COPY"
+
+if [ "$PURGE" -eq 1 ]; then
+    remove "$SUPPORT_DIR"
+    remove "$LOG_DIR"
+else
+    if [ -f "$CONFIG" ]; then
+        echo "    keeping $CONFIG"
+    fi
+    if [ -d "$LOG_DIR" ]; then
+        echo "    keeping $LOG_DIR"
+    fi
+    # Remove the support directory only if nothing (e.g. config) is left.
+    rmdir "$SUPPORT_DIR" 2>/dev/null || true
+fi
+
+# Installer receipts (church.thebarn.etheraudio.*).
+receipts="$(pkgutil --pkgs 2>/dev/null | grep '^church\.thebarn\.etheraudio\.' || true)"
+if [ -n "$receipts" ]; then
+    log "Forgetting installer receipts"
+    while IFS= read -r pkg; do
+        [ -n "$pkg" ] || continue
+        pkgutil --forget "$pkg" >/dev/null || warn "pkgutil --forget $pkg failed"
+        echo "    forgot $pkg"
+    done <<EOF
+$receipts
+EOF
+fi
+
+# Core Audio drops the device once it reloads without the plug-in.
+log "Restarting coreaudiod"
+killall coreaudiod 2>/dev/null || warn "coreaudiod was not running"
+
+log "EtherAudio has been removed."

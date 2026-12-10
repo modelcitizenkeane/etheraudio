@@ -1,0 +1,3 @@
+# CMake build directories (macos/packaging/build.sh uses build/)
+/build/
+/build-*/

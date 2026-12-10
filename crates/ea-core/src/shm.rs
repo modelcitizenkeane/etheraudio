@@ -2,4 +2,896 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! TODO: see docs/SPEC.md
+//! Engine ⇄ driver shared memory layout (SPEC 3).
+//!
+//! The C mirror is `macos/driver/include/etheraudio_shm.h`. Every offset is
+//! asserted at compile time and in the unit tests below.
+//!
+//! All header fields are declared as std atomics with the same size and
+//! alignment as the plain integer in the SPEC table (`f64` fields are stored
+//! as their IEEE-754 bits in an `AtomicU64`), so the header can be shared
+//! between processes without data-race UB on the Rust side. Fields that are
+//! written once at initialisation are read with `Relaxed` ordering after the
+//! reader has observed `magic` with `Acquire`.
+
+use crate::clock::ClockAnchor;
+use crate::ring::Ring;
+use core::ptr::NonNull;
+use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
+use thiserror::Error;
+
+/// Magic number, bytes "EAH1" in little-endian memory order.
+pub const EA_SHM_MAGIC: u32 = 0x3148_4145;
+/// Layout version.
+pub const EA_SHM_VERSION: u32 = 1;
+/// Header size in bytes; the play ring starts here.
+pub const EA_SHM_HEADER_SIZE: usize = 4096;
+/// Sample rate in Hz.
+pub const EA_SAMPLE_RATE: u32 = 48_000;
+/// Channels per ring (both directions).
+pub const EA_MAX_CHANNELS: u32 = 64;
+/// Ring length in frames (power of two).
+pub const EA_RING_FRAMES: u32 = 16_384;
+/// HAL zero time stamp period in frames.
+pub const EA_ZERO_TS_PERIOD: u32 = 16_384;
+
+/// Byte size of one ring: frames × channels × 4.
+pub const EA_RING_BYTES: usize = EA_RING_FRAMES as usize * EA_MAX_CHANNELS as usize * 4;
+/// Byte offset of the play ring from the region start.
+pub const EA_PLAY_RING_OFFSET: usize = EA_SHM_HEADER_SIZE;
+/// Byte offset of the rec ring (follows the play ring, 64-byte aligned).
+pub const EA_REC_RING_OFFSET: usize = align_up(EA_PLAY_RING_OFFSET + EA_RING_BYTES, 64);
+/// Total region size: 4096 + 2 × 16384 × 64 × 4 = 8,392,704 bytes.
+pub const EA_SHM_TOTAL_SIZE: usize = EA_REC_RING_OFFSET + EA_RING_BYTES;
+
+/// Default POSIX shm name on Linux (SPEC 2).
+pub const EA_SHM_DEFAULT_NAME: &str = "/etheraudio-v1";
+
+/// `engine_state`: engine stopped.
+pub const ENGINE_STATE_STOPPED: u32 = 0;
+/// `engine_state`: running on the free-run clock.
+pub const ENGINE_STATE_FREERUN: u32 = 1;
+/// `engine_state`: running, PTP-locked.
+pub const ENGINE_STATE_PTP_LOCKED: u32 = 2;
+/// `driver_state`: idle.
+pub const DRIVER_STATE_IDLE: u32 = 0;
+/// `driver_state`: IO running.
+pub const DRIVER_STATE_IO_RUNNING: u32 = 1;
+
+/// Max seqlock retries for readers on real-time threads (SPEC 3).
+pub const SEQLOCK_RT_MAX_RETRIES: u32 = 4;
+/// The engine counts as absent if its heartbeat is older than this (SPEC 3.2).
+pub const ENGINE_STALE_NS: u64 = 2_000_000_000;
+
+const fn align_up(v: usize, a: usize) -> usize {
+    (v + a - 1) & !(a - 1)
+}
+
+/// The 4096-byte shared memory header (SPEC 3). Never constructed by value:
+/// obtain a reference through [`ShmView::header`].
+#[repr(C)]
+pub struct ShmHeader {
+    /// 0: [`EA_SHM_MAGIC`]; stored last (Release) by [`ShmView::init_header`].
+    pub magic: AtomicU32,
+    /// 4: [`EA_SHM_VERSION`].
+    pub version: AtomicU32,
+    /// 8: 4096.
+    pub header_size: AtomicU32,
+    /// 12: 48000.
+    pub sample_rate: AtomicU32,
+    /// 16: channels apps play into (device output) = 64.
+    pub channels_play: AtomicU32,
+    /// 20: channels apps record from (device input) = 64.
+    pub channels_rec: AtomicU32,
+    /// 24: [`EA_RING_FRAMES`].
+    pub ring_frames: AtomicU32,
+    /// 28: 0.
+    pub flags: AtomicU32,
+    /// 32: byte offset of the play ring (4096).
+    pub play_ring_offset: AtomicU64,
+    /// 40: byte offset of the rec ring.
+    pub rec_ring_offset: AtomicU64,
+    /// 48: total region bytes.
+    pub total_size: AtomicU64,
+    /// 56: random nonzero id, new every engine start.
+    pub engine_instance: AtomicU64,
+    /// 64: 0 stopped, 1 free-run, 2 PTP-locked (engine writes).
+    pub engine_state: AtomicU32,
+    /// 68: 0 idle, 1 IO running (driver writes).
+    pub driver_state: AtomicU32,
+    /// 72: host ns, updated at least every 100 ms (engine writes).
+    pub engine_heartbeat_ns: AtomicU64,
+    /// 80: host ns, updated each IO cycle while running (driver writes).
+    pub driver_heartbeat_ns: AtomicU64,
+    _pad0: [u8; 40],
+    /// 128: seqlock counter, odd while the clock block is being written.
+    pub clock_seq: AtomicU32,
+    /// 132: increments on clock discontinuity. Seqlock protected.
+    pub clock_epoch: AtomicU32,
+    /// 136: host ns at the anchor. Seqlock protected.
+    pub anchor_host_ns: AtomicU64,
+    /// 144: media sample time at the anchor. Seqlock protected.
+    pub anchor_sample: AtomicU64,
+    /// 152: host ns per media sample, f64 bits. Seqlock protected.
+    pub ns_per_sample_bits: AtomicU64,
+    _pad1: [u8; 32],
+    /// 192: one past the highest sample time written into the play ring
+    /// (driver writes, Release).
+    pub play_written_until: AtomicU64,
+    /// 200: one past the highest sample time written into the rec ring
+    /// (engine writes, Release).
+    pub rec_written_until: AtomicU64,
+    /// 208: rec ring frames in `[rec_zeroed_until - ring_frames,
+    /// rec_zeroed_until)` are zeroed or valid (engine writes, Release).
+    pub rec_zeroed_until: AtomicU64,
+    _reserved: [u8; EA_SHM_HEADER_SIZE - 216],
+}
+
+// Compile-time layout checks (also asserted in tests).
+const _: () = {
+    use core::mem::{offset_of, size_of};
+    assert!(size_of::<ShmHeader>() == EA_SHM_HEADER_SIZE);
+    assert!(offset_of!(ShmHeader, magic) == 0);
+    assert!(offset_of!(ShmHeader, engine_state) == 64);
+    assert!(offset_of!(ShmHeader, clock_seq) == 128);
+    assert!(offset_of!(ShmHeader, ns_per_sample_bits) == 152);
+    assert!(offset_of!(ShmHeader, play_written_until) == 192);
+    assert!(offset_of!(ShmHeader, rec_zeroed_until) == 208);
+    assert!(EA_SHM_TOTAL_SIZE == 8_392_704);
+    assert!(EA_REC_RING_OFFSET & 63 == 0);
+};
+
+impl ShmHeader {
+    /// Publishes a clock anchor through the seqlock (SPEC 3). Single writer
+    /// (the engine) only. Lock free and allocation free.
+    pub fn write_clock(&self, a: &ClockAnchor) {
+        let s = self.clock_seq.load(Ordering::Relaxed);
+        // Odd: write in progress. The Release fence orders this store before
+        // the field stores below for any reader that observes a field.
+        self.clock_seq
+            .store(s.wrapping_add(1) | 1, Ordering::Relaxed);
+        fence(Ordering::Release);
+        self.clock_epoch.store(a.epoch, Ordering::Relaxed);
+        self.anchor_host_ns.store(a.host_ns, Ordering::Relaxed);
+        self.anchor_sample.store(a.sample, Ordering::Relaxed);
+        self.ns_per_sample_bits
+            .store(a.ns_per_sample.to_bits(), Ordering::Relaxed);
+        // Even again: Release publishes the fields.
+        self.clock_seq
+            .store((s.wrapping_add(1) | 1).wrapping_add(1), Ordering::Release);
+    }
+
+    /// Reads the clock anchor through the seqlock, retrying at most
+    /// `max_retries` times after the first attempt (use
+    /// [`SEQLOCK_RT_MAX_RETRIES`] on real-time threads and fall back to the
+    /// last good copy on `None`). Returns `None` if no consistent snapshot was
+    /// obtained, or if no valid anchor has been published yet
+    /// (`ns_per_sample` not finite and positive). RT-safe.
+    pub fn read_clock(&self, max_retries: u32) -> Option<ClockAnchor> {
+        for _ in 0..=max_retries {
+            let s1 = self.clock_seq.load(Ordering::Acquire);
+            if s1 & 1 != 0 {
+                core::hint::spin_loop();
+                continue;
+            }
+            let epoch = self.clock_epoch.load(Ordering::Relaxed);
+            let host_ns = self.anchor_host_ns.load(Ordering::Relaxed);
+            let sample = self.anchor_sample.load(Ordering::Relaxed);
+            let nps = f64::from_bits(self.ns_per_sample_bits.load(Ordering::Relaxed));
+            fence(Ordering::Acquire);
+            let s2 = self.clock_seq.load(Ordering::Relaxed);
+            if s1 == s2 {
+                let a = ClockAnchor::new(host_ns, sample, nps, epoch);
+                return a.is_valid().then_some(a);
+            }
+            core::hint::spin_loop();
+        }
+        None
+    }
+
+    /// Non-real-time read: retries (yielding the thread) for up to ~1000
+    /// attempts. `None` if nothing valid was published or the writer appears
+    /// stuck mid-update.
+    pub fn read_clock_blocking(&self) -> Option<ClockAnchor> {
+        for _ in 0..1000 {
+            if let Some(a) = self.read_clock(SEQLOCK_RT_MAX_RETRIES) {
+                return Some(a);
+            }
+            if self.clock_seq.load(Ordering::Acquire) & 1 == 0 {
+                // Stable but invalid: nothing published yet.
+                return None;
+            }
+            std::thread::yield_now();
+        }
+        None
+    }
+
+    /// True if the engine is running and its heartbeat is at most
+    /// [`ENGINE_STALE_NS`] old at `now_host_ns` (SPEC 3.2). RT-safe.
+    pub fn engine_alive(&self, now_host_ns: u64) -> bool {
+        self.engine_state.load(Ordering::Acquire) != ENGINE_STATE_STOPPED
+            && now_host_ns.saturating_sub(self.engine_heartbeat_ns.load(Ordering::Acquire))
+                <= ENGINE_STALE_NS
+    }
+
+    /// Checks magic, version and that the geometry matches this build's
+    /// constants and fits in a mapping of `mapped_len` bytes.
+    pub fn validate(&self, mapped_len: usize) -> Result<(), ShmError> {
+        let magic = self.magic.load(Ordering::Acquire);
+        if magic != EA_SHM_MAGIC {
+            return Err(ShmError::BadMagic(magic));
+        }
+        let version = self.version.load(Ordering::Relaxed);
+        if version != EA_SHM_VERSION {
+            return Err(ShmError::BadVersion(version));
+        }
+        let checks: [(bool, &'static str); 8] = [
+            (
+                self.header_size.load(Ordering::Relaxed) as usize == EA_SHM_HEADER_SIZE,
+                "header_size",
+            ),
+            (
+                self.sample_rate.load(Ordering::Relaxed) == EA_SAMPLE_RATE,
+                "sample_rate",
+            ),
+            (
+                self.channels_play.load(Ordering::Relaxed) == EA_MAX_CHANNELS,
+                "channels_play",
+            ),
+            (
+                self.channels_rec.load(Ordering::Relaxed) == EA_MAX_CHANNELS,
+                "channels_rec",
+            ),
+            (
+                self.ring_frames.load(Ordering::Relaxed) == EA_RING_FRAMES,
+                "ring_frames",
+            ),
+            (
+                self.play_ring_offset.load(Ordering::Relaxed) == EA_PLAY_RING_OFFSET as u64,
+                "play_ring_offset",
+            ),
+            (
+                self.rec_ring_offset.load(Ordering::Relaxed) == EA_REC_RING_OFFSET as u64,
+                "rec_ring_offset",
+            ),
+            (
+                self.total_size.load(Ordering::Relaxed) == EA_SHM_TOTAL_SIZE as u64,
+                "total_size",
+            ),
+        ];
+        if let Some((_, what)) = checks.iter().find(|(ok, _)| !ok) {
+            return Err(ShmError::Layout(what));
+        }
+        if mapped_len < EA_SHM_TOTAL_SIZE {
+            return Err(ShmError::TooSmall {
+                len: mapped_len,
+                needed: EA_SHM_TOTAL_SIZE,
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Errors from mapping or validating the shared memory region.
+#[derive(Debug, Error)]
+pub enum ShmError {
+    /// A null base pointer was supplied.
+    #[error("null shared memory pointer")]
+    Null,
+    /// The base pointer is not 64-byte aligned.
+    #[error("shared memory base is not 64-byte aligned")]
+    Misaligned,
+    /// The mapping is smaller than the layout requires.
+    #[error("shared memory too small: {len} < {needed} bytes")]
+    TooSmall {
+        /// Mapped length.
+        len: usize,
+        /// Required length.
+        needed: usize,
+    },
+    /// The magic number does not match (not initialised, or foreign).
+    #[error("bad shared memory magic {0:#010x}")]
+    BadMagic(u32),
+    /// Unsupported layout version.
+    #[error("unsupported shared memory version {0}")]
+    BadVersion(u32),
+    /// A header geometry field does not match this build.
+    #[error("shared memory layout mismatch: {0}")]
+    Layout(&'static str),
+    /// The POSIX shm name is invalid (must be "/name", ≤ 31 bytes, no NUL or
+    /// further '/').
+    #[error("invalid shared memory name")]
+    InvalidName,
+    /// An OS call failed.
+    #[error("{op} failed: {source}")]
+    Os {
+        /// The failing call.
+        op: &'static str,
+        /// The OS error.
+        #[source]
+        source: std::io::Error,
+    },
+}
+
+/// A non-owning view of a mapped shared memory region of at least
+/// [`EA_SHM_TOTAL_SIZE`] bytes. `Send + Sync`: every access is atomic.
+#[derive(Debug)]
+pub struct ShmView {
+    base: NonNull<u8>,
+    len: usize,
+}
+
+// SAFETY: the region is only accessed through atomics (header, rings).
+unsafe impl Send for ShmView {}
+// SAFETY: as above.
+unsafe impl Sync for ShmView {}
+
+impl ShmView {
+    /// Wraps a mapped region. Checks for null, 64-byte alignment and a
+    /// length of at least [`EA_SHM_TOTAL_SIZE`]; does not check contents
+    /// (see [`ShmView::validate`]).
+    ///
+    /// # Safety
+    /// `ptr` must stay valid for reads and writes of `len` bytes for as long
+    /// as the view (and any reference or [`Ring`] derived from it) is in use,
+    /// and the memory must only be accessed with atomic or race-tolerant
+    /// operations by others (other processes, other views).
+    pub unsafe fn from_raw(ptr: *mut u8, len: usize) -> Result<ShmView, ShmError> {
+        let base = NonNull::new(ptr).ok_or(ShmError::Null)?;
+        if ptr as usize & 63 != 0 {
+            return Err(ShmError::Misaligned);
+        }
+        if len < EA_SHM_TOTAL_SIZE {
+            return Err(ShmError::TooSmall {
+                len,
+                needed: EA_SHM_TOTAL_SIZE,
+            });
+        }
+        Ok(ShmView { base, len })
+    }
+
+    /// Base pointer of the region.
+    pub fn as_ptr(&self) -> *mut u8 {
+        self.base.as_ptr()
+    }
+
+    /// Mapped length in bytes.
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Always false (a view is at least [`EA_SHM_TOTAL_SIZE`] bytes).
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// The header.
+    pub fn header(&self) -> &ShmHeader {
+        // SAFETY: base is valid, 64-byte aligned and at least 4096 bytes;
+        // ShmHeader consists of atomics and padding only.
+        unsafe { &*self.base.as_ptr().cast::<ShmHeader>() }
+    }
+
+    /// Validates the header against this build's layout (magic, version,
+    /// geometry, mapping size).
+    pub fn validate(&self) -> Result<(), ShmError> {
+        self.header().validate(self.len)
+    }
+
+    /// Initialises the region (engine only): zeroes the whole layout
+    /// (header and both rings), writes every header field, and stores
+    /// `magic` last with Release ordering. `engine_state` is left at
+    /// [`ENGINE_STATE_STOPPED`]; the clock block is unpublished (all zero).
+    ///
+    /// Requires `&mut self` so no header references from this view are live.
+    ///
+    /// # Panics
+    /// If `engine_instance` is 0 (it must be a random nonzero id).
+    pub fn init_header(&mut self, engine_instance: u64) {
+        assert!(engine_instance != 0, "engine_instance must be nonzero");
+        // SAFETY: the region is valid for EA_SHM_TOTAL_SIZE bytes (checked in
+        // from_raw) and no Rust reference into it is live (&mut self).
+        unsafe { core::ptr::write_bytes(self.base.as_ptr(), 0, EA_SHM_TOTAL_SIZE) };
+        let h = self.header();
+        let r = Ordering::Relaxed;
+        h.version.store(EA_SHM_VERSION, r);
+        h.header_size.store(EA_SHM_HEADER_SIZE as u32, r);
+        h.sample_rate.store(EA_SAMPLE_RATE, r);
+        h.channels_play.store(EA_MAX_CHANNELS, r);
+        h.channels_rec.store(EA_MAX_CHANNELS, r);
+        h.ring_frames.store(EA_RING_FRAMES, r);
+        h.flags.store(0, r);
+        h.play_ring_offset.store(EA_PLAY_RING_OFFSET as u64, r);
+        h.rec_ring_offset.store(EA_REC_RING_OFFSET as u64, r);
+        h.total_size.store(EA_SHM_TOTAL_SIZE as u64, r);
+        h.engine_instance.store(engine_instance, r);
+        h.engine_state.store(ENGINE_STATE_STOPPED, r);
+        h.magic.store(EA_SHM_MAGIC, Ordering::Release);
+    }
+
+    /// Raw pointer to the play ring (interleaved f32, 64 ch × 16384 frames).
+    pub fn play_ring_ptr(&self) -> *mut f32 {
+        // SAFETY: offset is within the region (len >= total size).
+        unsafe { self.base.as_ptr().add(EA_PLAY_RING_OFFSET).cast::<f32>() }
+    }
+
+    /// Raw pointer to the rec ring (interleaved f32, 64 ch × 16384 frames).
+    pub fn rec_ring_ptr(&self) -> *mut f32 {
+        // SAFETY: offset is within the region (len >= total size).
+        unsafe { self.base.as_ptr().add(EA_REC_RING_OFFSET).cast::<f32>() }
+    }
+
+    /// The play ring (apps → network; driver writes, engine reads).
+    pub fn play_ring(&self) -> Ring<'_> {
+        // SAFETY: the ring lies within the region, which outlives &self.
+        unsafe {
+            Ring::from_raw(
+                self.play_ring_ptr(),
+                EA_RING_FRAMES as usize,
+                EA_MAX_CHANNELS as usize,
+            )
+        }
+    }
+
+    /// The rec ring (network → apps; engine writes, driver reads).
+    pub fn rec_ring(&self) -> Ring<'_> {
+        // SAFETY: the ring lies within the region, which outlives &self.
+        unsafe {
+            Ring::from_raw(
+                self.rec_ring_ptr(),
+                EA_RING_FRAMES as usize,
+                EA_MAX_CHANNELS as usize,
+            )
+        }
+    }
+}
+
+/// Generates a random nonzero `engine_instance` from the OS RNG.
+pub fn random_engine_instance() -> u64 {
+    let mut b = [0u8; 8];
+    loop {
+        if getrandom::getrandom(&mut b).is_err() {
+            // Fall back to the clock if the RNG is unavailable.
+            let t = crate::hostclock::realtime_ns() ^ crate::hostclock::host_ns().rotate_left(32);
+            b = t.to_le_bytes();
+        }
+        let v = u64::from_le_bytes(b);
+        if v != 0 {
+            return v;
+        }
+    }
+}
+
+#[cfg(unix)]
+pub use posix::PosixShm;
+
+#[cfg(unix)]
+mod posix {
+    use super::*;
+    use std::ffi::CString;
+    use std::io;
+
+    /// An owned POSIX shared memory mapping (`shm_open` + `mmap`). Unmaps on
+    /// drop; never unlinks implicitly (use [`PosixShm::unlink`]).
+    ///
+    /// Used by the engine on Linux (SPEC 4) and by tests/tools on both
+    /// Linux and macOS.
+    #[derive(Debug)]
+    pub struct PosixShm {
+        view: ShmView,
+        map_len: usize,
+        name: String,
+    }
+
+    fn os_err(op: &'static str) -> ShmError {
+        ShmError::Os {
+            op,
+            source: io::Error::last_os_error(),
+        }
+    }
+
+    fn c_name(name: &str) -> Result<CString, ShmError> {
+        let ok = name.len() >= 2
+            && name.len() <= 31
+            && name.starts_with('/')
+            && !name[1..].contains('/');
+        if !ok {
+            return Err(ShmError::InvalidName);
+        }
+        CString::new(name).map_err(|_| ShmError::InvalidName)
+    }
+
+    fn shm_open(name: &CString, oflag: libc::c_int, mode: u32) -> libc::c_int {
+        // SAFETY: valid NUL-terminated name. On Apple shm_open is variadic and
+        // takes the mode as a promoted unsigned int.
+        #[cfg(target_vendor = "apple")]
+        unsafe {
+            libc::shm_open(name.as_ptr(), oflag, mode as libc::c_uint)
+        }
+        // SAFETY: as above.
+        #[cfg(not(target_vendor = "apple"))]
+        unsafe {
+            libc::shm_open(name.as_ptr(), oflag, mode as libc::mode_t)
+        }
+    }
+
+    fn map(fd: libc::c_int, len: usize) -> Result<*mut u8, ShmError> {
+        // SAFETY: fd is a valid shm descriptor of at least len bytes.
+        let p = unsafe {
+            libc::mmap(
+                core::ptr::null_mut(),
+                len,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                fd,
+                0,
+            )
+        };
+        if p == libc::MAP_FAILED {
+            Err(os_err("mmap"))
+        } else {
+            Ok(p.cast::<u8>())
+        }
+    }
+
+    impl PosixShm {
+        /// Engine side: unlinks any stale region with this name, creates a
+        /// new one (`O_CREAT|O_EXCL|O_RDWR`, mode 0660 enforced with fchmod),
+        /// sizes it to [`EA_SHM_TOTAL_SIZE`], maps it and runs
+        /// [`ShmView::init_header`] with `engine_instance` (nonzero).
+        pub fn create(name: &str, engine_instance: u64) -> Result<PosixShm, ShmError> {
+            let cname = c_name(name)?;
+            Self::unlink(name)?;
+            let fd = shm_open(&cname, libc::O_CREAT | libc::O_EXCL | libc::O_RDWR, 0o660);
+            if fd < 0 {
+                return Err(os_err("shm_open"));
+            }
+            let result = (|| {
+                // SAFETY: valid fd.
+                if unsafe { libc::fchmod(fd, 0o660) } != 0 {
+                    return Err(os_err("fchmod"));
+                }
+                // SAFETY: valid fd.
+                if unsafe { libc::ftruncate(fd, EA_SHM_TOTAL_SIZE as libc::off_t) } != 0 {
+                    return Err(os_err("ftruncate"));
+                }
+                map(fd, EA_SHM_TOTAL_SIZE)
+            })();
+            // SAFETY: fd is valid; the mapping stays alive after close.
+            unsafe { libc::close(fd) };
+            let ptr = match result {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = Self::unlink(name);
+                    return Err(e);
+                }
+            };
+            // SAFETY: ptr maps EA_SHM_TOTAL_SIZE bytes until we munmap in Drop.
+            let view = match unsafe { ShmView::from_raw(ptr, EA_SHM_TOTAL_SIZE) } {
+                Ok(v) => v,
+                Err(e) => {
+                    // SAFETY: unmapping the mapping we just created.
+                    unsafe { libc::munmap(ptr.cast(), EA_SHM_TOTAL_SIZE) };
+                    return Err(e);
+                }
+            };
+            let mut shm = PosixShm {
+                view,
+                map_len: EA_SHM_TOTAL_SIZE,
+                name: name.to_owned(),
+            };
+            shm.view.init_header(engine_instance);
+            Ok(shm)
+        }
+
+        /// Client side: opens an existing region read/write, maps it and
+        /// validates magic, version, geometry and size.
+        pub fn open(name: &str) -> Result<PosixShm, ShmError> {
+            let cname = c_name(name)?;
+            let fd = shm_open(&cname, libc::O_RDWR, 0);
+            if fd < 0 {
+                return Err(os_err("shm_open"));
+            }
+            let result = (|| {
+                // SAFETY: zeroed stat is a valid out buffer.
+                let mut st: libc::stat = unsafe { core::mem::zeroed() };
+                // SAFETY: valid fd and out pointer.
+                if unsafe { libc::fstat(fd, &mut st) } != 0 {
+                    return Err(os_err("fstat"));
+                }
+                let size = st.st_size as usize;
+                if size < EA_SHM_TOTAL_SIZE {
+                    return Err(ShmError::TooSmall {
+                        len: size,
+                        needed: EA_SHM_TOTAL_SIZE,
+                    });
+                }
+                map(fd, EA_SHM_TOTAL_SIZE)
+            })();
+            // SAFETY: valid fd; mapping survives close.
+            unsafe { libc::close(fd) };
+            let ptr = result?;
+            let shm = PosixShm {
+                // SAFETY: ptr maps EA_SHM_TOTAL_SIZE bytes until Drop.
+                view: match unsafe { ShmView::from_raw(ptr, EA_SHM_TOTAL_SIZE) } {
+                    Ok(v) => v,
+                    Err(e) => {
+                        // SAFETY: unmapping our own mapping.
+                        unsafe { libc::munmap(ptr.cast(), EA_SHM_TOTAL_SIZE) };
+                        return Err(e);
+                    }
+                },
+                map_len: EA_SHM_TOTAL_SIZE,
+                name: name.to_owned(),
+            };
+            // On error `shm` is dropped and unmapped.
+            shm.view.validate()?;
+            Ok(shm)
+        }
+
+        /// Removes the name (existing mappings stay valid). A missing name is
+        /// not an error.
+        pub fn unlink(name: &str) -> Result<(), ShmError> {
+            let cname = c_name(name)?;
+            // SAFETY: valid NUL-terminated name.
+            if unsafe { libc::shm_unlink(cname.as_ptr()) } != 0 {
+                let e = io::Error::last_os_error();
+                if e.raw_os_error() != Some(libc::ENOENT) {
+                    return Err(ShmError::Os {
+                        op: "shm_unlink",
+                        source: e,
+                    });
+                }
+            }
+            Ok(())
+        }
+
+        /// The shm name this mapping was opened with.
+        pub fn name(&self) -> &str {
+            &self.name
+        }
+
+        /// The mapped view.
+        pub fn view(&self) -> &ShmView {
+            &self.view
+        }
+
+        /// Mutable view (for [`ShmView::init_header`]).
+        pub fn view_mut(&mut self) -> &mut ShmView {
+            &mut self.view
+        }
+    }
+
+    impl core::ops::Deref for PosixShm {
+        type Target = ShmView;
+        fn deref(&self) -> &ShmView {
+            &self.view
+        }
+    }
+
+    impl Drop for PosixShm {
+        fn drop(&mut self) {
+            // SAFETY: we own this mapping; no borrows of the view outlive self.
+            unsafe { libc::munmap(self.view.as_ptr().cast(), self.map_len) };
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::clock::NOMINAL_NS_PER_SAMPLE;
+    use core::mem::{offset_of, size_of};
+
+    #[test]
+    fn constants() {
+        assert_eq!(EA_SHM_MAGIC.to_le_bytes(), *b"EAH1");
+        assert_eq!(EA_SHM_TOTAL_SIZE, 8_392_704);
+        assert_eq!(EA_PLAY_RING_OFFSET, 4096);
+        assert_eq!(EA_REC_RING_OFFSET, 4096 + 16_384 * 64 * 4);
+        assert_eq!(EA_REC_RING_OFFSET % 64, 0);
+        assert!(EA_RING_FRAMES.is_power_of_two());
+    }
+
+    #[test]
+    fn header_offsets_match_spec() {
+        assert_eq!(size_of::<ShmHeader>(), 4096);
+        assert_eq!(offset_of!(ShmHeader, magic), 0);
+        assert_eq!(offset_of!(ShmHeader, version), 4);
+        assert_eq!(offset_of!(ShmHeader, header_size), 8);
+        assert_eq!(offset_of!(ShmHeader, sample_rate), 12);
+        assert_eq!(offset_of!(ShmHeader, channels_play), 16);
+        assert_eq!(offset_of!(ShmHeader, channels_rec), 20);
+        assert_eq!(offset_of!(ShmHeader, ring_frames), 24);
+        assert_eq!(offset_of!(ShmHeader, flags), 28);
+        assert_eq!(offset_of!(ShmHeader, play_ring_offset), 32);
+        assert_eq!(offset_of!(ShmHeader, rec_ring_offset), 40);
+        assert_eq!(offset_of!(ShmHeader, total_size), 48);
+        assert_eq!(offset_of!(ShmHeader, engine_instance), 56);
+        assert_eq!(offset_of!(ShmHeader, engine_state), 64);
+        assert_eq!(offset_of!(ShmHeader, driver_state), 68);
+        assert_eq!(offset_of!(ShmHeader, engine_heartbeat_ns), 72);
+        assert_eq!(offset_of!(ShmHeader, driver_heartbeat_ns), 80);
+        assert_eq!(offset_of!(ShmHeader, clock_seq), 128);
+        assert_eq!(offset_of!(ShmHeader, clock_epoch), 132);
+        assert_eq!(offset_of!(ShmHeader, anchor_host_ns), 136);
+        assert_eq!(offset_of!(ShmHeader, anchor_sample), 144);
+        assert_eq!(offset_of!(ShmHeader, ns_per_sample_bits), 152);
+        assert_eq!(offset_of!(ShmHeader, play_written_until), 192);
+        assert_eq!(offset_of!(ShmHeader, rec_written_until), 200);
+        assert_eq!(offset_of!(ShmHeader, rec_zeroed_until), 208);
+        assert_eq!(offset_of!(ShmHeader, _reserved), 216);
+    }
+
+    /// A 64-byte aligned heap buffer standing in for a mapping.
+    struct Region(Vec<AtomicU64>);
+    impl Region {
+        fn new() -> Self {
+            let n = EA_SHM_TOTAL_SIZE.div_ceil(8) + 8;
+            Region(
+                (0..n)
+                    .map(|_| AtomicU64::new(0xDEAD_BEEF_DEAD_BEEF))
+                    .collect(),
+            )
+        }
+        fn view(&self) -> ShmView {
+            let p = self.0.as_ptr() as usize;
+            let aligned = (p + 63) & !63;
+            // SAFETY: the buffer covers aligned..aligned+TOTAL and outlives
+            // the views in each test.
+            unsafe { ShmView::from_raw(aligned as *mut u8, EA_SHM_TOTAL_SIZE).unwrap() }
+        }
+    }
+
+    #[test]
+    fn from_raw_checks() {
+        assert!(matches!(
+            unsafe { ShmView::from_raw(core::ptr::null_mut(), 1 << 24) },
+            Err(ShmError::Null)
+        ));
+        let r = Region::new();
+        let v = r.view();
+        let p = v.as_ptr();
+        assert!(matches!(
+            unsafe { ShmView::from_raw(p.add(8), EA_SHM_TOTAL_SIZE) },
+            Err(ShmError::Misaligned)
+        ));
+        assert!(matches!(
+            unsafe { ShmView::from_raw(p, 4096) },
+            Err(ShmError::TooSmall { .. })
+        ));
+    }
+
+    #[test]
+    fn init_and_validate() {
+        let r = Region::new();
+        let mut v = r.view();
+        assert!(matches!(v.validate(), Err(ShmError::BadMagic(_))));
+        v.init_header(0x1234_5678_9ABC_DEF0);
+        v.validate().unwrap();
+        let h = v.header();
+        assert_eq!(h.magic.load(Ordering::Relaxed), EA_SHM_MAGIC);
+        assert_eq!(h.total_size.load(Ordering::Relaxed), 8_392_704);
+        assert_eq!(
+            h.engine_instance.load(Ordering::Relaxed),
+            0x1234_5678_9ABC_DEF0
+        );
+        assert_eq!(h.engine_state.load(Ordering::Relaxed), ENGINE_STATE_STOPPED);
+        assert_eq!(h.clock_seq.load(Ordering::Relaxed), 0);
+        assert!(h.read_clock(4).is_none(), "nothing published yet");
+        assert!(h.read_clock_blocking().is_none());
+        // Raw bytes check (as the C side would see them).
+        let raw = unsafe { core::slice::from_raw_parts(v.as_ptr(), 4096) };
+        assert_eq!(&raw[0..4], b"EAH1");
+        assert_eq!(u32::from_le_bytes(raw[24..28].try_into().unwrap()), 16_384);
+        assert_eq!(
+            u64::from_le_bytes(raw[40..48].try_into().unwrap()),
+            EA_REC_RING_OFFSET as u64
+        );
+        assert!(raw[216..].iter().all(|&b| b == 0));
+        // Rings zeroed.
+        assert_eq!(v.play_ring().read_sample(16_383, 63), 0.0);
+        assert_eq!(v.rec_ring().read_sample(0, 0), 0.0);
+        // Ring pointers.
+        assert_eq!(v.play_ring_ptr() as usize - v.as_ptr() as usize, 4096);
+        assert_eq!(
+            v.rec_ring_ptr() as usize - v.as_ptr() as usize,
+            EA_REC_RING_OFFSET
+        );
+        // Corrupt geometry is detected.
+        h.ring_frames.store(8192, Ordering::Relaxed);
+        assert!(matches!(v.validate(), Err(ShmError::Layout("ring_frames"))));
+        h.ring_frames.store(EA_RING_FRAMES, Ordering::Relaxed);
+        h.version.store(2, Ordering::Relaxed);
+        assert!(matches!(v.validate(), Err(ShmError::BadVersion(2))));
+    }
+
+    #[test]
+    #[should_panic]
+    fn zero_instance_panics() {
+        let r = Region::new();
+        r.view().init_header(0);
+    }
+
+    #[test]
+    fn rings_do_not_overlap() {
+        let r = Region::new();
+        let mut v = r.view();
+        v.init_header(1);
+        v.play_ring().fill_with(0, 16_384, 0, 64, |_, _| 1.0);
+        assert_eq!(v.rec_ring().read_sample(0, 0), 0.0);
+        assert_eq!(v.header().magic.load(Ordering::Relaxed), EA_SHM_MAGIC);
+        v.rec_ring().fill_with(0, 16_384, 0, 64, |_, _| 2.0);
+        assert_eq!(v.play_ring().read_sample(16_383, 63), 1.0);
+        // The rec ring's last float is the last float of the region.
+        let last = unsafe { *(v.as_ptr().add(EA_SHM_TOTAL_SIZE - 4) as *const f32) };
+        assert_eq!(last, 2.0);
+    }
+
+    #[test]
+    fn seqlock_roundtrip_and_concurrency() {
+        let r = Region::new();
+        let mut v = r.view();
+        v.init_header(7);
+        let h = v.header();
+        let a = ClockAnchor::new(123, 456, NOMINAL_NS_PER_SAMPLE, 3);
+        h.write_clock(&a);
+        assert_eq!(h.read_clock(SEQLOCK_RT_MAX_RETRIES), Some(a));
+        assert_eq!(h.clock_seq.load(Ordering::Relaxed), 2);
+        // Writer stuck mid-update: bounded reader gives up.
+        h.clock_seq.store(3, Ordering::Relaxed);
+        assert_eq!(h.read_clock(SEQLOCK_RT_MAX_RETRIES), None);
+        h.clock_seq.store(4, Ordering::Relaxed);
+        h.write_clock(&ClockAnchor::new(1, 2, 1.0, 1));
+
+        // Concurrent writer/readers: every snapshot must be self-consistent
+        // (all fields derived from the same i).
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                for i in 1..200_000u64 {
+                    h.write_clock(&ClockAnchor::new(i, i * 2, i as f64, i as u32));
+                }
+                stop.store(true, Ordering::Release);
+            });
+            for _ in 0..2 {
+                s.spawn(|| {
+                    let mut good = 0u64;
+                    while !stop.load(Ordering::Acquire) {
+                        if let Some(c) = h.read_clock(SEQLOCK_RT_MAX_RETRIES) {
+                            assert_eq!(c.sample, c.host_ns * 2);
+                            assert_eq!(c.ns_per_sample, c.host_ns as f64);
+                            assert_eq!(c.epoch, c.host_ns as u32);
+                            good += 1;
+                        }
+                    }
+                    assert!(good > 0 || h.read_clock_blocking().is_some());
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn engine_alive_check() {
+        let r = Region::new();
+        let mut v = r.view();
+        v.init_header(9);
+        let h = v.header();
+        assert!(!h.engine_alive(1_000));
+        h.engine_state
+            .store(ENGINE_STATE_FREERUN, Ordering::Release);
+        h.engine_heartbeat_ns
+            .store(10_000_000_000, Ordering::Release);
+        assert!(h.engine_alive(11_000_000_000));
+        assert!(h.engine_alive(12_000_000_000));
+        assert!(!h.engine_alive(12_000_000_001));
+    }
+
+    #[test]
+    fn random_instance_nonzero() {
+        let a = random_engine_instance();
+        let b = random_engine_instance();
+        assert_ne!(a, 0);
+        assert_ne!(a, b);
+    }
+}

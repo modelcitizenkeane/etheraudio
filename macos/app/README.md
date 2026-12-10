@@ -1,0 +1,116 @@
+<!--
+  This Source Code Form is subject to the terms of the Mozilla Public
+  License, v. 2.0. If a copy of the MPL was not distributed with this
+  file, You can obtain one at https://mozilla.org/MPL/2.0/.
+-->
+
+# EtherAudio.app (menu bar app)
+
+The menu bar companion of the EtherAudio engine (`docs/SPEC.md` section 10).
+It shows the engine status and opens the routing web UI. It does not process
+audio. The engine (`etheraudiod`) and the HAL driver keep running when the app
+is closed.
+
+- Swift 5.9+, AppKit and WebKit only. No third-party packages and no Xcode
+  project: `build-app.sh` compiles with `swiftc`.
+- macOS 13.0 or later, universal binary (arm64 + x86_64).
+- Bundle id `church.thebarn.etheraudio.app`, version `0.0.1`, `LSUIElement`
+  (no Dock icon), installed as `/Applications/EtherAudio.app`.
+
+## What it does
+
+- Adds a status item with the `waveform` SF Symbol (template image, so it
+  follows light/dark menu bars). The icon changes to
+  `exclamationmark.triangle` when the engine is unreachable, stopped, or the
+  driver is not connected.
+- Polls `GET http://127.0.0.1:47800/api/v1/status` every 2 s (and again when
+  the menu opens). Requests run on a background URLSession queue; the menu is
+  updated on the main thread with the finished result, so it never blocks.
+- Menu:
+  - status lines: engine state, version and uptime; PTP clock role, lock,
+    grandmaster and offset; driver connection and IO; network interface and
+    IP; stream counts
+  - **Open Routing…** (Cmd-R): a window with a `WKWebView` showing
+    `http://127.0.0.1:47800/`. Links to other hosts open in the default
+    browser. If the engine is down, the window shows a Retry page.
+  - **Open in Browser**: the same UI in the default browser.
+  - **Open Audio MIDI Setup**
+  - **View Log**: `/Library/Logs/EtherAudio/etheraudiod.log` in Console.
+  - **Quit EtherAudio**
+- `Info.plist` sets `NSAppTransportSecurity` → `NSAllowsLocalNetworking`, so
+  plain HTTP to 127.0.0.1 is allowed.
+
+## Layout
+
+| File | Purpose |
+| --- | --- |
+| `Sources/EtherAudioApp.swift` | `@main` entry point; accessory activation policy |
+| `Sources/AppDelegate.swift` | status item, menu, actions, hidden main menu (Edit/Window shortcuts) |
+| `Sources/StatusClient.swift` | 2 s poller, URLSession, result → main thread |
+| `Sources/StatusModels.swift` | Codable models for `/api/v1/status` (SPEC 7), lenient decoding |
+| `Sources/StatusPresenter.swift` | pure status → menu text/icon mapping (unit tested) |
+| `Sources/RoutingWindowController.swift` | routing window with `WKWebView` |
+| `Sources/SystemActions.swift` | open Audio MIDI Setup, the log file, the browser |
+| `Info.plist` | bundle metadata |
+| `build-app.sh` | builds `EtherAudio.app` |
+| `Tests/main.swift`, `run-tests.sh` | unit tests for the Foundation-only code |
+
+## Build
+
+Requires the Xcode command line tools (`xcode-select --install`), which
+provide `swiftc`, `lipo`, `plutil` and `codesign`.
+
+```sh
+macos/app/build-app.sh                  # universal, release, ad-hoc signed
+macos/app/build-app.sh --arch arm64     # one architecture (faster)
+macos/app/build-app.sh --debug          # -Onone -g
+macos/app/build-app.sh --output /tmp/x  # put EtherAudio.app elsewhere
+macos/app/build-app.sh --no-sign        # used by macos/packaging/build.sh
+```
+
+The result is `macos/app/build/EtherAudio.app`. Each slice is compiled with
+`swiftc -parse-as-library -target <arch>-apple-macos13.0`, then merged with
+`lipo`.
+
+The release package (`macos/packaging/build.sh`) builds the app the same way
+and signs it together with the engine and driver.
+
+## Run
+
+```sh
+open macos/app/build/EtherAudio.app
+# or, to see stdout/stderr:
+macos/app/build/EtherAudio.app/Contents/MacOS/EtherAudio
+```
+
+Without a running engine the icon shows a warning triangle and the menu says
+"Engine: not reachable". To run an engine by hand for UI work:
+
+```sh
+cargo run -p ea-engine --bin etheraudiod -- --no-ptp
+```
+
+(The driver only connects to an engine started by launchd; see
+`macos/packaging/install-dev.sh`.)
+
+## Tests
+
+```sh
+macos/app/run-tests.sh
+```
+
+Compiles `StatusModels.swift`, `StatusPresenter.swift`, `StatusClient.swift`
+and `Tests/main.swift` into a small test executable (no XCTest needed). It
+also works on Linux with a swift.org toolchain (`SWIFTC=/path/to/swiftc`).
+The AppKit/WebKit files need macOS to compile.
+
+## Notes
+
+- The status models decode leniently: unknown or missing fields fall back to
+  defaults, and `engine_state` is accepted as a number (0 stopped, 1 running
+  free-run, 2 running PTP-locked) or a string.
+- The app keeps no state of its own except the routing window frame (user
+  defaults, key `NSWindow Frame EtherAudioRoutingWindow`).
+- Launch at login is not configured by the app in 0.0.1. The installer
+  launches it once after installation; add it under System Settings →
+  General → Login Items to start it at login.

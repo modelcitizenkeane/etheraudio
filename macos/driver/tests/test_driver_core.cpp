@@ -1,0 +1,618 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+// Unit tests for the platform-independent driver core (src/DriverCore.hpp).
+// Runs on Linux and macOS:
+//
+//   clang++ -std=c++17 -O2 -Wall -Wextra -pthread -Iinclude -Isrc
+//       tests/test_driver_core.cpp -o /tmp/test_driver_core
+//   /tmp/test_driver_core
+//
+// or through CTest (see CMakeLists.txt, option EA_DRIVER_BUILD_TESTS).
+
+#include "DriverCore.hpp"
+
+#include <atomic>
+#include <cinttypes>
+#include <cstdio>
+#include <cstdlib>
+#include <memory>
+#include <thread>
+#include <vector>
+
+using namespace etheraudio;
+
+namespace {
+
+int g_failures = 0;
+int g_checks = 0;
+
+#define CHECK(cond)                                                                      \
+    do {                                                                                 \
+        g_checks++;                                                                      \
+        if (!(cond)) {                                                                   \
+            g_failures++;                                                                \
+            std::fprintf(stderr, "%s:%d: CHECK failed: %s\n", __FILE__, __LINE__, #cond); \
+        }                                                                                \
+    } while (0)
+
+#define CHECK_EQ_U64(a, b)                                                               \
+    do {                                                                                 \
+        g_checks++;                                                                      \
+        const uint64_t va_ = (uint64_t)(a), vb_ = (uint64_t)(b);                         \
+        if (va_ != vb_) {                                                                \
+            g_failures++;                                                                \
+            std::fprintf(stderr,                                                         \
+                "%s:%d: CHECK_EQ failed: %s (%" PRIu64 ") != %s (%" PRIu64 ")\n",        \
+                __FILE__,                                                                \
+                __LINE__,                                                                \
+                #a,                                                                      \
+                va_,                                                                     \
+                #b,                                                                      \
+                vb_);                                                                    \
+        }                                                                                \
+    } while (0)
+
+/// A heap-allocated, 64-byte aligned, zeroed fake shared memory region with an
+/// initialised header, as the engine would create it.
+struct FakeRegion
+{
+    void* base = nullptr;
+
+    FakeRegion()
+    {
+        base = std::aligned_alloc(64, EA_SHM_TOTAL_SIZE);
+        if (!base) {
+            std::abort();
+        }
+        std::memset(base, 0, EA_SHM_TOTAL_SIZE);
+        auto* h = header();
+        h->version = EA_SHM_VERSION;
+        h->header_size = EA_SHM_HEADER_SIZE;
+        h->sample_rate = EA_SAMPLE_RATE;
+        h->channels_play = EA_MAX_CHANNELS;
+        h->channels_rec = EA_MAX_CHANNELS;
+        h->ring_frames = EA_RING_FRAMES;
+        h->flags = 0;
+        h->play_ring_offset = EA_PLAY_RING_OFFSET;
+        h->rec_ring_offset = EA_REC_RING_OFFSET;
+        h->total_size = EA_SHM_TOTAL_SIZE;
+        h->engine_instance = 0x1122334455667788ull;
+        h->magic.store(EA_SHM_MAGIC, std::memory_order_release);
+    }
+
+    ~FakeRegion()
+    {
+        std::free(base);
+    }
+
+    FakeRegion(const FakeRegion&) = delete;
+    FakeRegion& operator=(const FakeRegion&) = delete;
+
+    ea_shm_header_t* header()
+    {
+        return static_cast<ea_shm_header_t*>(base);
+    }
+};
+
+// --------------------------------------------------------------------------
+
+void TestLayout()
+{
+    CHECK_EQ_U64(sizeof(ea_shm_header_t), 4096);
+    CHECK_EQ_U64(offsetof(ea_shm_header_t, clock_seq), 128);
+    CHECK_EQ_U64(offsetof(ea_shm_header_t, ns_per_sample_bits), 152);
+    CHECK_EQ_U64(offsetof(ea_shm_header_t, play_written_until), 192);
+    CHECK_EQ_U64(offsetof(ea_shm_header_t, rec_zeroed_until), 208);
+    CHECK_EQ_U64(EA_REC_RING_OFFSET, 4096 + 16384ull * 64 * 4);
+    CHECK_EQ_U64(EA_SHM_TOTAL_SIZE, 8392704);
+    CHECK_EQ_U64(kBytesPerFrame, 256);
+    // "EAH1" in little-endian memory order.
+    const uint32_t magic = EA_SHM_MAGIC;
+    unsigned char b[4];
+    std::memcpy(b, &magic, 4);
+    CHECK(b[0] == 'E' && b[1] == 'A' && b[2] == 'H' && b[3] == '1');
+}
+
+struct Vector
+{
+    ClockAnchor anchor;
+    uint64_t now;
+    uint64_t origin;
+    double sample;
+    uint64_t host;
+    uint64_t media;
+    uint64_t hostAtMedia;
+};
+
+const Vector kVectors[] = {
+#include "zero_ts_vectors.inc"
+};
+
+void TestRustVectors()
+{
+    for (const auto& v : kVectors) {
+        double s = -1;
+        uint64_t h = 0;
+        HalZeroTimestamp(v.anchor, v.now, v.origin, EA_ZERO_TS_PERIOD, &s, &h);
+        CHECK(s == v.sample);
+        CHECK_EQ_U64(h, v.host);
+        CHECK_EQ_U64(v.anchor.MediaAtU64(v.now), v.media);
+        CHECK_EQ_U64(v.anchor.HostAt(v.media), v.hostAtMedia);
+    }
+    CHECK(sizeof(kVectors) / sizeof(kVectors[0]) >= 48);
+    CHECK_EQ_U64(ZeroTsSeed(3, 0xDEADBEEF12345678ull), 305419900ull);
+    CHECK_EQ_U64(ZeroTsSeed(UINT32_MAX, UINT64_MAX), 8589934591ull);
+    CHECK_EQ_U64(ZeroTsSeed(0, 0), 1);
+}
+
+void TestAnchorMath()
+{
+    const auto a = ClockAnchor::Nominal(1000000000ull, 48000, 0);
+    CHECK(a.IsValid());
+    CHECK(!ClockAnchor{}.IsValid());
+    CHECK(!(ClockAnchor{0, 0, NAN, 0}.IsValid()));
+    CHECK_EQ_U64(a.MediaAtU64(1000000000ull), 48000);
+    CHECK_EQ_U64(a.MediaAtU64(2000000000ull), 96000);
+    CHECK_EQ_U64(a.MediaAtU64(1000020833ull), 48000);
+    CHECK_EQ_U64(a.MediaAtU64(1000020834ull), 48001);
+    CHECK_EQ_U64(a.MediaAtU64(999999999ull), 47999);
+    CHECK_EQ_U64(a.HostAt(96000), 2000000000ull);
+    CHECK_EQ_U64(a.HostAt(0), 0);
+    CHECK_EQ_U64(ClockAnchor::Nominal(1000000000ull, 10, 0).MediaAtU64(0), 0);
+
+    // Rebased keeps continuity within one sample period.
+    const ClockAnchor r = a.Rebased(1500000000ull, kNominalNsPerSample * (1 + 400e-6));
+    CHECK(r.hostNs <= 1500000000ull && 1500000000ull - r.hostNs < 20834);
+    CHECK_EQ_U64(r.sample, a.MediaAtU64(1500000000ull));
+    CHECK_EQ_U64(r.hostNs, a.HostAt(r.sample));
+
+    CHECK_EQ_U64(ChooseOrigin(0, 16384), 0);
+    CHECK_EQ_U64(ChooseOrigin(16383, 16384), 0);
+    CHECK_EQ_U64(ChooseOrigin(16384, 16384), 16384);
+    CHECK_EQ_U64(ChooseOrigin(84783052800123ull, 16384), 84783052800123ull / 16384 * 16384);
+}
+
+void TestZeroTimestampInvariants()
+{
+    // For many "now" values the zero time stamp is the most recent period
+    // boundary: host <= now < host + period duration, and the sample time is a
+    // multiple of the period.
+    const ClockAnchor a{7777777777ull, 84783052812345ull, kNominalNsPerSample * (1 - 37e-6), 4};
+    const uint64_t origin = ChooseOrigin(a.MediaAtU64(a.hostNs), EA_ZERO_TS_PERIOD);
+    const double periodNs = EA_ZERO_TS_PERIOD * a.nsPerSample;
+    double lastSample = -1;
+    for (uint64_t dn = 0; dn < 20000000000ull; dn += 97654321ull) {
+        const uint64_t now = a.hostNs + dn;
+        double s;
+        uint64_t h;
+        HalZeroTimestamp(a, now, origin, EA_ZERO_TS_PERIOD, &s, &h);
+        CHECK(std::fmod(s, double(EA_ZERO_TS_PERIOD)) == 0.0);
+        CHECK(h <= now + 1);
+        CHECK(double(now - std::min(now, h)) < periodNs + 1.0);
+        CHECK(s >= lastSample);
+        lastSample = s;
+    }
+}
+
+void TestHostTimebase()
+{
+    const HostTimebase intel{1, 1};
+    CHECK_EQ_U64(intel.TicksToNs(123456789), 123456789);
+    CHECK_EQ_U64(intel.NsToTicks(123456789), 123456789);
+
+    const HostTimebase as{125, 3}; // Apple silicon, 24 MHz
+    CHECK_EQ_U64(as.TicksToNs(24000000), 1000000000ull);
+    CHECK_EQ_U64(as.NsToTicks(1000000000ull), 24000000);
+    CHECK_EQ_U64(as.NsToTicks(41), 1);  // 0.984 ticks rounds to 1
+    CHECK_EQ_U64(as.NsToTicks(20), 0);  // 0.48 ticks rounds to 0
+    // 100 days of uptime: no overflow.
+    const uint64_t ns = 100ull * 86400 * 1000000000ull;
+    CHECK_EQ_U64(as.TicksToNs(as.NsToTicks(ns)), ns);
+    for (uint64_t t = 1; t < (1ull << 50); t = t * 3 + 7) {
+        const uint64_t back = as.NsToTicks(as.TicksToNs(t));
+        CHECK(back == t);
+    }
+}
+
+void TestSeqlock()
+{
+    FakeRegion r;
+    auto* h = r.header();
+    ClockAnchor out;
+    // Nothing published: invalid.
+    CHECK(!ReadClock(h, EA_SEQLOCK_RT_MAX_RETRIES, &out));
+
+    const ClockAnchor a{123, 456, 20833.5, 9};
+    WriteClock(h, a);
+    CHECK_EQ_U64(h->clock_seq.load() & 1u, 0);
+    CHECK(ReadClock(h, EA_SEQLOCK_RT_MAX_RETRIES, &out));
+    CHECK_EQ_U64(out.hostNs, 123);
+    CHECK_EQ_U64(out.sample, 456);
+    CHECK(out.nsPerSample == 20833.5);
+    CHECK_EQ_U64(out.epoch, 9);
+
+    // Writer stuck mid-update (odd): the reader gives up after its retries.
+    h->clock_seq.fetch_add(1);
+    ClockAnchor untouched{1, 2, 3.0, 4};
+    CHECK(!ReadClock(h, EA_SEQLOCK_RT_MAX_RETRIES, &untouched));
+    CHECK_EQ_U64(untouched.hostNs, 1);
+    h->clock_seq.fetch_add(1);
+    CHECK(ReadClock(h, 0, &out));
+
+    // Concurrent writer: the reader must never observe a torn snapshot. The
+    // writer keeps the invariants sample = 2 * hostNs + 1, epoch = low bits of
+    // hostNs, nsPerSample = hostNs + 0.25.
+    WriteClock(h, ClockAnchor{0, 1, 0.25, 0}); // satisfies the invariants below
+    std::atomic<bool> stop{false};
+    std::thread writer([&] {
+        for (uint64_t i = 1; !stop.load(std::memory_order_relaxed); i++) {
+            WriteClock(h, ClockAnchor{i, 2 * i + 1, double(i) + 0.25, uint32_t(i)});
+        }
+    });
+    uint64_t ok = 0, lastHost = 0;
+    bool monotonic = true, consistent = true;
+    for (int i = 0; i < 2000000; i++) {
+        ClockAnchor s;
+        if (ReadClock(h, EA_SEQLOCK_RT_MAX_RETRIES, &s)) {
+            ok++;
+            if (s.sample != 2 * s.hostNs + 1 || s.epoch != uint32_t(s.hostNs) ||
+                s.nsPerSample != double(s.hostNs) + 0.25) {
+                consistent = false;
+            }
+            if (s.hostNs < lastHost) {
+                monotonic = false;
+            }
+            lastHost = s.hostNs;
+        }
+    }
+    stop = true;
+    writer.join();
+    CHECK(consistent);
+    CHECK(monotonic);
+    CHECK(ok > 0);
+}
+
+void TestValidateAndAlive()
+{
+    {
+        FakeRegion r;
+        CHECK(ValidateHeader(r.header(), EA_SHM_TOTAL_SIZE) == HeaderStatus::Ok);
+        CHECK(ValidateHeader(r.header(), EA_SHM_TOTAL_SIZE + 16384) == HeaderStatus::Ok);
+        CHECK(ValidateHeader(r.header(), EA_SHM_TOTAL_SIZE - 1) == HeaderStatus::TooSmall);
+        CHECK(ValidateHeader(r.header(), 100) == HeaderStatus::TooSmall);
+        r.header()->version = 2;
+        CHECK(ValidateHeader(r.header(), EA_SHM_TOTAL_SIZE) == HeaderStatus::BadVersion);
+        r.header()->version = 1;
+        r.header()->ring_frames = 8192;
+        CHECK(ValidateHeader(r.header(), EA_SHM_TOTAL_SIZE) == HeaderStatus::BadLayout);
+        r.header()->ring_frames = EA_RING_FRAMES;
+        r.header()->engine_instance = 0;
+        CHECK(ValidateHeader(r.header(), EA_SHM_TOTAL_SIZE) == HeaderStatus::BadLayout);
+        r.header()->engine_instance = 5;
+        r.header()->magic.store(0);
+        CHECK(ValidateHeader(r.header(), EA_SHM_TOTAL_SIZE) == HeaderStatus::BadMagic);
+        CHECK(std::strcmp(HeaderStatusName(HeaderStatus::BadMagic), "bad magic") == 0);
+    }
+    {
+        FakeRegion r;
+        auto* h = r.header();
+        const uint64_t now = 10000000000ull;
+        h->engine_heartbeat_ns.store(now - 100);
+        CHECK(!EngineAlive(h, now)); // stopped
+        h->engine_state.store(EA_ENGINE_STATE_FREERUN);
+        CHECK(EngineAlive(h, now));
+        h->engine_heartbeat_ns.store(now - EA_ENGINE_STALE_NS);
+        CHECK(EngineAlive(h, now));
+        h->engine_heartbeat_ns.store(now - EA_ENGINE_STALE_NS - 1);
+        CHECK(!EngineAlive(h, now));
+        h->engine_heartbeat_ns.store(now + 5000); // heartbeat slightly "ahead"
+        CHECK(EngineAlive(h, now));
+        h->engine_state.store(EA_ENGINE_STATE_PTP_LOCKED);
+        CHECK(EngineAlive(h, now));
+    }
+}
+
+void TestStoreMax()
+{
+    std::atomic<uint64_t> a{100};
+    StoreMaxRelease(a, 50);
+    CHECK_EQ_U64(a.load(), 100);
+    StoreMaxRelease(a, 101);
+    CHECK_EQ_U64(a.load(), 101);
+    StoreMaxRelease(a, 101);
+    CHECK_EQ_U64(a.load(), 101);
+}
+
+float Val(uint64_t t, uint32_t c)
+{
+    return float(t % 100000) + float(c) / 128.0f;
+}
+
+void TestRings()
+{
+    CHECK_EQ_U64(RingFrameIndex(0, EA_RING_FRAMES), 0);
+    CHECK_EQ_U64(RingFrameIndex(16384, EA_RING_FRAMES), 0);
+    CHECK_EQ_U64(RingFrameIndex(16385, EA_RING_FRAMES), 1);
+    CHECK_EQ_U64(RingFrameIndex(84783052800123ull, EA_RING_FRAMES), 84783052800123ull % 16384);
+
+    FakeRegion r;
+    auto* h = r.header();
+    // Write 512 frames straddling the ring end.
+    const uint64_t t0 = 3 * 16384ull + 16384 - 200;
+    const uint32_t n = 512;
+    std::vector<float> buf(size_t(n) * EA_MAX_CHANNELS);
+    for (uint32_t f = 0; f < n; f++) {
+        for (uint32_t c = 0; c < EA_MAX_CHANNELS; c++) {
+            buf[size_t(f) * EA_MAX_CHANNELS + c] = Val(t0 + f, c);
+        }
+    }
+    WritePlayback(r.base, t0, buf.data(), n);
+    CHECK_EQ_U64(h->play_written_until.load(), t0 + n);
+    const float* play = PlayRing(r.base);
+    bool ok = true;
+    for (uint32_t f = 0; f < n; f++) {
+        const uint64_t t = t0 + f;
+        for (uint32_t c = 0; c < EA_MAX_CHANNELS; c++) {
+            if (play[size_t(RingFrameIndex(t, EA_RING_FRAMES)) * EA_MAX_CHANNELS + c] != Val(t, c)) {
+                ok = false;
+            }
+        }
+    }
+    CHECK(ok);
+    // Rewriting an older block never moves play_written_until backwards.
+    WritePlayback(r.base, t0 - 1000, buf.data(), 16);
+    CHECK_EQ_U64(h->play_written_until.load(), t0 + n);
+    WritePlayback(r.base, t0, buf.data(), 0);
+    CHECK_EQ_U64(h->play_written_until.load(), t0 + n);
+    // First write of a new timeline (backward clock step): stored as is.
+    WritePlayback(r.base, t0 - 100000, buf.data(), 16, true);
+    CHECK_EQ_U64(h->play_written_until.load(), t0 - 100000 + 16);
+    WritePlayback(r.base, t0 - 200000, buf.data(), 16);
+    CHECK_EQ_U64(h->play_written_until.load(), t0 - 100000 + 16);
+
+    // RingRead returns what RingWrite stored (with wrap).
+    std::vector<float> back(buf.size());
+    RingRead(play, t0, back.data(), n);
+    CHECK(back == buf);
+
+    // Oversized write keeps the newest EA_RING_FRAMES frames.
+    std::vector<float> big(size_t(EA_RING_FRAMES + 10) * EA_MAX_CHANNELS);
+    for (size_t i = 0; i < big.size(); i++) {
+        big[i] = float(i / EA_MAX_CHANNELS);
+    }
+    RingWrite(PlayRing(r.base), 5, big.data(), EA_RING_FRAMES + 10);
+    CHECK(play[size_t(RingFrameIndex(15, EA_RING_FRAMES)) * EA_MAX_CHANNELS] == 10.0f);
+    CHECK(play[size_t(RingFrameIndex(5 + EA_RING_FRAMES + 9, EA_RING_FRAMES)) * EA_MAX_CHANNELS] ==
+          float(EA_RING_FRAMES + 9));
+}
+
+void TestReadRecord()
+{
+    FakeRegion r;
+    auto* h = r.header();
+    float* rec = RecRing(r.base);
+    // Fill the whole rec ring with a recognisable pattern for media times
+    // [base, base + ring_frames).
+    const uint64_t base = 1000ull * 16384 + 8000;
+    for (uint64_t t = base; t < base + EA_RING_FRAMES; t++) {
+        for (uint32_t c = 0; c < EA_MAX_CHANNELS; c++) {
+            rec[size_t(RingFrameIndex(t, EA_RING_FRAMES)) * EA_MAX_CHANNELS + c] = Val(t, c);
+        }
+    }
+    const uint32_t n = 256;
+    std::vector<float> dst(size_t(n) * EA_MAX_CHANNELS, 42.0f);
+
+    // Nothing zeroed/valid yet: silence.
+    h->rec_zeroed_until.store(0);
+    CHECK_EQ_U64(ReadRecord(r.base, base + 100, dst.data(), n), 0);
+    bool allZero = true;
+    for (float v : dst) {
+        allZero = allZero && v == 0.0f;
+    }
+    CHECK(allZero);
+
+    // Valid window is [z - ring_frames, z) = [base, base + ring_frames).
+    h->rec_zeroed_until.store(base + EA_RING_FRAMES);
+
+    auto expect = [&](uint64_t start, uint64_t validLo, uint64_t validHi) {
+        bool good = true;
+        for (uint32_t f = 0; f < n; f++) {
+            const uint64_t t = start + f;
+            for (uint32_t c = 0; c < EA_MAX_CHANNELS; c++) {
+                const float want = (t >= validLo && t < validHi) ? Val(t, c) : 0.0f;
+                if (dst[size_t(f) * EA_MAX_CHANNELS + c] != want) {
+                    good = false;
+                }
+            }
+        }
+        return good;
+    };
+
+    // Fully inside, straddling the physical ring end.
+    const uint64_t wrapStart = base + (EA_RING_FRAMES - RingFrameIndex(base, EA_RING_FRAMES)) - 100;
+    CHECK_EQ_U64(ReadRecord(r.base, wrapStart, dst.data(), n), n);
+    CHECK(expect(wrapStart, base, base + EA_RING_FRAMES));
+
+    // Leading part too old -> leading silence.
+    CHECK_EQ_U64(ReadRecord(r.base, base - 56, dst.data(), n), n - 56);
+    CHECK(expect(base - 56, base, base + EA_RING_FRAMES));
+
+    // Trailing part in the future -> trailing silence.
+    CHECK_EQ_U64(ReadRecord(r.base, base + EA_RING_FRAMES - 10, dst.data(), n), 10);
+    CHECK(expect(base + EA_RING_FRAMES - 10, base, base + EA_RING_FRAMES));
+
+    // Entirely in the future.
+    CHECK_EQ_U64(ReadRecord(r.base, base + EA_RING_FRAMES + 5, dst.data(), n), 0);
+    CHECK(expect(base + EA_RING_FRAMES + 5, 0, 0));
+
+    // Early in the session (z < ring_frames): window is [0, z).
+    h->rec_zeroed_until.store(100);
+    std::memset(rec, 0, EA_RING_BYTES);
+    CHECK_EQ_U64(ReadRecord(r.base, 0, dst.data(), n), 100);
+}
+
+void TestDeviceToMedia()
+{
+    uint64_t m = 0;
+    CHECK(DeviceToMedia(16384, 0.0, &m) && m == 16384);
+    CHECK(DeviceToMedia(16384, 512.0, &m) && m == 16896);
+    CHECK(DeviceToMedia(16384, -16384.0, &m) && m == 0);
+    CHECK(!DeviceToMedia(16384, -16385.0, &m));
+    CHECK(!DeviceToMedia(0, NAN, &m));
+    CHECK(!DeviceToMedia(0, INFINITY, &m));
+    CHECK(DeviceToMedia(84783052800000ull, 1e9, &m) && m == 84783052800000ull + 1000000000ull);
+}
+
+EngineClockObservation Live(uint64_t instance, const ClockAnchor& a)
+{
+    EngineClockObservation o;
+    o.live = true;
+    o.instance = instance;
+    o.anchor = a;
+    return o;
+}
+
+void TestDeviceClock()
+{
+    DeviceClock clk;
+    const EngineClockObservation absent;
+    const uint64_t t0 = 50000000000ull;
+
+    // 1. No engine at StartIO: own free-run timeline from media 0.
+    clk.Reset();
+    ZeroTimeStamp z = clk.Update(t0, absent);
+    CHECK(!clk.EngineLive());
+    CHECK_EQ_U64(clk.Instance(), 0);
+    CHECK_EQ_U64(clk.Origin(), 0);
+    CHECK_EQ_U64(z.seed, 1);
+    CHECK_EQ_U64(clk.Generation(), 1);
+    CHECK(z.sampleTime == 0.0);
+    CHECK_EQ_U64(z.hostNs, t0);
+    // One period later (16384 samples = 341.33 ms) the stamp advances.
+    z = clk.Update(t0 + 341333334ull, absent);
+    CHECK(z.sampleTime == 16384.0);
+    CHECK_EQ_U64(z.hostNs, t0 + 341333333ull);
+    z = clk.Update(t0 + 341333332ull, absent);
+    CHECK(z.sampleTime == 0.0);
+
+    // 2. Engine appears: new timeline, origin from engine media time.
+    const uint64_t inst = 0xABCDEF0123456789ull;
+    const ClockAnchor eng{t0 + 1000000000ull, 84783052812345ull, kNominalNsPerSample * (1 + 20e-6), 3};
+    const uint64_t t1 = t0 + 1500000000ull;
+    z = clk.Update(t1, Live(inst, eng));
+    CHECK(clk.EngineLive());
+    CHECK_EQ_U64(clk.Instance(), inst);
+    CHECK_EQ_U64(clk.Epoch(), 3);
+    CHECK_EQ_U64(clk.Origin(), ChooseOrigin(eng.MediaAtU64(t1), EA_ZERO_TS_PERIOD));
+    CHECK_EQ_U64(z.seed, ZeroTsSeed(3, inst));
+    CHECK(z.hostNs <= t1);
+    const uint64_t seedEngine = z.seed;
+    const uint64_t originEngine = clk.Origin();
+    CHECK_EQ_U64(clk.Generation(), 2);
+
+    // Steady state: matches HalZeroTimestamp on the engine anchor.
+    const uint64_t t2 = t1 + 2000000000ull;
+    z = clk.Update(t2, Live(inst, eng));
+    double s;
+    uint64_t hns;
+    HalZeroTimestamp(eng, t2, originEngine, EA_ZERO_TS_PERIOD, &s, &hns);
+    CHECK(z.sampleTime == s);
+    CHECK_EQ_U64(z.hostNs, hns);
+
+    // 3. Engine goes away: same origin and seed, continuous time stamps.
+    const uint64_t t3 = t2 + 10000000ull;
+    z = clk.Update(t3, absent);
+    CHECK(!clk.EngineLive());
+    CHECK_EQ_U64(z.seed, seedEngine);
+    CHECK_EQ_U64(clk.Origin(), originEngine);
+    HalZeroTimestamp(eng, t3, originEngine, EA_ZERO_TS_PERIOD, &s, &hns);
+    CHECK(z.sampleTime == s);
+    CHECK_EQ_U64(z.hostNs, hns);
+    CHECK(clk.Anchor().nsPerSample == kNominalNsPerSample);
+    {
+        const double d = double(clk.Anchor().MediaAtU64(t3)) - double(eng.MediaAtU64(t3));
+        CHECK(d >= -1.0 && d <= 1.0);
+    }
+
+    // 4. Same engine back shortly after: rejoined seamlessly.
+    const uint64_t t4 = t3 + 100000000ull; // 100 ms at 20 ppm = 0.1 sample drift
+    z = clk.Update(t4, Live(inst, eng));
+    CHECK(clk.EngineLive());
+    CHECK_EQ_U64(z.seed, seedEngine);
+    CHECK_EQ_U64(clk.Origin(), originEngine);
+    CHECK_EQ_U64(clk.Generation(), 2); // free-run and seamless rejoin: same timeline
+
+    // 5. Long absence with a fast engine clock: drift exceeds the tolerance,
+    //    so a new timeline with a different seed is started.
+    const uint64_t t5 = t4 + 1000;
+    clk.Update(t5, absent);
+    const uint64_t t6 = t5 + 600000000000ull; // 10 minutes at 20 ppm = 576 samples
+    z = clk.Update(t6, Live(inst, eng));
+    CHECK(clk.EngineLive());
+    CHECK(z.seed != seedEngine);
+    CHECK_EQ_U64(clk.Origin(), ChooseOrigin(eng.MediaAtU64(t6), EA_ZERO_TS_PERIOD));
+    const uint64_t seedAfterRejoin = z.seed;
+
+    // 6. Clock step (epoch change): new origin and seed.
+    ClockAnchor stepped = eng;
+    stepped.epoch = 4;
+    stepped.sample += 480000; // stepped by 10 s
+    const uint64_t t7 = t6 + 1000000ull;
+    z = clk.Update(t7, Live(inst, stepped));
+    CHECK_EQ_U64(clk.Epoch(), 4);
+    CHECK(z.seed != seedAfterRejoin);
+    CHECK_EQ_U64(clk.Origin(), ChooseOrigin(stepped.MediaAtU64(t7), EA_ZERO_TS_PERIOD));
+
+    // 7. Engine restart (new instance): new origin and seed.
+    const uint64_t inst2 = 0x0102030405060708ull;
+    const ClockAnchor eng2 = ClockAnchor::Nominal(t7, 99999999999ull, 0);
+    const uint64_t t8 = t7 + 5000000ull;
+    z = clk.Update(t8, Live(inst2, eng2));
+    CHECK_EQ_U64(clk.Instance(), inst2);
+    CHECK_EQ_U64(z.seed, ZeroTsSeed(0, inst2) + 1); // one driver-local reseed so far
+    CHECK_EQ_U64(clk.Origin(), ChooseOrigin(eng2.MediaAtU64(t8), EA_ZERO_TS_PERIOD));
+
+    // 8. Rate changes on the same timeline do not move origin or seed.
+    ClockAnchor eng2b = eng2.Rebased(t8 + 100000000ull, kNominalNsPerSample * (1 - 100e-6));
+    const uint64_t originBefore = clk.Origin();
+    const uint64_t seedBefore = z.seed;
+    z = clk.Update(t8 + 150000000ull, Live(inst2, eng2b));
+    CHECK_EQ_U64(clk.Origin(), originBefore);
+    CHECK_EQ_U64(z.seed, seedBefore);
+    CHECK_EQ_U64(clk.Generation(), 5); // engine, drift rejoin, step, restart
+
+    // 9. Reset (next first StartIO) picks a fresh origin from M(now).
+    clk.Reset();
+    const uint64_t t9 = t8 + 60000000000ull;
+    z = clk.Update(t9, Live(inst2, eng2b));
+    CHECK_EQ_U64(clk.Origin(), ChooseOrigin(eng2b.MediaAtU64(t9), EA_ZERO_TS_PERIOD));
+    CHECK(z.sampleTime >= 0.0 && z.sampleTime < double(EA_ZERO_TS_PERIOD) + 1);
+    CHECK(z.hostNs <= t9);
+}
+
+} // namespace
+
+int main()
+{
+    TestLayout();
+    TestRustVectors();
+    TestAnchorMath();
+    TestZeroTimestampInvariants();
+    TestHostTimebase();
+    TestSeqlock();
+    TestValidateAndAlive();
+    TestStoreMax();
+    TestRings();
+    TestReadRecord();
+    TestDeviceToMedia();
+    TestDeviceClock();
+
+    if (g_failures) {
+        std::fprintf(stderr, "%d of %d checks FAILED\n", g_failures, g_checks);
+        return 1;
+    }
+    std::printf("test_driver_core: all %d checks passed\n", g_checks);
+    return 0;
+}

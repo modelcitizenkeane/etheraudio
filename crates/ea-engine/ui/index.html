@@ -1,1 +1,211 @@
-<!doctype html><title>EtherAudio</title><p>UI placeholder</p>
+<!doctype html>
+<!--
+  This Source Code Form is subject to the terms of the Mozilla Public
+  License, v. 2.0. If a copy of the MPL was not distributed with this
+  file, You can obtain one at https://mozilla.org/MPL/2.0/.
+  EtherAudio routing UI (SPEC section 7). No external resources: works offline.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>EtherAudio</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+
+<header class="top" id="top">
+  <div class="brand">
+    <svg class="logo" viewBox="0 0 32 32" aria-hidden="true" focusable="false">
+      <rect x="1" y="1" width="30" height="30" rx="7" fill="currentColor"/>
+      <path d="M6 16h3l2.5-6 4 12 3-9 2 3H26" fill="none" stroke="var(--logo-ink)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
+    </svg>
+    <div class="brand-text">
+      <h1 id="dev-name">EtherAudio</h1>
+      <span class="sub" id="dev-sub">AES67 virtual soundcard</span>
+    </div>
+  </div>
+
+  <dl class="facts">
+    <div><dt>Host</dt><dd id="f-host">—</dd></div>
+    <div><dt>Address</dt><dd id="f-ip" class="mono">—</dd></div>
+    <div><dt>Format</dt><dd id="f-format" class="mono">—</dd></div>
+  </dl>
+
+  <div class="pills">
+    <div class="pill" id="p-clock" data-tone="idle" role="status" aria-live="polite">
+      <span class="dot" aria-hidden="true"></span>
+      <div class="pill-body">
+        <span class="pill-k">PTP clock</span>
+        <span class="pill-v" id="clock-state">—</span>
+      </div>
+      <div class="pill-detail mono" id="clock-detail"></div>
+    </div>
+    <div class="pill" id="p-driver" data-tone="idle" role="status" aria-live="polite">
+      <span class="dot" aria-hidden="true"></span>
+      <div class="pill-body">
+        <span class="pill-k">Driver</span>
+        <span class="pill-v" id="driver-state">—</span>
+      </div>
+    </div>
+  </div>
+</header>
+
+<div class="banner" id="offline" role="alert" hidden>
+  <strong>Engine not reachable.</strong>
+  <span id="offline-msg">Retrying every second. Audio routing shown below may be out of date.</span>
+</div>
+
+<main id="main">
+  <section class="panel" id="sec-map" aria-labelledby="h-map">
+    <div class="sec-head">
+      <h2 id="h-map">Channel map</h2>
+      <span class="hint">Who covers each device channel, with peak level (last 100 ms)</span>
+      <div class="scale" aria-hidden="true">
+        <span>−60</span><i class="sc-ok"></i><span>−18</span><i class="sc-hot"></i><span>−3</span><i class="sc-clip"></i><span>0 dBFS</span>
+      </div>
+    </div>
+    <div class="maps">
+      <div class="map" id="map-play">
+        <h3>Device outputs <span class="dir">apps play → network</span></h3>
+        <div class="grid" id="grid-play" aria-hidden="true"></div>
+        <ul class="legend" id="legend-play" aria-label="Output channel routing"></ul>
+      </div>
+      <div class="map" id="map-rec">
+        <h3>Device inputs <span class="dir">network → apps record</span></h3>
+        <div class="grid" id="grid-rec" aria-hidden="true"></div>
+        <ul class="legend" id="legend-rec" aria-label="Input channel routing"></ul>
+      </div>
+    </div>
+  </section>
+
+  <div class="cols">
+    <section class="panel" id="sec-tx" aria-labelledby="h-tx">
+      <div class="sec-head">
+        <h2 id="h-tx">Transmit <span class="count" id="tx-count">0</span></h2>
+        <span class="hint">Device outputs sent to the network as AES67 (L24, 1 ms)</span>
+      </div>
+      <div class="msgs" id="msg-tx" aria-live="polite"></div>
+      <div class="table-wrap">
+        <table class="tbl" id="tbl-tx">
+          <thead><tr>
+            <th scope="col">Name / destination</th>
+            <th scope="col">Outputs</th>
+            <th scope="col" class="num">Packets</th>
+            <th scope="col" class="num">Underruns</th>
+            <th scope="col" class="c">On</th>
+            <th scope="col"><span class="sr">Actions</span></th>
+          </tr></thead>
+          <tbody></tbody>
+        </table>
+        <p class="empty" id="tx-empty" hidden>No transmit streams. Add one below to put device outputs on the network.</p>
+      </div>
+
+      <form class="addform" id="form-tx" novalidate aria-labelledby="h-addtx">
+        <h3 id="h-addtx">Add transmit stream</h3>
+        <div class="fields">
+          <label class="f f-name"><span>Name</span><input id="tx-name" name="name" autocomplete="off" maxlength="64"></label>
+          <label class="f f-num"><span>First output</span><input id="tx-first" name="first_channel" type="number" min="1" max="64" step="1" inputmode="numeric" required></label>
+          <label class="f f-num"><span>Channels</span>
+            <select id="tx-chans" name="channels">
+              <option>1</option><option>2</option><option>3</option><option>4</option>
+              <option>5</option><option>6</option><option>7</option><option selected>8</option>
+            </select>
+          </label>
+          <label class="f f-ip"><span>Destination <em>optional</em></span><input id="tx-dest" name="dest" placeholder="auto 239.69.x.y" autocomplete="off" inputmode="decimal" spellcheck="false"></label>
+          <label class="f f-port"><span>Port <em>optional</em></span><input id="tx-port" name="port" type="number" min="1" max="65535" placeholder="5004" inputmode="numeric"></label>
+        </div>
+        <div class="form-foot">
+          <button class="btn primary" type="submit" id="tx-add">Add stream</button>
+          <p class="form-note" id="tx-preview" aria-live="polite"></p>
+        </div>
+        <p class="form-err" id="tx-err" role="alert" hidden></p>
+      </form>
+    </section>
+
+    <section class="panel" id="sec-rx" aria-labelledby="h-rx">
+      <div class="sec-head">
+        <h2 id="h-rx">Receive <span class="count" id="rx-count">0</span></h2>
+        <span class="hint">Network streams written to device inputs</span>
+      </div>
+      <div class="msgs" id="msg-rx" aria-live="polite"></div>
+      <div class="table-wrap">
+        <table class="tbl" id="tbl-rx">
+          <thead><tr>
+            <th scope="col">Name / source</th>
+            <th scope="col">Inputs</th>
+            <th scope="col">Status</th>
+            <th scope="col" class="num"><abbr title="Packets lost (sequence gaps) / arrived too late">Lost / late</abbr></th>
+            <th scope="col" class="c">On</th>
+            <th scope="col"><span class="sr">Actions</span></th>
+          </tr></thead>
+          <tbody></tbody>
+        </table>
+        <p class="empty" id="rx-empty" hidden>Not receiving anything. Pick a stream under Network streams and choose Receive.</p>
+      </div>
+    </section>
+  </div>
+
+  <section class="panel" id="sec-disc" aria-labelledby="h-disc">
+    <div class="sec-head">
+      <h2 id="h-disc">Network streams <span class="count" id="disc-count">0</span></h2>
+      <span class="hint">AES67 streams announced on the network (SAP)</span>
+    </div>
+    <div class="msgs" id="msg-disc" aria-live="polite"></div>
+    <div class="table-wrap">
+      <table class="tbl" id="tbl-disc">
+        <thead><tr>
+          <th scope="col">Name</th>
+          <th scope="col">Origin</th>
+          <th scope="col" class="num">Channels</th>
+          <th scope="col">Encoding</th>
+          <th scope="col" class="num">Packet</th>
+          <th scope="col">Destination</th>
+          <th scope="col" class="num">Last seen</th>
+          <th scope="col"><span class="sr">Actions</span></th>
+        </tr></thead>
+        <tbody></tbody>
+      </table>
+      <p class="empty" id="disc-empty" hidden>No announcements heard yet. Devices announce every 30 s; Dante devices need AES67 mode enabled.</p>
+    </div>
+  </section>
+</main>
+
+<footer class="foot">
+  <span id="foot-ver">EtherAudio</span>
+  <span id="foot-up"></span>
+  <span>MPL-2.0</span>
+</footer>
+
+<dialog id="dlg-confirm" aria-labelledby="dc-title">
+  <form method="dialog" class="dlg">
+    <h2 id="dc-title">Delete stream?</h2>
+    <p id="dc-body"></p>
+    <div class="dlg-actions">
+      <button class="btn" value="cancel" type="submit" autofocus>Cancel</button>
+      <button class="btn danger" value="ok" type="submit" id="dc-ok">Delete</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="dlg-rx" aria-labelledby="dr-title">
+  <form class="dlg" id="form-rx" novalidate>
+    <h2 id="dr-title">Receive stream</h2>
+    <p class="dlg-meta mono" id="dr-meta"></p>
+    <div class="dlg-row">
+      <label class="f f-num"><span>First device input</span><input id="dr-first" type="number" min="1" max="64" step="1" inputmode="numeric" required></label>
+      <label class="f f-grow"><span>Name <em>optional</em></span><input id="dr-name" autocomplete="off" maxlength="64"></label>
+    </div>
+    <p class="form-note" id="dr-preview" aria-live="polite"></p>
+    <p class="form-err" id="dr-err" role="alert" hidden></p>
+    <div class="dlg-actions">
+      <button class="btn" type="button" id="dr-cancel">Cancel</button>
+      <button class="btn primary" type="submit" id="dr-ok">Receive</button>
+    </div>
+  </form>
+</dialog>
+</body>
+</html>

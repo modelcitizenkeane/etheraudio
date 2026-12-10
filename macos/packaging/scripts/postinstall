@@ -1,0 +1,126 @@
+#!/bin/bash
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# EtherAudio pkg postinstall (docs/SPEC.md section 11). Also run by
+# install-dev.sh. Runs as root.
+#
+#   $1 = package path, $2 = install location, $3 = target volume ("/")
+#
+# Fixes ownership and permissions, creates the log directory, (re)loads the
+# engine launchd daemon, restarts coreaudiod so it loads the new driver, and
+# relaunches the menu bar app for the logged-in user. The engine creates its
+# default config file itself on first start.
+#
+# Best-effort and idempotent: safe to run repeatedly; problems are reported
+# but the script exits 0 so the installer does not roll back a correct file
+# installation over a service hiccup. Details land in /var/log/install.log.
+
+set -euo pipefail
+
+LABEL="church.thebarn.etheraudio.engine"
+TARGET_VOLUME="${3:-/}"
+TARGET_VOLUME="${TARGET_VOLUME%/}"   # "/" -> "", "/Volumes/X/" -> "/Volumes/X"
+
+PLIST="$TARGET_VOLUME/Library/LaunchDaemons/$LABEL.plist"
+SUPPORT_DIR="$TARGET_VOLUME/Library/Application Support/EtherAudio"
+ENGINE="$SUPPORT_DIR/etheraudiod"
+DRIVER="$TARGET_VOLUME/Library/Audio/Plug-Ins/HAL/EtherAudio.driver"
+APP="$TARGET_VOLUME/Applications/EtherAudio.app"
+LOG_DIR="$TARGET_VOLUME/Library/Logs/EtherAudio"
+
+log() {
+    echo "EtherAudio postinstall: $*"
+}
+
+warn() {
+    echo "EtherAudio postinstall: warning: $*" >&2
+}
+
+# --- Files and permissions -------------------------------------------------
+
+mkdir -p "$LOG_DIR" || warn "could not create $LOG_DIR"
+chown root:wheel "$LOG_DIR" 2>/dev/null || warn "chown $LOG_DIR failed"
+chmod 755 "$LOG_DIR" 2>/dev/null || warn "chmod $LOG_DIR failed"
+
+if [ -f "$PLIST" ]; then
+    # launchd refuses daemon plists that are group/world writable or not
+    # owned by root.
+    chown root:wheel "$PLIST" || warn "chown $PLIST failed"
+    chmod 644 "$PLIST" || warn "chmod $PLIST failed"
+else
+    warn "$PLIST is missing"
+fi
+
+if [ -d "$SUPPORT_DIR" ]; then
+    chown root:wheel "$SUPPORT_DIR" || warn "chown $SUPPORT_DIR failed"
+    chmod 755 "$SUPPORT_DIR" || warn "chmod $SUPPORT_DIR failed"
+fi
+if [ -f "$ENGINE" ]; then
+    chown root:wheel "$ENGINE" || warn "chown $ENGINE failed"
+    chmod 755 "$ENGINE" || warn "chmod $ENGINE failed"
+else
+    warn "$ENGINE is missing"
+fi
+
+if [ -d "$DRIVER" ]; then
+    chown -R root:wheel "$DRIVER" || warn "chown $DRIVER failed"
+    chmod -R go-w "$DRIVER" || warn "chmod $DRIVER failed"
+else
+    warn "$DRIVER is missing"
+fi
+
+if [ -n "$TARGET_VOLUME" ]; then
+    log "installed onto $TARGET_VOLUME; services start when that system boots"
+    exit 0
+fi
+
+# --- Engine daemon -----------------------------------------------------------
+
+# Idempotent: unload whatever is loaded (preinstall normally did this), make
+# sure the label is not disabled, then load the installed plist.
+if launchctl print "system/$LABEL" >/dev/null 2>&1; then
+    log "unloading running engine daemon"
+    launchctl bootout "system/$LABEL" 2>/dev/null || warn "launchctl bootout failed"
+    i=0
+    while [ "$i" -lt 20 ] && launchctl print "system/$LABEL" >/dev/null 2>&1; do
+        sleep 0.5
+        i=$((i + 1))
+    done
+fi
+launchctl enable "system/$LABEL" 2>/dev/null || warn "launchctl enable failed"
+
+if [ -f "$PLIST" ]; then
+    log "loading engine daemon $LABEL"
+    if ! launchctl bootstrap system "$PLIST"; then
+        # "Bootstrap failed: 5: Input/output error" can occur right after a
+        # bootout; retry once after a short pause.
+        sleep 2
+        launchctl bootstrap system "$PLIST" || warn "launchctl bootstrap failed; see 'sudo launchctl print system/$LABEL'"
+    fi
+fi
+
+# --- Core Audio --------------------------------------------------------------
+
+# Restart coreaudiod so it loads the new HAL plug-in. launchd restarts it
+# immediately. (`launchctl kickstart` of coreaudiod is blocked since macOS
+# 14.4.)
+log "restarting coreaudiod"
+killall coreaudiod 2>/dev/null || warn "coreaudiod was not running"
+
+# --- Menu bar app ------------------------------------------------------------
+
+# Launch the app for the user at the console (not at the login window).
+CONSOLE_USER="$(stat -f %Su /dev/console 2>/dev/null || true)"
+if [ -d "$APP" ] && [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ "$CONSOLE_USER" != "loginwindow" ]; then
+    CONSOLE_UID="$(id -u "$CONSOLE_USER" 2>/dev/null || true)"
+    if [ -n "$CONSOLE_UID" ]; then
+        log "launching EtherAudio.app for $CONSOLE_USER"
+        launchctl asuser "$CONSOLE_UID" sudo -u "$CONSOLE_USER" open "$APP" 2>/dev/null \
+            || warn "could not launch $APP for $CONSOLE_USER"
+    fi
+fi
+
+log "done"
+exit 0

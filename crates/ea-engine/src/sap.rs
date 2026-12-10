@@ -1,0 +1,489 @@
+// This Source Code Form is subject to the terms of the Mozilla Public
+// License, v. 2.0. If a copy of the MPL was not distributed with this
+// file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+//! SAP announcements and stream discovery (SPEC 5).
+//!
+//! - [`Discovery`] is the table of discovered streams, keyed by origin IP
+//!   and SDP session id (so a changed stream, whose SAP message id hash
+//!   changes with its session version, replaces its old entry), with
+//!   deletion by (origin, msg id hash) and expiry after 120 s.
+//! - [`Announcer`] tracks what we announced and decides what to send.
+//! - [`run`] is the SAP thread: it listens on 239.255.255.255:9875 and
+//!   announces our transmit streams every 30 s, immediately on creation or
+//!   change, and sends deletions on removal and shutdown.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::net::{Ipv4Addr, SocketAddrV4};
+use std::os::fd::AsRawFd;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+
+use ea_core::sap::{self, SAP_EXPIRY_S, SAP_GROUP, SAP_INTERVAL_S, SAP_PORT, SAP_TTL};
+use ea_core::sdp::SdpStream;
+use serde::Serialize;
+use socket2::{SockAddr, Socket};
+
+use crate::net;
+
+const NS: u64 = 1_000_000_000;
+
+/// One discovered stream, as served by `/api/v1/discovered`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Discovered {
+    pub id: String,
+    pub stream: SdpStream,
+    pub msg_id_hash: u16,
+    pub sap_origin: Ipv4Addr,
+    pub local: bool,
+    pub last_seen_host_ns: u64,
+}
+
+/// JSON shape of a discovered stream (SPEC 7).
+#[derive(Clone, Debug, Serialize)]
+pub struct DiscoveredJson {
+    pub id: String,
+    pub name: String,
+    pub origin_ip: String,
+    pub dest: String,
+    pub port: u16,
+    pub channels: u16,
+    pub encoding: String,
+    pub sample_rate: u32,
+    pub ptime_ms: f64,
+    pub local: bool,
+    pub last_seen_s: f64,
+    pub sdp: String,
+}
+
+impl Discovered {
+    pub fn to_json(&self, now_host_ns: u64) -> DiscoveredJson {
+        let s = &self.stream;
+        DiscoveredJson {
+            id: self.id.clone(),
+            name: s.name.clone(),
+            origin_ip: s.origin_ip.to_string(),
+            dest: s.dest_ip.to_string(),
+            port: s.port,
+            channels: s.channels,
+            encoding: s.encoding.as_str().to_string(),
+            sample_rate: s.sample_rate,
+            ptime_ms: s.ptime_ms,
+            local: self.local,
+            last_seen_s: (now_host_ns.saturating_sub(self.last_seen_host_ns) / 100_000_000) as f64
+                / 10.0,
+            sdp: s.raw.clone(),
+        }
+    }
+}
+
+/// Discovery id for a stream: `{origin_ip}-{session_id}`.
+pub fn discovered_id(origin: Ipv4Addr, session_id: u64) -> String {
+    format!("{origin}-{session_id}")
+}
+
+/// The discovered-streams table.
+#[derive(Default)]
+pub struct Discovery {
+    inner: Mutex<DiscoveryInner>,
+}
+
+#[derive(Default)]
+struct DiscoveryInner {
+    entries: BTreeMap<String, Discovered>,
+    /// (origin ip, session id) of our own transmit streams.
+    local_keys: HashSet<(Ipv4Addr, u64)>,
+}
+
+impl Discovery {
+    fn lock(&self) -> std::sync::MutexGuard<'_, DiscoveryInner> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Handles one received SAP datagram. Returns false if it was not a
+    /// usable SDP announcement or deletion.
+    pub fn handle_datagram(&self, data: &[u8], now_host_ns: u64) -> bool {
+        let Ok(pkt) = sap::decode(data) else {
+            return false;
+        };
+        let Ok(text) = pkt.sdp() else { return false };
+        let mut inner = self.lock();
+        if pkt.deletion {
+            let parsed = SdpStream::parse(text).ok();
+            inner.entries.retain(|_, e| {
+                let by_hash = e.sap_origin == pkt.origin && e.msg_id_hash == pkt.msg_id_hash;
+                let by_session = parsed.as_ref().is_some_and(|p| {
+                    p.origin_ip == e.stream.origin_ip && p.session_id == e.stream.session_id
+                });
+                !(by_hash || by_session)
+            });
+            return true;
+        }
+        let Ok(mut stream) = SdpStream::parse(text) else {
+            return false;
+        };
+        if stream.raw.is_empty() {
+            stream.raw = text.to_string();
+        }
+        let local = inner
+            .local_keys
+            .contains(&(stream.origin_ip, stream.session_id));
+        let id = discovered_id(stream.origin_ip, stream.session_id);
+        inner.entries.insert(
+            id.clone(),
+            Discovered {
+                id,
+                stream,
+                msg_id_hash: pkt.msg_id_hash,
+                sap_origin: pkt.origin,
+                local,
+                last_seen_host_ns: now_host_ns,
+            },
+        );
+        true
+    }
+
+    /// Records one of our own announcements directly (so local streams are
+    /// listed even if multicast loopback does not deliver them).
+    pub fn insert_local(
+        &self,
+        sap_origin: Ipv4Addr,
+        stream: SdpStream,
+        msg_id_hash: u16,
+        now_host_ns: u64,
+    ) {
+        let mut inner = self.lock();
+        inner
+            .local_keys
+            .insert((stream.origin_ip, stream.session_id));
+        let id = discovered_id(stream.origin_ip, stream.session_id);
+        inner.entries.insert(
+            id.clone(),
+            Discovered {
+                id,
+                stream,
+                msg_id_hash,
+                sap_origin,
+                local: true,
+                last_seen_host_ns: now_host_ns,
+            },
+        );
+    }
+
+    /// Removes one of our own streams (after its deletion was sent).
+    pub fn remove_local(&self, origin: Ipv4Addr, session_id: u64) {
+        let mut inner = self.lock();
+        inner.local_keys.remove(&(origin, session_id));
+        inner.entries.remove(&discovered_id(origin, session_id));
+    }
+
+    /// Drops entries not refreshed for 120 s.
+    pub fn expire(&self, now_host_ns: u64) {
+        self.lock()
+            .entries
+            .retain(|_, e| now_host_ns.saturating_sub(e.last_seen_host_ns) <= SAP_EXPIRY_S * NS);
+    }
+
+    /// A snapshot of all entries.
+    pub fn list(&self) -> Vec<Discovered> {
+        self.lock().entries.values().cloned().collect()
+    }
+
+    /// One entry by id.
+    pub fn get(&self, id: &str) -> Option<Discovered> {
+        self.lock().entries.get(id).cloned()
+    }
+}
+
+/// One of our transmit streams to announce.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LocalAnnouncement {
+    pub stream_id: String,
+    pub sdp: SdpStream,
+}
+
+#[derive(Clone, Debug)]
+struct Announced {
+    sdp: SdpStream,
+    text: String,
+    hash: u16,
+    next_due_ns: u64,
+}
+
+/// A SAP packet to send.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SapSend {
+    pub deletion: bool,
+    pub bytes: Vec<u8>,
+}
+
+/// Decides SAP announcements and deletions (pure logic).
+pub struct Announcer {
+    origin: Ipv4Addr,
+    announced: HashMap<String, Announced>,
+}
+
+impl Announcer {
+    pub fn new(origin: Ipv4Addr) -> Announcer {
+        Announcer {
+            origin,
+            announced: HashMap::new(),
+        }
+    }
+
+    /// Compares the wanted set with what was announced. New or changed
+    /// streams are announced immediately (a changed stream first has its
+    /// old description deleted); removed streams get a deletion; others
+    /// are re-announced every 30 s. Local entries in `discovery` are kept
+    /// in sync.
+    pub fn poll(
+        &mut self,
+        wanted: &[LocalAnnouncement],
+        now_ns: u64,
+        discovery: &Discovery,
+    ) -> Vec<SapSend> {
+        let mut out = Vec::new();
+        let wanted_ids: HashSet<&str> = wanted.iter().map(|w| w.stream_id.as_str()).collect();
+        let removed: Vec<String> = self
+            .announced
+            .keys()
+            .filter(|k| !wanted_ids.contains(k.as_str()))
+            .cloned()
+            .collect();
+        for id in removed {
+            if let Some(a) = self.announced.remove(&id) {
+                out.push(self.deletion(&a));
+                discovery.remove_local(a.sdp.origin_ip, a.sdp.session_id);
+            }
+        }
+        for w in wanted {
+            let text = w.sdp.generate();
+            let changed = match self.announced.get(&w.stream_id) {
+                Some(a) if a.text == text => {
+                    if now_ns < a.next_due_ns {
+                        continue;
+                    }
+                    false
+                }
+                Some(_) => true,
+                None => false,
+            };
+            if changed {
+                let old = self.announced.remove(&w.stream_id).expect("present");
+                out.push(self.deletion(&old));
+                discovery.remove_local(old.sdp.origin_ip, old.sdp.session_id);
+            }
+            let hash = sap::msg_id_hash_for_sdp(&text);
+            out.push(SapSend {
+                deletion: false,
+                bytes: sap::encode(false, hash, self.origin, &text),
+            });
+            let mut stream = w.sdp.clone();
+            stream.raw = text.clone();
+            discovery.insert_local(self.origin, stream.clone(), hash, now_ns);
+            self.announced.insert(
+                w.stream_id.clone(),
+                Announced {
+                    sdp: stream,
+                    text,
+                    hash,
+                    next_due_ns: now_ns + SAP_INTERVAL_S * NS,
+                },
+            );
+        }
+        out
+    }
+
+    /// Deletions for everything announced (clean shutdown).
+    pub fn delete_all(&mut self, discovery: &Discovery) -> Vec<SapSend> {
+        let all: Vec<Announced> = self.announced.drain().map(|(_, a)| a).collect();
+        all.iter()
+            .map(|a| {
+                discovery.remove_local(a.sdp.origin_ip, a.sdp.session_id);
+                self.deletion(a)
+            })
+            .collect()
+    }
+
+    fn deletion(&self, a: &Announced) -> SapSend {
+        SapSend {
+            deletion: true,
+            bytes: sap::encode(true, a.hash, self.origin, &a.text),
+        }
+    }
+}
+
+/// Opens the SAP socket on the interface.
+pub fn open_socket(iface_ip: Ipv4Addr) -> std::io::Result<Socket> {
+    net::multicast_socket(SAP_PORT, SAP_GROUP, iface_ip, SAP_TTL, None)
+}
+
+/// The SAP thread. `wanted` returns the current local announcements;
+/// `dirty` requests an immediate re-check.
+pub fn run(
+    socket: Option<Socket>,
+    origin: Ipv4Addr,
+    discovery: &Discovery,
+    wanted: &dyn Fn() -> Vec<LocalAnnouncement>,
+    dirty: &AtomicBool,
+    shutdown: &AtomicBool,
+) {
+    let dest = SockAddr::from(SocketAddrV4::new(SAP_GROUP, SAP_PORT));
+    let send = |s: &SapSend| {
+        if let Some(sock) = &socket {
+            if let Err(e) = sock.send_to(&s.bytes, &dest) {
+                log::debug!("sap: send failed: {e}");
+            }
+        }
+    };
+    let mut ann = Announcer::new(origin);
+    let mut buf = vec![0u8; 65_536];
+    let mut next_check = 0u64;
+    while !shutdown.load(Ordering::Relaxed) {
+        let now = ea_core::hostclock::host_ns();
+        if dirty.swap(false, Ordering::AcqRel) || now >= next_check {
+            for s in ann.poll(&wanted(), now, discovery) {
+                send(&s);
+            }
+            discovery.expire(now);
+            next_check = now + NS;
+        }
+        match &socket {
+            Some(sock) => {
+                let mut pfd = libc::pollfd {
+                    fd: sock.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                // SAFETY: one initialised pollfd.
+                let n = unsafe { libc::poll(&mut pfd, 1, 100) };
+                if n > 0 {
+                    while let Ok(info) = net::recv_with_info(sock.as_raw_fd(), &mut buf) {
+                        discovery.handle_datagram(&buf[..info.len], ea_core::hostclock::host_ns());
+                    }
+                }
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(100)),
+        }
+    }
+    let deletions = ann.delete_all(discovery);
+    for _ in 0..2 {
+        for s in &deletions {
+            send(s);
+        }
+    }
+    if !deletions.is_empty() {
+        log::info!("sap: sent {} deletion(s)", deletions.len());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stream(name: &str, sid: u64, ver: u64, origin: [u8; 4]) -> SdpStream {
+        SdpStream::aes67_tx(
+            name,
+            Ipv4Addr::from(origin),
+            sid,
+            ver,
+            Ipv4Addr::new(239, 69, 1, 1),
+            5004,
+            8,
+            [0, 1, 2, 0xff, 0xfe, 3, 4, 5],
+            0,
+        )
+    }
+
+    fn la(id: &str, s: SdpStream) -> LocalAnnouncement {
+        LocalAnnouncement {
+            stream_id: id.into(),
+            sdp: s,
+        }
+    }
+
+    #[test]
+    fn announce_schedule_change_and_removal() {
+        let d = Discovery::default();
+        let origin = Ipv4Addr::new(10, 0, 0, 5);
+        let mut a = Announcer::new(origin);
+        let s1 = stream("A", 11, 1, [10, 0, 0, 5]);
+        let out = a.poll(&[la("tx-1", s1.clone())], 0, &d);
+        assert_eq!(out.len(), 1);
+        assert!(!out[0].deletion);
+        let p = sap::decode(&out[0].bytes).unwrap();
+        assert_eq!(p.origin, origin);
+        assert!(p.sdp().unwrap().contains("s=A"));
+        assert_eq!(d.list().len(), 1);
+        assert!(d.list()[0].local);
+        // Nothing until 30 s later.
+        assert!(a.poll(&[la("tx-1", s1.clone())], 29 * NS, &d).is_empty());
+        assert_eq!(a.poll(&[la("tx-1", s1.clone())], 30 * NS, &d).len(), 1);
+        // Change: deletion of the old, announcement of the new.
+        let s2 = stream("A2", 11, 2, [10, 0, 0, 5]);
+        let out = a.poll(&[la("tx-1", s2.clone())], 31 * NS, &d);
+        assert_eq!(out.len(), 2);
+        assert!(out[0].deletion && !out[1].deletion);
+        assert_eq!(d.list().len(), 1);
+        assert_eq!(d.list()[0].stream.name, "A2");
+        // Removal.
+        let out = a.poll(&[], 32 * NS, &d);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].deletion);
+        assert!(d.list().is_empty());
+        // Shutdown deletes everything still announced.
+        a.poll(&[la("x", s1)], 40 * NS, &d);
+        let dels = a.delete_all(&d);
+        assert_eq!(dels.len(), 1);
+        assert!(sap::decode(&dels[0].bytes).unwrap().deletion);
+    }
+
+    #[test]
+    fn discovery_table_lifecycle() {
+        let d = Discovery::default();
+        let s = stream("Remote", 77, 1, [192, 168, 1, 9]);
+        let text = s.generate();
+        let hash = sap::msg_id_hash_for_sdp(&text);
+        let pkt = sap::encode(false, hash, Ipv4Addr::new(192, 168, 1, 9), &text);
+        assert!(d.handle_datagram(&pkt, 5 * NS));
+        let l = d.list();
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0].id, "192.168.1.9-77");
+        assert!(!l[0].local);
+        let j = l[0].to_json(7 * NS);
+        assert_eq!(j.channels, 8);
+        assert_eq!(j.encoding, "L24");
+        assert_eq!(j.last_seen_s, 2.0);
+        assert_eq!(j.dest, "239.69.1.1");
+        assert!(j.sdp.contains("a=rtpmap:98 L24/48000/8"));
+        // A new version replaces the old entry (same origin + session id).
+        let s2 = stream("Remote v2", 77, 2, [192, 168, 1, 9]);
+        let t2 = s2.generate();
+        let pkt2 = sap::encode(
+            false,
+            sap::msg_id_hash_for_sdp(&t2),
+            Ipv4Addr::new(192, 168, 1, 9),
+            &t2,
+        );
+        assert!(d.handle_datagram(&pkt2, 6 * NS));
+        assert_eq!(d.list().len(), 1);
+        assert_eq!(d.get("192.168.1.9-77").unwrap().stream.name, "Remote v2");
+        // Expiry after 120 s.
+        d.expire(6 * NS + SAP_EXPIRY_S * NS);
+        assert_eq!(d.list().len(), 1);
+        d.expire(6 * NS + SAP_EXPIRY_S * NS + 1);
+        assert!(d.list().is_empty());
+        // Deletion by hash.
+        assert!(d.handle_datagram(&pkt2, 300 * NS));
+        let del = sap::encode(
+            true,
+            sap::msg_id_hash_for_sdp(&t2),
+            Ipv4Addr::new(192, 168, 1, 9),
+            &t2,
+        );
+        assert!(d.handle_datagram(&del, 301 * NS));
+        assert!(d.list().is_empty());
+        // Garbage is rejected.
+        assert!(!d.handle_datagram(b"\x00\x01", 1));
+    }
+}
