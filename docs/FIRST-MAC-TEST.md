@@ -10,7 +10,7 @@ Work top to bottom. Each stage depends on the one before it. If a step fails,
 stop, save what the "If it fails" line asks for, and send it back. Do not
 skip ahead: a failure in stage 3 makes every later result meaningless.
 
-Plan about 2 hours for stages 1 to 6 and another hour for stage 7 (Dante).
+Plan about 3 hours for stages 1 to 6b and another hour for stage 7 (Dante).
 
 What has been tested so far, and what has not:
 
@@ -225,7 +225,42 @@ This sends audio out of the driver, over the network stack, and back in.
       `underruns`.
 - [ ] Set the Mac's output back to the speakers when done.
 
-## 7. With the Dante network (about 1 hour)
+## 6b. Daily-use checks on macOS (about 45 minutes)
+
+These matter more than Dante right now. Keep the stage 6 loop running (music
+into EtherAudio, `Test` stream received back on inputs 9 to 16) and watch the
+routing window meters after each step. Pass for every step: audio comes back
+by itself within about 10 seconds, with no reinstall, no restart of
+EtherAudio and no reselecting the device in any app.
+
+- [ ] Your production app: choose EtherAudio as its output and input. Note
+      the sample rate and buffer size it uses. Pass: it opens the device with
+      no error, plays out on channels 1 and 2, and records inputs 9 and 10
+      cleanly. EtherAudio runs at 48 kHz only; if the app runs at another
+      rate, Core Audio converts it, and we want to know that.
+- [ ] Sleep the Mac (Apple menu > Sleep), wait 1 minute, wake it.
+- [ ] Unplug the network cable for 10 seconds, plug it back in.
+- [ ] Restart the engine:
+
+  ```bash
+  sudo launchctl kickstart -k system/church.thebarn.etheraudio.engine
+  ```
+
+- [ ] Restart Core Audio (audio in all apps cuts out for a moment):
+
+  ```bash
+  sudo killall coreaudiod
+  ```
+
+- [ ] Quit and reopen your production app.
+- [ ] Restart the Mac. After login, without touching anything: EtherAudio is
+      in Audio MIDI Setup, the menu bar icon is back, and `etheraudio status`
+      shows the engine running and the TX stream still configured.
+
+For any step that fails, write down which step, what you heard, and how long
+until it recovered (or that it never did), then run the section 9 commands.
+
+## 7. With the Dante network (about 1 hour, after 6b passes)
 
 Do this on the Ethernet adapter, not Wi-Fi.
 
