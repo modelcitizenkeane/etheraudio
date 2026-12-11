@@ -23,6 +23,10 @@ commands:
   tx rm ID
   rx add (--discovered ID | --sdp-file F) --first-channel C [--name N]
   rx rm ID
+  interface                                configured and current network interface, and
+                                           the available ones
+  interface set NAME | interface auto      choose the network interface (the engine
+                                           restarts to use it)
   shm tone [--channel 1] [--freq 1000] [--level -12] [--duration S]
                                            fake driver: sine into the play ring
   shm meter [--duration S] [--interval-ms MS]
@@ -221,6 +225,20 @@ fn run(g: &Global) -> Result<(), String> {
             println!("removed {id}");
             Ok(())
         }
+        ["interface"] => {
+            let c = client();
+            let cfg = c.get("config")?;
+            let st = c.get("status")?;
+            let list = c.get("interfaces")?;
+            if g.json {
+                println!("{}", pretty(&list));
+            } else {
+                print!("{}", format_interfaces(&cfg, &st, &list));
+            }
+            Ok(())
+        }
+        ["interface", "set", name] => set_interface(&client(), name),
+        ["interface", "auto"] => set_interface(&client(), ""),
         ["shm", "tone", ..] => {
             let o = Opts::parse(&g.rest[2..], &["channel", "freq", "level", "duration"])?;
             let opts = shmtool::ToneOpts {
@@ -239,6 +257,77 @@ fn run(g: &Global) -> Result<(), String> {
         }
         _ => Err(format!("unknown command {:?}\n\n{USAGE}", g.rest.join(" "))),
     }
+}
+
+/// Changes the configured interface (read-modify-write of the config; the
+/// engine validates the name and restarts itself to use it, SPEC 7).
+fn set_interface(client: &Client, name: &str) -> Result<(), String> {
+    let cfg = client.get("config")?;
+    let new = with_interface(cfg, name)?;
+    client.request("PUT", "config", Some(&new))?;
+    if name.is_empty() {
+        println!("network interface: automatic selection");
+    } else {
+        println!("network interface: {name}");
+    }
+    println!("the engine restarts within a few seconds if this selects another interface");
+    Ok(())
+}
+
+/// The config with `interface` replaced.
+fn with_interface(mut cfg: Value, name: &str) -> Result<Value, String> {
+    let obj = cfg
+        .as_object_mut()
+        .ok_or("unexpected config from the engine")?;
+    obj.insert("interface".into(), json!(name));
+    Ok(cfg)
+}
+
+/// Human-readable `interface` output.
+fn format_interfaces(cfg: &Value, status: &Value, list: &Value) -> String {
+    let configured = match cfg["interface"].as_str() {
+        Some("") | None => "automatic".to_string(),
+        Some(n) => client::printable(n),
+    };
+    let mut out = format!(
+        "configured: {configured}\nin use:     {} ({})\n",
+        s(&status["interface"]),
+        s(&status["ip"])
+    );
+    if let Some(e) = status["interface_error"].as_str() {
+        out += &format!("problem:    {}\n", client::printable(e));
+    }
+    out += "available:\n";
+    match list.as_array() {
+        Some(a) if !a.is_empty() => {
+            for i in a {
+                let mut notes = Vec::new();
+                if i["selected"].as_bool().unwrap_or(false) {
+                    notes.push("in use");
+                }
+                if i["wireless"].as_bool().unwrap_or(false) {
+                    notes.push("Wi-Fi");
+                }
+                if i["loopback"].as_bool().unwrap_or(false) {
+                    notes.push("loopback");
+                }
+                if !i["up"].as_bool().unwrap_or(true) {
+                    notes.push("down");
+                }
+                if !i["multicast"].as_bool().unwrap_or(true) {
+                    notes.push("no multicast");
+                }
+                let notes = if notes.is_empty() {
+                    String::new()
+                } else {
+                    format!("  ({})", notes.join(", "))
+                };
+                out += &format!("  {:<10} {}{notes}\n", s(&i["name"]), s(&i["ip"]));
+            }
+        }
+        _ => out += "  (none)\n",
+    }
+    out
 }
 
 /// Percent-encodes a stream id for a URL path segment.
@@ -264,15 +353,18 @@ fn print_created(kind: &str, v: &Value, json_out: bool) {
     } else {
         println!(
             "created {kind} stream {} \"{}\"",
-            v["id"].as_str().unwrap_or("?"),
-            v["name"].as_str().unwrap_or("")
+            client::printable(v["id"].as_str().unwrap_or("?")),
+            client::printable(v["name"].as_str().unwrap_or(""))
         );
     }
 }
 
+/// A server-supplied value for human-readable output; strings are made
+/// safe for the terminal ([`client::printable`]): names come from the
+/// network (SAP) and may hold escape sequences.
 fn s(v: &Value) -> String {
     match v {
-        Value::String(s) => s.clone(),
+        Value::String(s) => client::printable(s),
         Value::Null => "-".into(),
         other => other.to_string(),
     }
@@ -315,6 +407,9 @@ fn format_status(v: &Value) -> String {
         s(&v["uptime_s"])
     );
     out += &format!("Engine:  {state}\n");
+    if let Some(m) = v["interface_error"].as_str() {
+        out += &format!("Network: {}\n", client::printable(m));
+    }
     out += &format!(
         "Clock:   role {}, mode {}, locked {}, GM {}, offset {} ns, path delay {} ns, epoch {}\n",
         s(&c["role"]),
@@ -349,6 +444,11 @@ fn format_status(v: &Value) -> String {
                     s(&t["packets"]),
                     s(&t["underruns"])
                 );
+                for key in ["error", "warning"] {
+                    if let Some(m) = t[key].as_str() {
+                        out += &format!("           {key}: {}\n", client::printable(m));
+                    }
+                }
             }
         }
         _ => out += "  (none)\n",
@@ -371,6 +471,9 @@ fn format_status(v: &Value) -> String {
                     s(&r["early"]),
                     s(&r["malformed"])
                 );
+                if let Some(m) = r["error"].as_str() {
+                    out += &format!("           error: {}\n", client::printable(m));
+                }
             }
         }
         _ => out += "  (none)\n",
@@ -448,6 +551,35 @@ mod tests {
     }
 
     #[test]
+    fn interface_command() {
+        let cfg = json!({"version": 1, "interface": "", "tx_streams": []});
+        let st = json!({"interface": "en0", "ip": "192.168.1.50", "interface_error": null});
+        let list = json!([
+            {"name": "lo0", "ip": "127.0.0.1", "up": true, "loopback": true, "multicast": true,
+             "wireless": false, "selected": false},
+            {"name": "en0", "ip": "192.168.1.50", "up": true, "loopback": false, "multicast": true,
+             "wireless": true, "selected": true},
+            {"name": "en7", "ip": "169.254.3.4", "up": true, "loopback": false, "multicast": true,
+             "wireless": false, "selected": false},
+        ]);
+        let out = format_interfaces(&cfg, &st, &list);
+        assert!(out.contains("configured: automatic"), "{out}");
+        assert!(out.contains("in use:     en0 (192.168.1.50)"), "{out}");
+        assert!(
+            out.contains("en0        192.168.1.50  (in use, Wi-Fi)"),
+            "{out}"
+        );
+        assert!(out.contains("en7        169.254.3.4\n"), "{out}");
+        let new = with_interface(cfg.clone(), "en7").unwrap();
+        assert_eq!(new["interface"], "en7");
+        assert_eq!(new["version"], 1, "other fields are kept");
+        assert_eq!(with_interface(new, "").unwrap()["interface"], "");
+        assert!(with_interface(json!([]), "en7").is_err());
+        let p = parse_global(words(&["interface", "set", "en7"])).unwrap();
+        assert_eq!(p.rest, words(&["interface", "set", "en7"]));
+    }
+
+    #[test]
     fn id_encoding() {
         assert_eq!(encode_id("tx-1"), "tx-1");
         assert_eq!(encode_id("a b/c"), "a%20b%2Fc");
@@ -471,6 +603,31 @@ mod tests {
         assert!(s.contains("ch 1-8"));
         assert!(s.contains("239.69.2.1:5004"));
         assert!(s.contains("RX streams:\n  (none)"));
+        assert!(!s.contains("warning:") && !s.contains("error:"));
+        // R3-NET-2: a destination conflict with another sender is shown
+        // (escape sequences in the remote name are neutralised).
+        let mut w = v.clone();
+        w["tx"][0]["warning"] =
+            json!("10.0.0.9 also sends \"Desk\u{1b}[2J\" to 239.69.2.1:5004; set another dest");
+        w["tx"][0]["error"] = json!("tx-1: cannot create transmit socket: x");
+        let s = format_status(&w);
+        assert!(
+            s.contains("warning: 10.0.0.9 also sends \"Desk?[2J\""),
+            "{s}"
+        );
+        assert!(
+            s.contains("error: tx-1: cannot create transmit socket"),
+            "{s}"
+        );
+        // R3-NET-1: interface and RX errors are shown too.
+        let mut e = v.clone();
+        e["interface_error"] = json!("interface en7 not found; using en0");
+        e["rx"] = json!([{"id": "rx-1", "name": "Stage", "enabled": true, "first_channel": 1,
+            "channels": 2, "source": "10.0.0.9", "receiving": false, "packets": 0, "lost": 0,
+            "late": 0, "early": 0, "malformed": 0, "error": "rx-1: port 5004 busy\u{1b}[2J"}]);
+        let s = format_status(&e);
+        assert!(s.contains("Network: interface en7 not found"), "{s}");
+        assert!(s.contains("error: rx-1: port 5004 busy?[2J"), "{s}");
         assert_eq!(format_streams(&json!([])), "no streams discovered\n");
         let d = format_streams(
             &json!([{"id": "1.2.3.4-5", "name": "X", "dest": "239.1.1.1", "port": 5004,
@@ -479,5 +636,35 @@ mod tests {
         );
         assert!(d.contains("(local)"));
         assert!(d.contains("239.1.1.1:5004"));
+    }
+
+    /// F3: a SAP name from any LAN host must not reach the terminal as
+    /// escape sequences (OSC 52 clipboard write, cursor movement).
+    #[test]
+    fn network_strings_cannot_inject_terminal_escapes() {
+        let evil = "Choir\u{1b}]52;c;ZWNobyBoaQ==\u{7}\u{1b}[2K\u{1b}[1AStage L/R\u{9b}2J";
+        let has_controls = |out: &str| out.chars().any(|c| c.is_control() && c != '\n');
+        // As the engine serves it (JSON escapes) and the CLI decodes it.
+        let wire = serde_json::to_string(&json!([{"id": "1.2.3.4-5", "name": evil,
+            "dest": "239.1.1.1", "port": 5004, "channels": 2, "encoding": "L24",
+            "sample_rate": 48000, "ptime_ms": 1.0, "origin_ip": "1.2.3.4", "local": false,
+            "last_seen_s": 3.0}]))
+        .unwrap();
+        let v: Value = serde_json::from_str(&wire).unwrap();
+        let d = format_streams(&v);
+        assert!(!has_controls(&d), "{d:?}");
+        assert!(
+            d.contains("\"Choir?]52;c;ZWNobyBoaQ==??[2K?[1AStage L/R?2J\""),
+            "{d:?}"
+        );
+        let st = json!({
+            "interface": "en0", "ip": "10.0.0.2", "clock": {}, "driver": {},
+            "tx": [], "rx": [{"id": "rx-1", "name": evil, "source": evil}],
+            "interface_error": evil,
+        });
+        assert!(!has_controls(&format_status(&st)));
+        let cfg = json!({"interface": evil});
+        let out = format_interfaces(&cfg, &st, &json!([{"name": evil, "ip": "1.2.3.4"}]));
+        assert!(!has_controls(&out), "{out:?}");
     }
 }

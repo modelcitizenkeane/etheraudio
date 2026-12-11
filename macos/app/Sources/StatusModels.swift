@@ -124,6 +124,10 @@ struct EngineStatus: Codable, Equatable {
     var version: String
     var hostname: String
     var interface: String
+    /// Why the engine is not using the configured interface (loopback
+    /// fallback, configured interface missing or not yet in use); nil when
+    /// fine or when an older engine does not send it (SPEC section 7).
+    var interfaceError: String?
     var ip: String
     var engineState: EngineState
     var sampleRate: Int
@@ -139,6 +143,7 @@ struct EngineStatus: Codable, Equatable {
         case version
         case hostname
         case interface
+        case interfaceError = "interface_error"
         case ip
         case engineState = "engine_state"
         case sampleRate = "sample_rate"
@@ -154,10 +159,11 @@ struct EngineStatus: Codable, Equatable {
     init(version: String, hostname: String, interface: String, ip: String,
          engineState: EngineState, sampleRate: Int, channelsPlay: Int, channelsRec: Int,
          uptimeS: Double, clock: ClockStatus, driver: DriverStatus,
-         tx: [TxStreamStatus], rx: [RxStreamStatus]) {
+         tx: [TxStreamStatus], rx: [RxStreamStatus], interfaceError: String? = nil) {
         self.version = version
         self.hostname = hostname
         self.interface = interface
+        self.interfaceError = interfaceError
         self.ip = ip
         self.engineState = engineState
         self.sampleRate = sampleRate
@@ -175,6 +181,7 @@ struct EngineStatus: Codable, Equatable {
         version = c.lenient(String.self, .version, "")
         hostname = c.lenient(String.self, .hostname, "")
         interface = c.lenient(String.self, .interface, "")
+        interfaceError = c.lenientOptional(String.self, .interfaceError)
         ip = c.lenient(String.self, .ip, "")
         engineState = c.lenient(EngineState.self, .engineState, .other("unknown"))
         sampleRate = c.integer(.sampleRate)
@@ -255,6 +262,9 @@ struct TxStreamStatus: Codable, Equatable {
     var id: String = ""
     var name: String = ""
     var enabled: Bool = false
+    /// Why the stream is configured but not running (its socket could not
+    /// be created, SPEC section 7); nil when fine or from older engines.
+    var error: String?
     var dest: String = ""
     var port: Int = 0
     var channels: Int = 0
@@ -264,7 +274,7 @@ struct TxStreamStatus: Codable, Equatable {
     var underruns: UInt64 = 0
 
     enum CodingKeys: String, CodingKey {
-        case id, name, enabled, dest, port, channels
+        case id, name, enabled, error, dest, port, channels
         case firstChannel = "first_channel"
         case packets, bytes, underruns
     }
@@ -276,6 +286,7 @@ struct TxStreamStatus: Codable, Equatable {
         id = c.lenient(String.self, .id, "")
         name = c.lenient(String.self, .name, "")
         enabled = c.lenient(Bool.self, .enabled, false)
+        error = c.lenientOptional(String.self, .error)
         dest = c.lenient(String.self, .dest, "")
         port = c.integer(.port)
         channels = c.integer(.channels)
@@ -291,6 +302,8 @@ struct RxStreamStatus: Codable, Equatable {
     var id: String = ""
     var name: String = ""
     var enabled: Bool = false
+    /// Why the stream is configured but not running (SPEC section 7).
+    var error: String?
     var firstChannel: Int = 0
     var channels: Int = 0
     var source: String = ""
@@ -302,7 +315,7 @@ struct RxStreamStatus: Codable, Equatable {
     var receiving: Bool = false
 
     enum CodingKeys: String, CodingKey {
-        case id, name, enabled
+        case id, name, enabled, error
         case firstChannel = "first_channel"
         case channels, source, packets, lost, late, early, malformed, receiving
     }
@@ -314,6 +327,7 @@ struct RxStreamStatus: Codable, Equatable {
         id = c.lenient(String.self, .id, "")
         name = c.lenient(String.self, .name, "")
         enabled = c.lenient(Bool.self, .enabled, false)
+        error = c.lenientOptional(String.self, .error)
         firstChannel = c.integer(.firstChannel)
         channels = c.integer(.channels)
         source = c.lenient(String.self, .source, "")

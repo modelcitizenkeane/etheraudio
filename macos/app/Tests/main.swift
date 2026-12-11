@@ -364,6 +364,83 @@ test("present stopped engine is degraded and omits uptime") {
     checkEqual(p.lines.count, 4)
 }
 
+// MARK: - Engine-reported problems (interface_error, stream error)
+
+test("decodes interface_error and per-stream error; older engines decode to nil") {
+    let s0 = try decode(fullStatusJSON)
+    checkEqual(s0.interfaceError, nil)
+    checkEqual(s0.tx[0].error, nil)
+    checkEqual(s0.rx[0].error, nil)
+    let json = """
+    {"engine_state": 1, "interface_error": "no usable network interface; using loopback lo0",
+     "tx": [{"id": "t", "name": "Mains", "enabled": true, "error": "bind: Address already in use"},
+            {"id": "u", "name": "B", "enabled": true, "error": null}],
+     "rx": [{"id": "r", "name": "Stage", "enabled": true, "error": "join: No such device"},
+            {"id": "q", "name": "Odd", "enabled": true, "error": 42}]}
+    """
+    let s = try decode(json)
+    checkEqual(s.interfaceError, "no usable network interface; using loopback lo0")
+    checkEqual(s.tx[0].error, "bind: Address already in use")
+    checkEqual(s.tx[1].error, nil)
+    checkEqual(s.rx[0].error, "join: No such device")
+    checkEqual(s.rx[1].error, nil, "mistyped error falls back to nil")
+    let again = try JSONDecoder().decode(EngineStatus.self, from: JSONEncoder().encode(s))
+    checkEqual(again, s)
+    let object = try JSONSerialization.jsonObject(with: JSONEncoder().encode(s)) as? [String: Any] ?? [:]
+    check(object["interface_error"] as? String != nil, "interface_error encoded under its SPEC name")
+}
+
+test("present interface_error: degraded with a network problem line") {
+    var s = try decode(fullStatusJSON)
+    s.interfaceError = "network interface \"en7\" not found; using automatic selection"
+    let p = StatusPresenter.present(.online(s, at: Date()))
+    checkEqual(p.health, .degraded)
+    checkEqual(p.symbolName, StatusPresenter.warningSymbol)
+    checkEqual(p.tooltip, "EtherAudio: needs attention")
+    checkEqual(p.lines[3], "Network: en0 · 192.168.1.20")
+    checkEqual(p.lines[4], "Network problem: network interface \"en7\" not found; using automatic selection")
+    checkEqual(p.lines[5], "Streams: 1 of 1 sending · 2 of 2 receiving (1 silent)")
+    // An empty or whitespace-only message is not a problem.
+    s.interfaceError = "  "
+    checkEqual(StatusPresenter.present(.online(s, at: Date())).health, .ok)
+}
+
+test("present stream errors: degraded, one line per failed stream") {
+    var s = try decode(fullStatusJSON)
+    s.tx[0].error = "bind 0.0.0.0:5004: Address already in use"
+    s.rx[1].error = "join 239.69.2.9 on en0:\nNo such device"
+    let p = StatusPresenter.present(.online(s, at: Date()))
+    checkEqual(p.health, .degraded)
+    checkEqual(p.symbolName, StatusPresenter.warningSymbol)
+    checkEqual(p.lines, [
+        "Engine: running · v0.0.1 · up 1h 02m",
+        "Clock: PTP locked · GM 00-1D-C1-FF-FE-12-34-56 · offset -1.2 µs",
+        "Driver: running",
+        "Network: en0 · 192.168.1.20",
+        "Streams: 0 of 1 sending · 2 of 2 receiving (1 silent)",
+        "Send stream \"studio-mac 1-8\": bind 0.0.0.0:5004: Address already in use",
+        "Receive stream \"Spare\": join 239.69.2.9 on en0: No such device",
+    ])
+}
+
+test("present many stream errors: bounded lines") {
+    var s = try decode(fullStatusJSON)
+    s.tx = (1...5).map { i in
+        var t = TxStreamStatus()
+        t.name = "T\(i)"
+        t.enabled = true
+        t.error = String(repeating: "x", count: 500)
+        return t
+    }
+    let p = StatusPresenter.present(.online(s, at: Date()))
+    checkEqual(p.health, .degraded)
+    let errorLines = Array(p.lines.dropFirst(5))
+    checkEqual(errorLines.count, StatusPresenter.maxStreamErrorLines)
+    checkEqual(errorLines.last, "3 more streams failed to start")
+    check(errorLines[0].hasSuffix("…"), "long message is truncated")
+    check(errorLines[0].count <= StatusPresenter.maxProblemLength + 20, "line length bounded")
+}
+
 test("present offline shows warning and outage duration") {
     let since = Date(timeIntervalSince1970: 1_000)
     let p1 = StatusPresenter.present(.offline(reason: "Engine is not running (connection refused)", since: since),

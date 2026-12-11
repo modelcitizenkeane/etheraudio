@@ -14,7 +14,8 @@
 //! Everything else, and everything while `driver_state != 1`, is silence.
 //! After copying a packet's frames the window is re-checked
 //! ([`ShmHeader::play_window_intact`]); if the driver started a new play
-//! timeline meanwhile the packet is sent silent.
+//! timeline meanwhile, or wrote so far ahead that the copied ring slots may
+//! hold a later lap, the packet is sent silent.
 //!
 //! The engine never writes the play ring: the driver is its only writer,
 //! so the engine cannot erase frames the driver wrote for later.
@@ -59,11 +60,12 @@ pub struct PlaySource<'a> {
 }
 
 impl PlaySource<'_> {
-    /// True if frames copied out of `window` may be sent (SPEC 3.1).
+    /// True if frames `[copied_lo, ..)` copied out of `window` may be sent
+    /// (SPEC 3.1: same timeline, and not lapped by its later frames).
     #[inline]
-    fn intact(&self) -> bool {
+    fn intact(&self, copied_lo: u64) -> bool {
         self.header
-            .is_none_or(|h| h.play_window_intact(&self.window))
+            .is_none_or(|h| h.play_window_intact(&self.window, copied_lo))
     }
 }
 
@@ -101,9 +103,10 @@ pub fn build_tx_packet(
                 ch,
                 &mut payload[off..],
             );
-            if !play.intact() {
-                // A new play timeline began while we copied: the frames
-                // may be its audio for other media times.
+            if !play.intact(lo) {
+                // A new play timeline began while we copied, or the
+                // current one lapped the copied slots: the frames may be
+                // audio for other media times.
                 payload.fill(0);
                 copied = 0;
             }
@@ -416,6 +419,50 @@ mod tests {
         assert_silent(&sent_peaks(&shm, 3, t - 960, resume), "gap");
         let after = sent_peaks(&shm, 3, resume, resume + 512);
         assert!(after.iter().all(|&(_, p)| (p - 0.25).abs() < 1e-6));
+    }
+
+    #[test]
+    fn stalled_copy_never_sends_a_later_lap() {
+        // RT-LAP-1: 4096-frame HAL buffers, the driver has written up to
+        // M + 8192 when the tx wake reads its window at M. The tx thread is
+        // then preempted while the driver completes two more SPEC-compliant
+        // cycles (write, publish, write, publish) on the same timeline:
+        // the slot of S now holds media S + 16384. The packet must be sent
+        // silent, not with audio from ~340 ms later.
+        let shm = TestShm::new();
+        let h = shm.view.header();
+        h.driver_state.store(DRIVER_STATE_IO_RUNNING, Release);
+        let n = 4096u64;
+        let m = 10_000_000u64;
+        let mut p = m - 20_000;
+        h.begin_play_timeline(p, 2);
+        while p < m + 2 * n {
+            drv_write(&shm, p, n, 0.5);
+            p += n;
+        }
+        let ring = shm.view.play_ring();
+        let src = PlaySource {
+            ring: &ring,
+            window: h.play_window(2),
+            header: Some(h),
+        };
+        let e = entry(0, 8, 9);
+        let mut buf = [0u8; TX_BUF_LEN];
+        let s = m - 48;
+        // Without a stall the packet carries the audio.
+        let (len, underrun) = build_tx_packet(&e, &src, s, 1, &mut buf);
+        assert!((peak_of_packet(&buf, len, 8) - 0.5).abs() < 1e-6);
+        assert!(!underrun);
+        // The tx thread stalls with this window while the driver completes
+        // two more cycles.
+        for _ in 0..2 {
+            drv_write(&shm, p, n, 0.25);
+            p += n;
+        }
+        assert_eq!(ring.read_sample(s, 0), 0.25, "slot of S was lapped");
+        let (len, underrun) = build_tx_packet(&e, &src, s, 1, &mut buf);
+        assert_eq!(peak_of_packet(&buf, len, 8), 0.0, "later lap sent as audio");
+        assert!(underrun);
     }
 
     #[test]

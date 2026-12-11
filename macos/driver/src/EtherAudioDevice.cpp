@@ -89,7 +89,7 @@ OSStatus EtherAudioDevice::StartIOImpl(UInt32 clientID, UInt32 startCount)
         // timeline (Reset() already makes the next Update() bump the
         // generation; this makes it explicit). Device::StartIO holds
         // ioMutex_, so no IO cycle runs concurrently.
-        playMapping_ = nullptr;
+        player_.Reset();
         const uint64_t now = clock_.NowNs();
         deviceClock_.Update(now, ObserveEngine(now));
         EA_LOG("device: IO started (%{public}s, origin %llu)",
@@ -177,27 +177,27 @@ void EtherAudioDevice::OnWriteMixedOutput(const std::shared_ptr<aspl::Stream>& /
 {
     const uint64_t now = clock_.NowNs();
     const Mapping* m = IoMapping(now);
-    uint64_t media = 0;
-    if (!m || !DeviceToMedia(deviceClock_.Origin(), timestamp, &media)) {
+    if (!m) {
         return; // engine absent: discard output (SPEC 3.2)
     }
     // SPEC 3.1: write frames for device time T at media time T + origin and
-    // publish play_written_until = max(...) (release). The first write of a
-    // new device timeline (StartIO, new origin after a clock step, new
+    // publish play_written_until = max(...) (release, then a release fence:
+    // PublishPlayWrittenUntil, needed by the engine lap check on arm64).
+    // The first write of a new device timeline (StartIO, new origin after a clock step, new
     // mapping) begins a new play timeline tagged with the clock epoch, which
     // takes every older frame out of the engine's window without touching
-    // the ring; so do gaps WritePlayback cannot fill cheaply. No large
+    // the ring; so do gaps WritePlayback cannot fill cheaply. A write whose
+    // media time is far from the engine's M(now) (a cycle still timed on
+    // the previous device timeline) is dropped instead of starting a play
+    // timeline in the far past or future (PlaybackWriter::Write). No large
     // memset happens here.
-    const bool newTimeline =
-        playGeneration_ != deviceClock_.Generation() || playMapping_ != m;
-    playGeneration_ = deviceClock_.Generation();
-    playMapping_ = m;
-    WritePlayback(m->base,
-        media,
+    player_.Write(m->base,
+        m,
+        deviceClock_,
+        now,
+        timestamp,
         static_cast<const float*>(bytes),
-        bytesCount / kBytesPerFrame,
-        newTimeline,
-        deviceClock_.Epoch());
+        bytesCount / kBytesPerFrame);
 }
 
 void EtherAudioDevice::OnReadClientInput(const std::shared_ptr<aspl::Client>& /*client*/,

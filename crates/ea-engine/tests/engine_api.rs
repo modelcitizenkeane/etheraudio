@@ -570,3 +570,61 @@ fn auto_destinations_are_resolved_once_and_validated() {
     assert_eq!(code, 400, "{v}");
     assert!(e.terminate().success());
 }
+
+/// F4: changing `interface` through the API makes netwatch restart the
+/// engine (exit status 1, launchd starts it again) when the new name is an
+/// available interface, unless `--interface` overrides the config.
+#[test]
+fn interface_change_through_api_restarts_engine() {
+    let mut e = EngineProc::start_opts("ifchange", base_config("auto"), &["--no-ptp"], false);
+    let mut pinned = EngineProc::start("ifpinned", base_config("auto"), &["--no-ptp"]);
+
+    // GET /api/v1/interfaces lists the running interface as selected.
+    let list = e.get("interfaces");
+    let list = list.as_array().expect("array");
+    let lo = list
+        .iter()
+        .find(|i| i["name"] == "lo")
+        .unwrap_or_else(|| panic!("no lo in {list:?}"));
+    assert_eq!(lo["selected"], true);
+    assert_eq!(lo["ip"], "127.0.0.1");
+    // Configured "lo" is the one in use: no problem reported.
+    assert_eq!(e.get("status")["interface_error"], Value::Null);
+    let (code, _) = e.request("POST", "interfaces", None);
+    assert_eq!(code, 405);
+    let Some(other) = list
+        .iter()
+        .find(|i| i["loopback"] == false && i["up"] == true)
+        .and_then(|i| i["name"].as_str())
+        .map(str::to_owned)
+    else {
+        eprintln!("no non-loopback IPv4 interface here; skipping the restart check");
+        return;
+    };
+
+    for p in [&e, &pinned] {
+        let mut c = p.get("config");
+        c["interface"] = json!(other);
+        let (code, v) = p.request("PUT", "config", Some(&c));
+        assert_eq!(code, 200, "{v}");
+    }
+    // Netwatch checks every 3 s.
+    let st = e
+        .wait_exit(Duration::from_secs(12))
+        .unwrap_or_else(|| panic!("engine did not restart:\n{}", e.log()));
+    assert_eq!(st.code(), Some(1), "{}", e.log());
+    assert!(
+        e.log().contains(&format!(
+            "configured network interface {other} is available"
+        )),
+        "{}",
+        e.log()
+    );
+    // With --interface lo the override wins: no restart, and the changed
+    // config is no interface problem (the status follows the override).
+    assert!(pinned.wait_exit(Duration::from_millis(3500)).is_none());
+    let st = pinned.get("status");
+    assert_eq!(st["interface"], "lo");
+    assert_eq!(st["interface_error"], Value::Null, "{st}");
+    assert!(pinned.terminate().success());
+}

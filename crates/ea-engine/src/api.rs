@@ -264,6 +264,14 @@ fn api_v1(
                 &serde_json::to_value(applied).expect("json"),
             ))
         }
+        ("GET", ["interfaces"]) => {
+            let list = crate::netif::list()
+                .map_err(|e| ApiError::internal(format!("listing network interfaces: {e}")))?;
+            Ok(ApiResponse::json(
+                200,
+                &crate::netif::interfaces_json(&list, &engine.info.iface.name),
+            ))
+        }
         ("GET", ["discovered"]) => {
             let now = ea_core::hostclock::host_ns();
             let list: Vec<_> = engine
@@ -403,7 +411,9 @@ fn api_v1(
             })?;
             Ok(ApiResponse::no_content())
         }
-        (_, ["status" | "meters" | "discovered"]) => Err(ApiError::new(405, "method not allowed")),
+        (_, ["status" | "meters" | "discovered" | "interfaces"]) => {
+            Err(ApiError::new(405, "method not allowed"))
+        }
         (_, ["config" | "tx" | "rx"]) | (_, ["tx" | "rx", _]) => {
             Err(ApiError::new(405, "method not allowed"))
         }

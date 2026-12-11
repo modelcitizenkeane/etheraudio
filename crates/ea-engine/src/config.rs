@@ -343,6 +343,19 @@ impl Config {
     /// never changed, so deleting a stream never moves another one.
     /// Returns whether anything was filled in.
     pub fn assign_auto_dests(&mut self, interface_ip: Ipv4Addr) -> Result<bool, ConfigError> {
+        self.assign_auto_dests_avoiding(interface_ip, &HashSet::new())
+    }
+
+    /// [`Config::assign_auto_dests`], also skipping the groups in `avoid`
+    /// (the destinations other senders announce through SAP, on any port,
+    /// SPEC 7): another host whose address has the same last octet would
+    /// otherwise pick the same group. If only groups in `avoid` are left,
+    /// the lowest of those is used (the status then warns about it).
+    pub fn assign_auto_dests_avoiding(
+        &mut self,
+        interface_ip: Ipv4Addr,
+        avoid: &HashSet<Ipv4Addr>,
+    ) -> Result<bool, ConfigError> {
         let o4 = interface_ip.octets()[3];
         let mut used: HashSet<Ipv4Addr> = self
             .tx_streams
@@ -355,9 +368,10 @@ impl Config {
             .iter_mut()
             .filter(|s| s.dest.trim().is_empty())
         {
-            let ip = (1..=254u8)
-                .map(|n| Ipv4Addr::new(239, 69, o4, n))
-                .find(|ip| !used.contains(ip))
+            let candidates = || (1..=254u8).map(|n| Ipv4Addr::new(239, 69, o4, n));
+            let ip = candidates()
+                .find(|ip| !used.contains(ip) && !avoid.contains(ip))
+                .or_else(|| candidates().find(|ip| !used.contains(ip)))
                 .ok_or_else(|| {
                     invalid(format!(
                         "{}: no free automatic multicast address 239.69.{o4}.1-254; set dest",
@@ -858,6 +872,38 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("no free"));
+    }
+
+    /// R3-NET-2: groups other senders announce are skipped (on any port);
+    /// only when nothing else is left is one of them used.
+    #[test]
+    fn auto_dests_skip_groups_announced_by_other_senders() {
+        let ip = Ipv4Addr::new(169, 254, 10, 23);
+        let avoid: HashSet<Ipv4Addr> =
+            [Ipv4Addr::new(239, 69, 23, 1), Ipv4Addr::new(239, 69, 23, 3)]
+                .into_iter()
+                .collect();
+        let mut c = Config {
+            tx_streams: vec![tx("a", ""), tx("b", "")],
+            ..Config::default()
+        };
+        assert!(c.assign_auto_dests_avoiding(ip, &avoid).unwrap());
+        let d: Vec<_> = c.tx_streams.iter().map(|s| s.dest.as_str()).collect();
+        assert_eq!(d, ["239.69.23.2", "239.69.23.4"]);
+        // Concrete addresses stay, also when another sender appears on them.
+        let avoid2: HashSet<Ipv4Addr> = [Ipv4Addr::new(239, 69, 23, 2)].into_iter().collect();
+        assert!(!c.assign_auto_dests_avoiding(ip, &avoid2).unwrap());
+        assert_eq!(c.tx_streams[0].dest, "239.69.23.2");
+        // Everything else taken: the remote group is used rather than failing.
+        let mut c = Config {
+            tx_streams: (2..=254)
+                .map(|n| tx(&format!("s{n}"), &format!("239.69.23.{n}")))
+                .collect(),
+            ..Config::default()
+        };
+        c.tx_streams.push(tx("x", ""));
+        c.assign_auto_dests_avoiding(ip, &avoid).unwrap();
+        assert_eq!(c.tx_streams.last().unwrap().dest, "239.69.23.1");
     }
 
     #[test]

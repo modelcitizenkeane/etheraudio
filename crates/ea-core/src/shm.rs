@@ -258,16 +258,29 @@ impl ShmHeader {
         PlayWindow::from_fields(running, v, e, p, epoch)
     }
 
-    /// Call after copying frames of `w` out of the play ring: false if the
-    /// driver started another play timeline since `w` was read (the copied
-    /// frames may then be that timeline's audio for other media times, or
-    /// `w` may pair one timeline's start with another's end), in which case
-    /// the copied frames must be replaced by silence (SPEC 3.1). Acquire
-    /// fence, then two loads. RT-safe.
-    pub fn play_window_intact(&self, w: &PlayWindow) -> bool {
+    /// Call after copying frames `[copied_lo, ..)` of `w` out of the play
+    /// ring (`copied_lo` is the first copied frame, inside `w`): false if
+    /// the copied frames may not be what `w` promised, in which case they
+    /// must be replaced by silence (SPEC 3.1). That is the case if
+    ///
+    /// - the driver started another play timeline since `w` was read (the
+    ///   copied frames may then be that timeline's audio for other media
+    ///   times, or `w` may pair one timeline's start with another's end), or
+    /// - the current timeline moved on so far that its later frames may
+    ///   have overwritten (lapped) the copied ring slots:
+    ///   `copied_lo < play_written_until − EA_PLAY_VALID_FRAMES` now. The
+    ///   driver writes at most EA_MAX_IO_FRAMES frames past the value it
+    ///   last published and issues a release fence between publishing and
+    ///   writing on, so a reader that copied a lapped frame also sees a
+    ///   `play_written_until` that rejects it.
+    ///
+    /// Acquire fence, then three loads. RT-safe.
+    pub fn play_window_intact(&self, w: &PlayWindow, copied_lo: u64) -> bool {
         fence(Ordering::Acquire);
+        let p_now = self.play_written_until.load(Ordering::Relaxed);
         self.play_valid_from.load(Ordering::Relaxed) == w.valid_from
             && self.play_epoch.load(Ordering::Relaxed) == w.epoch
+            && copied_lo >= p_now.saturating_sub(EA_PLAY_VALID_FRAMES as u64)
     }
 
     /// Driver side (SPEC 3.1): closes the play window, so the engine sends
@@ -296,10 +309,14 @@ impl ShmHeader {
 
     /// Driver side (SPEC 3.1): publishes frames written on the current play
     /// timeline: `play_written_until = max(play_written_until, end)`
-    /// (Release). Single writer.
+    /// (Release), then a release fence. Single writer.
     pub fn publish_play_written_until(&self, end: u64) {
         if end > self.play_written_until.load(Ordering::Relaxed) {
             self.play_written_until.store(end, Ordering::Release);
+            // Orders the store above before the ring writes that follow, so
+            // a reader that copied a frame written after this publication
+            // also sees at least `end` in play_window_intact (lap check).
+            fence(Ordering::Release);
         }
     }
 
@@ -1127,7 +1144,7 @@ mod tests {
         let w1 = h.play_window(4);
         assert_eq!((w1.lo, w1.hi), (100_000, 100_512));
         assert!(h.play_window(5).is_empty(), "engine on another epoch");
-        assert!(h.play_window_intact(&w1));
+        assert!(h.play_window_intact(&w1, w1.lo));
         // Publishing never moves backwards on one timeline.
         h.publish_play_written_until(100_100);
         assert_eq!(h.play_window(4).hi, 100_512);
@@ -1135,7 +1152,7 @@ mod tests {
         // multiple of the ring). The old frames are no longer valid and a
         // window read before the switch is detected as broken.
         h.begin_play_timeline(90_001, 5);
-        assert!(!h.play_window_intact(&w1));
+        assert!(!h.play_window_intact(&w1, w1.lo));
         assert!(h.play_window(4).is_empty());
         assert!(h.play_window(5).is_empty());
         h.publish_play_written_until(90_513);
@@ -1189,7 +1206,7 @@ mod tests {
                         let bad = (w.lo..w.hi)
                             .map(|t| (t, ring.read_sample(t, 1)))
                             .find(|&(_, x)| x != epoch as f32);
-                        if h.play_window_intact(&w) {
+                        if h.play_window_intact(&w, w.lo) {
                             assert_eq!(
                                 bad, None,
                                 "frame of another timeline in {w:?} (epoch {epoch})"
@@ -1203,6 +1220,118 @@ mod tests {
                 });
             }
         });
+    }
+
+    /// RT-LAP-1: a reader that read its window and then stalled while the
+    /// driver wrote on the same timeline far enough to lap the window must
+    /// see the copy rejected, although `play_valid_from` and `play_epoch`
+    /// did not change.
+    #[test]
+    fn play_window_intact_rejects_a_lapped_copy() {
+        let r = Region::new();
+        let mut v = r.view();
+        v.init_header(3);
+        let h = v.header();
+        let ring = v.play_ring();
+        h.driver_state
+            .store(DRIVER_STATE_IO_RUNNING, Ordering::Release);
+        let n = 4096u64;
+        let m = 10_000_000u64;
+        let mut p = m - 20_000;
+        h.begin_play_timeline(p, 0);
+        while p < m + 2 * n {
+            ring.fill_with(p, n as usize, 0, 1, |t, _| (t % 1000) as f32 / 1000.0);
+            p += n;
+            h.publish_play_written_until(p);
+        }
+        let w = h.play_window(0);
+        let s = m - 48;
+        let (lo, _) = w.clip(s, s + 48);
+        assert_eq!(lo, s);
+        assert!(h.play_window_intact(&w, lo), "nothing written since");
+        for _ in 0..2 {
+            ring.fill_with(p, n as usize, 0, 1, |_, _| 0.999);
+            p += n;
+            h.publish_play_written_until(p);
+        }
+        assert_eq!(ring.read_sample(s, 0), 0.999, "slot of S was lapped");
+        assert!(!h.play_window_intact(&w, lo), "lapped copy accepted");
+        // Frames of the snapshot still inside the window read now are kept.
+        let now = h.play_window(0);
+        assert!(now.lo <= w.hi);
+        assert!(h.play_window_intact(&w, now.lo));
+    }
+
+    /// A driver thread writes one long timeline in EA_MAX_IO_FRAMES chunks,
+    /// each published before the next (SPEC 3.1), lapping the ring many
+    /// times. Readers stall between reading the window and copying; a copy
+    /// that play_window_intact accepts must hold the frames of the media
+    /// times it was read for, never a later lap.
+    #[test]
+    fn play_window_never_sends_a_later_lap() {
+        let r = Region::new();
+        let mut v = r.view();
+        v.init_header(13);
+        let h = v.header();
+        h.driver_state
+            .store(DRIVER_STATE_IO_RUNNING, Ordering::Release);
+        let lap = |t: u64| (t / u64::from(EA_RING_FRAMES)) as f32;
+        let start = 1_000_000u64;
+        h.begin_play_timeline(start, 0);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let rejected = AtomicU64::new(0);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let ring = v.play_ring();
+                let chunk = u64::from(EA_MAX_IO_FRAMES);
+                let mut t = start;
+                for _ in 0..3_000 {
+                    ring.fill_with(t, chunk as usize, 0, 1, |f, _| lap(f));
+                    t += chunk;
+                    h.publish_play_written_until(t);
+                }
+                stop.store(true, Ordering::Release);
+            });
+            for k in 0..2u32 {
+                let (stop, rejected, v, lap) = (&stop, &rejected, &v, &lap);
+                s.spawn(move || {
+                    let ring = v.play_ring();
+                    let mut checked = 0u64;
+                    let mut i = 0u32;
+                    while !stop.load(Ordering::Acquire) {
+                        i = i.wrapping_add(1);
+                        let w = h.play_window(0);
+                        if w.is_empty() {
+                            continue;
+                        }
+                        // Stall for a varying time, sometimes long enough
+                        // for the driver to lap the window several times.
+                        match (i + k) % 4 {
+                            0 => {}
+                            1 => std::thread::yield_now(),
+                            2 => (0..1_000).for_each(|_| std::hint::spin_loop()),
+                            _ => std::thread::sleep(std::time::Duration::from_micros(200)),
+                        }
+                        let lo = w.lo + (w.hi - w.lo) / 2;
+                        let got: Vec<(u64, f32)> =
+                            (lo..w.hi).map(|t| (t, ring.read_sample(t, 0))).collect();
+                        if h.play_window_intact(&w, lo) {
+                            for (t, x) in got {
+                                assert_eq!(x, lap(t), "later lap at {t} in {w:?}");
+                            }
+                            checked += 1;
+                        } else {
+                            rejected.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    assert!(checked > 0);
+                });
+            }
+        });
+        assert!(
+            rejected.load(Ordering::Relaxed) > 0,
+            "no stall lapped a window"
+        );
     }
 
     #[test]

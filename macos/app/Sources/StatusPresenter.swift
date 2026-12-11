@@ -14,7 +14,9 @@ struct StatusPresentation: Equatable {
     enum Health: Equatable {
         /// Engine reachable and running.
         case ok
-        /// Engine reachable but something needs attention (engine stopped).
+        /// Engine reachable but something needs attention: engine stopped,
+        /// an `interface_error` (loopback fallback, configured interface
+        /// missing), or a stream whose socket could not be created.
         /// The driver never makes the status degraded: "not loaded" is
         /// shown as text only (Core Audio loads the driver on its own
         /// schedule, and older drivers only sent a heartbeat during IO, so
@@ -29,7 +31,8 @@ struct StatusPresentation: Equatable {
     var symbolName: String
     /// Short tooltip / accessibility description.
     var tooltip: String
-    /// Status lines in display order (engine, clock, driver, network, streams).
+    /// Status lines in display order (engine, clock, driver, network,
+    /// network problem, streams, stream errors).
     var lines: [String]
 }
 
@@ -87,14 +90,21 @@ enum StatusPresenter {
             let parts = [s.interface, s.ip].filter { !$0.isEmpty }
             lines.append("Network: " + parts.joined(separator: " · "))
         }
+        let interfaceProblem = problemText(s.interfaceError)
+        if let problem = interfaceProblem {
+            lines.append("Network problem: " + problem)
+        }
 
         // Streams
         lines.append(streamsText(tx: s.tx, rx: s.rx))
+        let errors = streamErrorLines(tx: s.tx, rx: s.rx)
+        lines.append(contentsOf: errors)
 
-        // Only the engine state decides between ok and degraded; the driver
-        // line is informational (see Health.degraded).
+        // The engine state, the interface warning and stream errors decide
+        // between ok and degraded; the driver line is informational (see
+        // Health.degraded).
         let health: StatusPresentation.Health
-        if !s.engineState.isRunning {
+        if !s.engineState.isRunning || interfaceProblem != nil || !errors.isEmpty {
             health = .degraded
         } else {
             health = .ok
@@ -152,11 +162,39 @@ enum StatusPresenter {
         return "not loaded"
     }
 
+    /// Most stream error lines shown; the rest are summarised in one line.
+    static let maxStreamErrorLines = 3
+
+    /// Longest error message shown in one menu line (characters).
+    static let maxProblemLength = 160
+
+    /// A non-empty engine error message as a single, bounded menu line, or
+    /// nil.
+    static func problemText(_ message: String?) -> String? {
+        guard let m = message else { return nil }
+        let line = m.split(whereSeparator: { $0.isNewline }).joined(separator: " ")
+            .trimmingCharacters(in: .whitespaces)
+        if line.isEmpty { return nil }
+        if line.count <= maxProblemLength { return line }
+        return String(line.prefix(maxProblemLength - 1)) + "…"
+    }
+
+    /// One line per stream that reports an `error` (SPEC section 7: its
+    /// socket could not be created, so it is configured but not running).
+    static func streamErrorLines(tx: [TxStreamStatus], rx: [RxStreamStatus]) -> [String] {
+        let all = tx.compactMap { t in problemText(t.error).map { "Send stream \"\(t.name)\": \($0)" } }
+            + rx.compactMap { r in problemText(r.error).map { "Receive stream \"\(r.name)\": \($0)" } }
+        guard all.count > maxStreamErrorLines else { return all }
+        let shown = maxStreamErrorLines - 1
+        return Array(all.prefix(shown)) + ["\(all.count - shown) more streams failed to start"]
+    }
+
     static func streamsText(tx: [TxStreamStatus], rx: [RxStreamStatus]) -> String {
-        let txEnabled = tx.filter { $0.enabled }.count
+        // A stream with an error is configured but not running.
+        let txSending = tx.filter { $0.enabled && problemText($0.error) == nil }.count
         let rxEnabled = rx.filter { $0.enabled }.count
         let rxReceiving = rx.filter { $0.enabled && $0.receiving }.count
-        var text = "Streams: \(txEnabled) of \(tx.count) sending · \(rxEnabled) of \(rx.count) receiving"
+        var text = "Streams: \(txSending) of \(tx.count) sending · \(rxEnabled) of \(rx.count) receiving"
         if rxEnabled > 0 && rxReceiving < rxEnabled {
             text += " (\(rxEnabled - rxReceiving) silent)"
         }

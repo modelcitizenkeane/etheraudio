@@ -78,6 +78,12 @@ if(EA_DRIVER_BUILD_TESTS)
   target_include_directories(ea_shm_header_c_tests PRIVATE include)
   target_compile_options(ea_shm_header_c_tests PRIVATE ${EA_WARNINGS} -pedantic)
   add_test(NAME shm_header_c COMMAND ea_shm_header_c_tests)
+
+  # SPEC 3.1: the release fence after publishing play_written_until (only
+  # observable on arm64, so checked in the source).
+  add_test(NAME driver_play_publish_fence
+    COMMAND ${CMAKE_COMMAND} -DSRC=${CMAKE_CURRENT_SOURCE_DIR}/src
+            -P ${CMAKE_CURRENT_SOURCE_DIR}/tests/check_play_publish_fence.cmake)
 endif()
 
 if(NOT APPLE)

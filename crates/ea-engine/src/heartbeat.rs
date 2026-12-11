@@ -22,16 +22,43 @@ pub const METER_WINDOW: u64 = 4_800;
 /// ring (only frames inside the play window, like the tx thread, SPEC 3.1)
 /// and the rec ring. `epoch` is the clock epoch `m_now` was computed with.
 pub fn compute_peaks(view: &ShmView, m_now: u64, epoch: u32, play: &mut [f32], rec: &mut [f32]) {
-    let h = view.header();
     let start = m_now.saturating_sub(METER_WINDOW);
-    let w = h.play_window(epoch);
-    let (lo, hi) = w.clip(start, m_now);
-    // Ring::peak with an empty range clears `play`.
-    view.play_ring().peak(lo, hi, 0, play);
-    if hi > lo && !h.play_window_intact(&w) {
-        play.iter_mut().for_each(|p| *p = 0.0);
-    }
+    play_peaks(view, start, m_now, epoch, play, |_| {});
     view.rec_ring().peak(start, m_now, 0, rec);
+}
+
+/// Attempts [`play_peaks`] makes before it gives up and shows silence.
+const PLAY_PEAK_ATTEMPTS: u32 = 3;
+
+/// Peaks of the play window's frames inside `[start, end)` into `play`.
+/// A driver publication during the scan can move the lap limit
+/// (`play_written_until − EA_PLAY_VALID_FRAMES`) above the scanned range's
+/// start with large IO buffers, although the frames just written lie far
+/// above it; so a failed `play_window_intact` check is retried with a
+/// fresh window (this thread is not real-time). Only when every attempt
+/// fails (another timeline, or the driver keeps lapping the scan) are the
+/// play meters zeroed. `after_scan(attempt)` runs between the scan and the
+/// check (a test hook; a no-op otherwise).
+fn play_peaks(
+    view: &ShmView,
+    start: u64,
+    end: u64,
+    epoch: u32,
+    play: &mut [f32],
+    mut after_scan: impl FnMut(u32),
+) {
+    let h = view.header();
+    for attempt in 0..PLAY_PEAK_ATTEMPTS {
+        let w = h.play_window(epoch);
+        let (lo, hi) = w.clip(start, end);
+        // Ring::peak with an empty range clears `play`.
+        view.play_ring().peak(lo, hi, 0, play);
+        after_scan(attempt);
+        if hi <= lo || h.play_window_intact(&w, lo) {
+            return;
+        }
+    }
+    play.iter_mut().for_each(|p| *p = 0.0);
 }
 
 /// The heartbeat thread body.
@@ -109,6 +136,62 @@ mod tests {
         // Closed window (StopIO / StartIO before the first write).
         h.close_play_window();
         compute_peaks(v, m, 0, &mut play, &mut rec);
+        assert_eq!(play[2], 0.0);
+    }
+
+    /// RT3-2: a driver publication between the scan and the intact check
+    /// (large HAL buffers) must not blank the play meters; a new play
+    /// timeline during every attempt still does.
+    #[test]
+    fn publication_during_the_scan_keeps_the_play_meters() {
+        let m = 1_000_000u64;
+        for n in [512u64, 1024, 2048, 2721, 4096] {
+            for ahead in [n, 2 * n] {
+                if ahead + n >= EA_PLAY_VALID_FRAMES as u64 {
+                    // [start, m) is outside the play window after the
+                    // publication: silence is right.
+                    continue;
+                }
+                let shm = TestShm::new();
+                let v = &shm.view;
+                let h = v.header();
+                h.driver_state
+                    .store(DRIVER_STATE_IO_RUNNING, Ordering::Release);
+                v.play_ring()
+                    .fill_with(m - 8192, (8192 + 2 * ahead) as usize, 2, 1, |_, _| 0.5);
+                h.begin_play_timeline(m - 8192, 0);
+                let p = m + ahead;
+                h.publish_play_written_until(p);
+                let mut play = vec![0f32; 64];
+                let mut calls = 0;
+                play_peaks(v, m - METER_WINDOW, m, 0, &mut play, |attempt| {
+                    calls += 1;
+                    if attempt == 0 {
+                        // The driver publishes the next buffer.
+                        h.publish_play_written_until(p + n);
+                    }
+                });
+                assert_eq!(play[2], 0.5, "n={n} ahead={ahead}");
+                assert!(calls <= 2, "n={n} ahead={ahead}: {calls} attempts");
+            }
+        }
+        // A new play timeline during every attempt: silence.
+        let shm = TestShm::new();
+        let v = &shm.view;
+        let h = v.header();
+        h.driver_state
+            .store(DRIVER_STATE_IO_RUNNING, Ordering::Release);
+        v.play_ring().fill_with(m - 8192, 8192, 2, 1, |_, _| 0.5);
+        h.begin_play_timeline(m - 8192, 0);
+        h.publish_play_written_until(m);
+        let mut play = vec![0f32; 64];
+        let mut calls = 0u32;
+        play_peaks(v, m - METER_WINDOW, m, 0, &mut play, |attempt| {
+            calls += 1;
+            h.begin_play_timeline(m - 8191 + attempt as u64, 0);
+            h.publish_play_written_until(m);
+        });
+        assert_eq!(calls, PLAY_PEAK_ATTEMPTS);
         assert_eq!(play[2], 0.0);
     }
 }

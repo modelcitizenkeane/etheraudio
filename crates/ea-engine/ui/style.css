@@ -2,8 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-/* EtherAudio routing UI. Plain CSS (no nesting, no color-mix) so it runs
- * in Safari 16 WKWebView. Light and dark themes via prefers-color-scheme. */
+/* Routing UI. Plain CSS (no nesting, no color-mix) for Safari 16
+ * WKWebView; light and dark via prefers-color-scheme. */
 
 :root {
   color-scheme: light dark;
@@ -31,9 +31,8 @@
   --track: #d3d8dd;
   --tint-cell: 0.10;
   --tint-band: 0.25;
-  --logo-ink: #fbfcfc;
 
-  /* Stream colours as "r g b" so they can be used solid or tinted. */
+  /* Stream colours as "r g b" (solid or tinted). */
   --s0: 37 99 235;
   --s1: 13 148 136;
   --s2: 124 58 237;
@@ -71,7 +70,6 @@
     --track: #2c343d;
     --tint-cell: 0.15;
     --tint-band: 0.34;
-    --logo-ink: #161a1f;
 
     --s0: 96 150 255;
     --s1: 45 200 180;

@@ -114,10 +114,9 @@ private:
     DeviceClock deviceClock_;
     ClockAnchor lastGoodAnchor_;
     uint64_t lastGoodInstance_ = 0;
-    // DeviceClock::Generation() and mapping of the last playback write, to
-    // detect the first write of a new timeline (see WritePlayback).
-    uint64_t playGeneration_ = 0;
-    const Mapping* playMapping_ = nullptr;
+    // Playback path state (new play timeline detection, implausible write
+    // filter; see PlaybackWriter in DriverCore.hpp).
+    PlaybackWriter player_;
 };
 
 } // namespace etheraudio

@@ -318,6 +318,24 @@ impl SdpStream {
     }
 }
 
+/// The session identity (as [`SdpStream::session_identity`]) and session
+/// version from the first session-level `o=` line of `text`, without
+/// parsing the rest. For SAP deletions, whose payload may be the `o=` line
+/// alone (RFC 2974). None if there is no usable `o=` line.
+pub fn origin_identity(text: &str) -> Option<((String, String, Ipv4Addr), u64)> {
+    for raw_line in text.split('\n') {
+        let line = raw_line.trim_end_matches('\r').trim_start();
+        if line.starts_with("m=") {
+            return None;
+        }
+        if let Some(value) = line.strip_prefix("o=") {
+            let o = parse_origin(line, value).ok()?;
+            return Some(((o.username, o.session, o.ip), o.version));
+        }
+    }
+    None
+}
+
 /// The parsed `o=` line.
 struct Origin {
     username: String,
@@ -1029,5 +1047,25 @@ a=rtpmap:98 L24/48000/8\n";
         let g = s.generate();
         assert!(g.contains("\r\ns=a  b\r\n"));
         assert!(!g.contains("ts-refclk"));
+    }
+
+    #[test]
+    fn origin_identity_reads_the_o_line_alone() {
+        let ip = Ipv4Addr::new(10, 1, 2, 3);
+        assert_eq!(
+            super::origin_identity("o=- 42 7 IN IP4 10.1.2.3\r\n"),
+            Some((("-".into(), "42".into(), ip), 7))
+        );
+        let full = "v=0\r\no=alice 99999999999999999999 3 IN IP4 10.1.2.3\r\ns=x\r\nc=IN IP4 239.1.1.1/16\r\nt=0 0\r\nm=audio 5004 RTP/AVP 97\r\na=rtpmap:97 L24/48000/2\r\n";
+        let (key, ver) = super::origin_identity(full).unwrap();
+        assert_eq!(key, SdpStream::parse(full).unwrap().session_identity());
+        assert_eq!(ver, 3);
+        assert_eq!(super::origin_identity(""), None);
+        assert_eq!(
+            super::origin_identity("v=0\r\nm=audio 5004 RTP/AVP 97\r\no=- 1 1 IN IP4 1.2.3.4\r\n"),
+            None
+        );
+        assert_eq!(super::origin_identity("o=- 1 1 IN IP6 ::1\n"), None);
+        assert_eq!(super::origin_identity("o=garbage\n"), None);
     }
 }

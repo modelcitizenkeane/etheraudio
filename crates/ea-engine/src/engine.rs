@@ -18,7 +18,7 @@
 //! `error` in the status; the other streams keep running, and failed
 //! streams are retried periodically ([`Engine::retry_failed_streams`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -35,7 +35,7 @@ use crate::config::{self, Config, RxStreamConfig};
 use crate::engine_shm::EngineShm;
 use crate::netif::NetInterface;
 use crate::rcu::Rcu;
-use crate::sap::{Discovery, LocalAnnouncement};
+use crate::sap::{Discovered, Discovery, LocalAnnouncement};
 use crate::streams::{tx_dest, RxEntry, RxParams, RxRuntime, StreamTable, TxEntry, TxRuntime};
 
 /// An error with an HTTP status, returned by control operations.
@@ -70,9 +70,11 @@ impl std::fmt::Display for ApiError {
 }
 
 /// While PTP is enabled and no master has been followed or led yet, SAP
-/// announcements are held this long after start (the auto-mode listen
+/// announcements are held this long after PTP starts (the auto-mode listen
 /// period plus 1 s), so the first SDP does not name our own clock as
-/// `ts-refclk` while we send no PTP.
+/// `ts-refclk` while we send no PTP. Measured from
+/// [`EngineInfo::ptp_started_host_ns`], not from process start: at boot the
+/// engine may wait many seconds for a network interface first.
 pub const SAP_GM_GRACE_NS: u64 = ea_core::ptp::port::AUTO_MIN_LISTEN_NS + 1_000_000_000;
 
 /// The grandmaster identity announced as `ts-refclk` in our SDPs (SPEC 5).
@@ -87,7 +89,9 @@ pub struct AnnouncedGm {
 impl AnnouncedGm {
     /// Updates from the clock status and returns the identity to announce,
     /// or None while announcements should be held (PTP enabled, nothing
-    /// followed or led yet, and less than [`SAP_GM_GRACE_NS`] since start).
+    /// followed or led yet, and less than [`SAP_GM_GRACE_NS`] since PTP
+    /// started; `since_start_ns` is that time, see
+    /// [`EngineInfo::announce_hold_elapsed_ns`]).
     pub fn update(
         &mut self,
         status: &ClockStatus,
@@ -183,15 +187,54 @@ pub struct EngineInfo {
     pub ip: Ipv4Addr,
     pub config_path: PathBuf,
     pub clock_identity: ClockIdentity,
+    /// Process start (for `uptime_s`).
     pub started_host_ns: u64,
+    /// When the network interface was selected and PTP and SAP started
+    /// (after the start-up wait for an interface). The SAP hold of
+    /// [`SAP_GM_GRACE_NS`] is measured from here.
+    pub ptp_started_host_ns: u64,
+    /// True if `iface` was chosen automatically at start-up (no interface
+    /// configured, or the configured one was not usable).
+    pub auto_selected: bool,
+    /// True if `iface` is loopback, taken only because no other interface
+    /// was usable at start-up (the status reports it, SPEC 7).
+    pub loopback_fallback: bool,
+    /// The `--interface` command line override, which takes precedence
+    /// over the configured `interface`.
+    pub interface_override: Option<String>,
+}
+
+impl EngineInfo {
+    /// The configured interface name in effect (SPEC 7): the
+    /// `--interface` override if given, else `interface` of `config`.
+    pub fn wanted_interface(&self, config: &Config) -> String {
+        match &self.interface_override {
+            Some(name) => name.clone(),
+            None => config.interface.clone(),
+        }
+    }
+
     /// Whether automatic multicast destinations are resolved and saved
-    /// (SPEC 7). False while running on a loopback interface that was only
-    /// chosen as a fallback: its octet would be saved for good.
-    pub persist_auto_dests: bool,
-    /// A problem with the network interface selection, shown in the status
-    /// (e.g. the configured interface is missing and auto selection was
-    /// used instead).
-    pub interface_warning: Option<String>,
+    /// (SPEC 7) when `config` is applied. Not while the engine runs on an
+    /// interface that is only a fallback: a loopback interface chosen
+    /// automatically, or an interface used because the configured one was
+    /// not usable (its octet would be saved for good). Decided from the
+    /// configured name in effect for `config`, so pinning the interface in
+    /// use (`interface set <current>`) or clearing the setting while
+    /// running on it ends the fallback, and the same change saves the
+    /// destinations (SPEC 7 R3-NET-3).
+    pub fn persist_auto_dests(&self, config: &Config) -> bool {
+        if self.loopback_fallback || (self.auto_selected && self.iface.loopback) {
+            return false;
+        }
+        let wanted = self.wanted_interface(config);
+        wanted.is_empty() || wanted == self.iface.name
+    }
+
+    /// Time since PTP and SAP started, for [`AnnouncedGm::update`].
+    pub fn announce_hold_elapsed_ns(&self, now_host_ns: u64) -> u64 {
+        now_host_ns.saturating_sub(self.ptp_started_host_ns)
+    }
 }
 
 /// The engine.
@@ -266,6 +309,14 @@ impl Engine {
         self.lock().config.clone()
     }
 
+    /// The configured interface name in effect now: the `--interface`
+    /// override, else the current config (netwatch compares against it on
+    /// every check; an API change of `interface` takes effect through a
+    /// restart, SPEC 7).
+    pub fn wanted_interface(&self) -> String {
+        self.info.wanted_interface(&self.lock().config)
+    }
+
     /// Validates, applies and saves a complete new configuration.
     pub fn apply_config(&self, new: Config) -> Result<Config, ApiError> {
         let mut ctl = self.lock();
@@ -299,9 +350,18 @@ impl Engine {
     ) -> Result<(), ApiError> {
         let ip = self.info.ip;
         let mut filled = false;
-        if self.info.persist_auto_dests {
+        if self.info.persist_auto_dests(&new) {
+            // Skip groups other senders announce (SPEC 7): a host whose
+            // address has the same last octet picks the same 239.69.x.n.
+            let avoid: HashSet<Ipv4Addr> = self
+                .discovery
+                .list()
+                .into_iter()
+                .filter(|e| !e.local && e.stream.dest_ip.is_multicast())
+                .map(|e| e.stream.dest_ip)
+                .collect();
             filled = new
-                .assign_auto_dests(ip)
+                .assign_auto_dests_avoiding(ip, &avoid)
                 .map_err(|e| ApiError::bad_request(e.to_string()))?;
         }
         new.validate()
@@ -345,6 +405,8 @@ impl Engine {
             }
         }
         let mut rx_rts = HashMap::new();
+        // Runtimes created by this call (not yet seen by the rx thread).
+        let mut fresh_rx: Vec<Arc<RxRuntime>> = Vec::new();
         for s in new.rx_streams.iter().filter(|s| s.enabled) {
             let sdp = config::parse_rx_sdp(&s.sdp)
                 .map_err(|e| ApiError::bad_request(format!("{}: {e}", s.id)))?;
@@ -355,7 +417,9 @@ impl Engine {
                 }
                 _ => match RxRuntime::new(params, ip) {
                     Ok(rt) => {
-                        rx_rts.insert(s.id.clone(), Arc::new(rt));
+                        let rt = Arc::new(rt);
+                        fresh_rx.push(Arc::clone(&rt));
+                        rx_rts.insert(s.id.clone(), rt);
                     }
                     Err(e) => {
                         errors.insert(
@@ -414,6 +478,13 @@ impl Engine {
                 first_ch: s.first_channel as usize - 1,
             });
         }
+        // A new receive socket has been queueing packets since it was
+        // created (before the save above); drop that backlog so the rx
+        // thread starts with current packets instead of counting the
+        // stale ones as late.
+        for rt in &fresh_rx {
+            rt.discard_backlog(4096);
+        }
         self.table.publish(table, hostclock::host_ns());
 
         for (id, msg) in &errors {
@@ -446,7 +517,11 @@ impl Engine {
             });
         }
         if from_api && old.interface != cfg.interface {
-            log::warn!("interface changes take effect after an engine restart");
+            log::warn!(
+                "interface setting changed to {:?}; the engine restarts within a few seconds \
+                 if that selects another interface (not while --interface is given)",
+                cfg.interface
+            );
         }
         self.sap_dirty.store(true, Ordering::Release);
         Ok(())
@@ -462,7 +537,7 @@ impl Engine {
     /// Empty while announcements are held (see [`AnnouncedGm`]).
     pub fn local_announcements(&self) -> Vec<LocalAnnouncement> {
         let status = self.clock_status();
-        let since_start = hostclock::host_ns().saturating_sub(self.info.started_host_ns);
+        let since_start = self.info.announce_hold_elapsed_ns(hostclock::host_ns());
         let mut ctl = self.lock();
         let ctl = &mut *ctl;
         let Some(gm) = ctl
@@ -569,6 +644,12 @@ impl Engine {
         let driver_hb = h.driver_heartbeat_ns.load(Ordering::Acquire);
         let driver_fresh = driver_hb != 0 && now.saturating_sub(driver_hb) <= ENGINE_STALE_NS;
         let driver_running = h.driver_state.load(Ordering::Acquire) == DRIVER_STATE_IO_RUNNING;
+        let remote: Vec<Discovered> = self
+            .discovery
+            .list()
+            .into_iter()
+            .filter(|e| !e.local)
+            .collect();
         let ctl = self.lock();
         let ip = self.info.ip;
         let dests = ctl.config.resolved_tx_dests(ip);
@@ -588,6 +669,12 @@ impl Engine {
                     "name": s.name,
                     "enabled": s.enabled,
                     "error": ctl.stream_errors.get(&s.id),
+                    "warning": s.enabled.then(|| tx_dest_conflict(
+                        dest,
+                        s.port,
+                        &("-".to_owned(), session_id_for(&s.id).to_string(), ip),
+                        &remote,
+                    )).flatten(),
                     "dest": dest.to_string(),
                     "port": s.port,
                     "channels": s.channels,
@@ -610,12 +697,22 @@ impl Engine {
                 v
             })
             .collect();
+        let wanted = self.info.wanted_interface(&ctl.config);
         drop(ctl);
+        // Computed per request from the current setting, so clearing or
+        // changing `interface` without a restart updates it (SPEC 7).
+        let list = crate::netif::list().ok();
+        let interface_error = crate::netif::selection_warning(
+            &self.info.iface,
+            self.info.loopback_fallback,
+            &wanted,
+            list.as_deref(),
+        );
         json!({
             "version": ea_core::VERSION,
             "hostname": self.info.hostname,
             "interface": self.info.iface.name,
-            "interface_error": self.info.interface_warning,
+            "interface_error": interface_error,
             "ip": ip.to_string(),
             "engine_state": h.engine_state.load(Ordering::Acquire),
             "sample_rate": EA_SAMPLE_RATE,
@@ -663,6 +760,30 @@ fn stream_changed(old: &Config, new: &Config, id: &str) -> bool {
 /// must exist with an IPv4 address (a typo would otherwise only show up as
 /// a failed start after the next reboot), and `api.bind` may only be
 /// changed back to the default (the menu bar app only knows that address).
+/// The status warning for a transmit stream sending to `dest:port` (SPEC
+/// 7): another sender (a remote SAP entry that is not this stream's own
+/// session `own`) announces the same destination and port, so receivers of
+/// either flow may get both. The user has to set another `dest` (receivers
+/// are subscribed by address, so the engine never moves it by itself).
+pub fn tx_dest_conflict(
+    dest: Ipv4Addr,
+    port: u16,
+    own: &crate::sap::SessionKey,
+    remote: &[Discovered],
+) -> Option<String> {
+    let e = remote.iter().find(|e| {
+        !e.local
+            && e.stream.dest_ip == dest
+            && e.stream.port == port
+            && e.stream.session_identity() != *own
+    })?;
+    Some(format!(
+        "{} also sends {:?} to {dest}:{port}; receivers may get both streams: set another dest",
+        e.stream.origin_ip,
+        config::name_from_sdp(&e.stream.name)
+    ))
+}
+
 fn check_api_only_fields(old: &Config, new: &Config) -> Result<(), ApiError> {
     if new.interface != old.interface && !new.interface.is_empty() {
         let list = crate::netif::list()
@@ -709,6 +830,8 @@ fn rx_status(s: &RxStreamConfig, rt: Option<&RxRuntime>, now: u64) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(target_os = "linux")]
+    use ea_core::sap as sap_core;
 
     fn status(role: PtpRole, ptp_enabled: bool, gm: u8) -> ClockStatus {
         ClockStatus {
@@ -771,6 +894,70 @@ mod tests {
         );
     }
 
+    /// F3: the SAP hold runs from when PTP started, not from process start,
+    /// so a long start-up wait for a network interface does not use it up.
+    #[test]
+    fn announce_hold_counts_from_ptp_start() {
+        const S: u64 = 1_000_000_000;
+        let info = EngineInfo {
+            hostname: "h".into(),
+            iface: NetInterface {
+                name: "en0".into(),
+                ipv4: Some(Ipv4Addr::new(10, 0, 0, 7)),
+                mac: None,
+                up: true,
+                running: true,
+                loopback: false,
+                multicast: true,
+                wireless: false,
+            },
+            ip: Ipv4Addr::new(10, 0, 0, 7),
+            config_path: PathBuf::from("/nonexistent/config.json"),
+            clock_identity: ClockIdentity([1; 8]),
+            // The process started at 100 s and waited 12 s for DHCP.
+            started_host_ns: 100 * S,
+            ptp_started_host_ns: 112 * S,
+            auto_selected: false,
+            loopback_fallback: false,
+            interface_override: None,
+        };
+        let own = info.clock_identity;
+        let mut a = AnnouncedGm::default();
+        // First SAP poll right after PTP started: still held.
+        let now = 112 * S + 10_000_000;
+        assert!(now - info.started_host_ns >= SAP_GM_GRACE_NS);
+        assert_eq!(
+            a.update(
+                &status(PtpRole::Listening, true, 1),
+                own,
+                info.announce_hold_elapsed_ns(now)
+            ),
+            None
+        );
+        // Following the GM a few seconds later: its identity, never ours.
+        assert_eq!(
+            a.update(
+                &status(PtpRole::Follower, true, 9),
+                own,
+                info.announce_hold_elapsed_ns(116 * S)
+            ),
+            Some(ClockIdentity([9; 8]))
+        );
+        // No master at all: our identity once the hold after PTP start ends.
+        let mut b = AnnouncedGm::default();
+        let end = info.ptp_started_host_ns + SAP_GM_GRACE_NS;
+        let held = info.announce_hold_elapsed_ns(end - 1);
+        assert_eq!(
+            b.update(&status(PtpRole::Listening, true, 1), own, held),
+            None
+        );
+        let over = info.announce_hold_elapsed_ns(end);
+        assert_eq!(
+            b.update(&status(PtpRole::Listening, true, 1), own, over),
+            Some(own)
+        );
+    }
+
     #[test]
     fn changed_streams() {
         let old = Config::initial("h");
@@ -804,5 +991,218 @@ mod tests {
         assert_eq!(peak_to_dbfs(1e-9), -120.0);
         assert!((peak_to_dbfs(1.0)).abs() < 1e-6);
         assert!((peak_to_dbfs(0.5) + 6.0206).abs() < 1e-3);
+    }
+
+    fn info_on(name: &str, ip: [u8; 4], loopback: bool, auto: bool, lo_fb: bool) -> EngineInfo {
+        EngineInfo {
+            hostname: "h".into(),
+            iface: NetInterface {
+                name: name.into(),
+                ipv4: Some(Ipv4Addr::from(ip)),
+                mac: None,
+                up: true,
+                running: true,
+                loopback,
+                multicast: true,
+                wireless: false,
+            },
+            ip: Ipv4Addr::from(ip),
+            config_path: PathBuf::from("/nonexistent/config.json"),
+            clock_identity: ClockIdentity([1; 8]),
+            started_host_ns: 0,
+            ptp_started_host_ns: 0,
+            auto_selected: auto,
+            loopback_fallback: lo_fb,
+            interface_override: None,
+        }
+    }
+
+    /// R3-NET-3: persistence of automatic destinations follows the
+    /// configured name of the config being applied, not the start-up one.
+    #[test]
+    fn persist_auto_dests_follows_the_setting() {
+        let cfg = |i: &str| Config {
+            interface: i.into(),
+            ..Config::default()
+        };
+        // Fallback to en0 because the configured en7 was missing.
+        let fb = info_on("en0", [10, 0, 0, 50], false, true, false);
+        assert!(!fb.persist_auto_dests(&cfg("en7")));
+        assert!(fb.persist_auto_dests(&cfg("en0")), "pinned");
+        assert!(fb.persist_auto_dests(&cfg("")), "cleared to automatic");
+        // Explicitly configured interface; automatic start.
+        let ex = info_on("en0", [10, 0, 0, 50], false, false, false);
+        assert!(ex.persist_auto_dests(&cfg("en0")));
+        assert!(!ex.persist_auto_dests(&cfg("en9")), "set to a missing one");
+        // Loopback taken as a fallback: never, whatever the setting.
+        let lo = info_on("lo0", [127, 0, 0, 1], true, true, true);
+        for i in ["", "lo0", "en7"] {
+            assert!(!lo.persist_auto_dests(&cfg(i)), "{i:?}");
+        }
+        // An explicitly configured loopback interface persists.
+        let exlo = info_on("lo0", [127, 0, 0, 1], true, false, false);
+        assert!(exlo.persist_auto_dests(&cfg("lo0")));
+        // --interface overrides the config.
+        let mut ov = info_on("en0", [10, 0, 0, 50], false, true, false);
+        ov.interface_override = Some("en7".into());
+        assert!(!ov.persist_auto_dests(&cfg("en0")));
+    }
+
+    fn remote(dest: [u8; 4], port: u16, origin: [u8; 4], sid: u64) -> Discovered {
+        let mut stream = SdpStream::aes67_tx(
+            "Desk",
+            Ipv4Addr::from(origin),
+            sid,
+            1,
+            Ipv4Addr::from(dest),
+            port,
+            2,
+            [0; 8],
+            0,
+        );
+        stream.raw = stream.generate();
+        Discovered {
+            id: format!("x-{sid}"),
+            stream,
+            msg_id_hash: 1,
+            sap_origin: Ipv4Addr::from(origin),
+            local: false,
+            last_seen_host_ns: 0,
+        }
+    }
+
+    /// R3-NET-2: a discovered stream of another sender on our dest:port is
+    /// reported; another port, our own session or a local entry is not.
+    #[test]
+    fn tx_dest_conflicts_are_reported() {
+        let dest = Ipv4Addr::new(239, 69, 23, 1);
+        let ip = Ipv4Addr::new(169, 254, 10, 23);
+        let own = ("-".to_owned(), session_id_for("tx-1").to_string(), ip);
+        let other = remote([239, 69, 23, 1], 5004, [169, 254, 77, 23], 9);
+        let w = tx_dest_conflict(dest, 5004, &own, std::slice::from_ref(&other)).unwrap();
+        assert!(
+            w.contains("169.254.77.23") && w.contains("239.69.23.1:5004"),
+            "{w}"
+        );
+        assert!(w.contains("\"Desk\""), "{w}");
+        assert_eq!(
+            tx_dest_conflict(dest, 5006, &own, std::slice::from_ref(&other)),
+            None
+        );
+        let mut local = other.clone();
+        local.local = true;
+        assert_eq!(tx_dest_conflict(dest, 5004, &own, &[local]), None);
+        let mine = remote(
+            [239, 69, 23, 1],
+            5004,
+            [169, 254, 10, 23],
+            session_id_for("tx-1"),
+        );
+        assert_eq!(tx_dest_conflict(dest, 5004, &own, &[mine]), None);
+    }
+
+    /// An engine on the real loopback interface `lo` (Linux), presented as
+    /// a non-loopback interface so the fallback rules apply as for en0.
+    #[cfg(target_os = "linux")]
+    fn lo_engine(tag: &str, auto: bool) -> (Engine, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("ea-eng-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let mut info = info_on("lo", [127, 0, 0, 1], false, auto, false);
+        info.config_path = path.clone();
+        let shm = EngineShm::create(Some(&format!("/ea-ut-{tag}-{}", std::process::id()))).unwrap();
+        let clock = Arc::new(ClockShared {
+            status: Mutex::new(status(PtpRole::Listening, false, 1)),
+            pending: Mutex::new(None),
+        });
+        (Engine::new(info, shm, clock), dir)
+    }
+
+    #[cfg(target_os = "linux")]
+    fn tx_cfg(id: &str) -> config::TxStreamConfig {
+        config::TxStreamConfig {
+            id: id.into(),
+            name: id.into(),
+            ..config::TxStreamConfig::default()
+        }
+    }
+
+    /// R3-NET-3: started on a fallback (the configured interface missing),
+    /// streams are not saved with addresses; pinning the interface in use
+    /// saves them, and from then on deleting a stream moves no other one.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pinning_the_fallback_interface_saves_auto_dests() {
+        let (e, dir) = lo_engine("pin", true);
+        let path = e.info.config_path.clone();
+        let start = Config {
+            interface: "no-such-if0".into(),
+            ..Config::default()
+        };
+        e.apply_initial(start).unwrap();
+        e.mutate_config(|c| {
+            c.tx_streams.push(tx_cfg("a"));
+            c.tx_streams.push(tx_cfg("b"));
+            Ok(())
+        })
+        .unwrap();
+        let saved = config::load_or_create(&path, "h").unwrap().0;
+        assert!(
+            saved.tx_streams.iter().all(|s| s.dest.is_empty()),
+            "fallback: unsaved"
+        );
+        // `etheraudio interface set lo` (the interface in use).
+        e.mutate_config(|c| {
+            c.interface = "lo".into();
+            Ok(())
+        })
+        .unwrap();
+        let saved = config::load_or_create(&path, "h").unwrap().0;
+        let d: Vec<_> = saved.tx_streams.iter().map(|s| s.dest.clone()).collect();
+        assert_eq!(d, ["239.69.1.1", "239.69.1.2"]);
+        assert_eq!(e.config().tx_streams[1].dest, "239.69.1.2");
+        e.mutate_config(|c| {
+            c.tx_streams.retain(|s| s.id != "a");
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(e.config().tx_streams[0].dest, "239.69.1.2");
+        assert_eq!(e.status_json()["tx"][0]["dest"], "239.69.1.2");
+        e.shm.unlink();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// R3-NET-2: a new automatic destination skips groups other senders
+    /// announce, and a remaining conflict shows up in the status.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn auto_dest_skips_discovered_groups_and_status_warns() {
+        let (e, dir) = lo_engine("disc", false);
+        e.apply_initial(Config::default()).unwrap();
+        let other = |sid: u64, dest: [u8; 4], port: u16| {
+            let t = remote(dest, port, [127, 0, 0, 9], sid).stream.raw;
+            sap_core::encode(false, sid as u16, Ipv4Addr::new(127, 0, 0, 9), &t)
+        };
+        assert!(e
+            .discovery
+            .handle_datagram(&other(7, [239, 69, 1, 1], 5010), 1));
+        e.mutate_config(|c| {
+            c.tx_streams.push(tx_cfg("a"));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(e.config().tx_streams[0].dest, "239.69.1.2");
+        assert_eq!(e.status_json()["tx"][0]["warning"], Value::Null);
+        // Another sender starts on our group and port.
+        assert!(e
+            .discovery
+            .handle_datagram(&other(8, [239, 69, 1, 2], 5004), 2));
+        let st = e.status_json();
+        let w = st["tx"][0]["warning"].as_str().unwrap();
+        assert!(w.contains("239.69.1.2:5004"), "{w}");
+        assert_eq!(e.config().tx_streams[0].dest, "239.69.1.2", "never moved");
+        e.shm.unlink();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

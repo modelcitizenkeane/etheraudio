@@ -7,12 +7,14 @@
 # unloads the engine daemon, quits the menu bar app, deletes the driver, app,
 # engine and launchd plist, forgets the installer receipts and restarts
 # coreaudiod. The configuration (/Library/Application Support/EtherAudio/
-# config.json) and the engine log are kept unless --purge is given.
+# config.json) and the engine log are kept unless --purge is given; --purge
+# also deletes the app's preferences of the user logged in at the console.
 #
 # Installed copy: /Library/Application Support/EtherAudio/uninstall.sh
 #
 # Usage: uninstall.sh [options]
-#   --purge        also delete the configuration and logs
+#   --purge        also delete the configuration, the logs and the console
+#                  user's app preferences
 #   -y, --yes      do not ask for confirmation
 #   -h, --help     show this help
 #
@@ -106,6 +108,32 @@ if pkill -x EtherAudio >/dev/null 2>&1; then
     log "Quit EtherAudio.app"
 fi
 
+# forget_app_prefs: deletes the app's preferences domain
+# (church.thebarn.etheraudio.app: routing window frame and
+# LoginItemDefaultApplied) of the user logged in at the console, so a later
+# reinstall registers the login item again on first launch. Goes through
+# `defaults` as that user (cfprefsd caches the domain, so the plist must not
+# simply be deleted). $USER and $UID are root here, so the console user is
+# looked up as in postinstall. Other accounts keep their preferences. Never
+# fails (set -e): `defaults delete` exits non-zero if the domain is absent.
+forget_app_prefs() {
+    local user uid
+    user="$(stat -f %Su /dev/console 2>/dev/null || true)"
+    if [ -z "$user" ] || [ "$user" = "root" ] || [ "$user" = "loginwindow" ]; then
+        echo "    no user logged in at the console: app preferences kept"
+        return 0
+    fi
+    uid="$(id -u "$user" 2>/dev/null || true)"
+    if [ -z "$uid" ]; then
+        return 0
+    fi
+    if launchctl asuser "$uid" sudo -u "$user" \
+        defaults delete church.thebarn.etheraudio.app >/dev/null 2>&1; then
+        echo "    deleted the app preferences of $user"
+    fi
+    return 0
+}
+
 # remove PATH: deletes a file or directory if present.
 remove() {
     if [ -e "$1" ] || [ -L "$1" ]; then
@@ -125,6 +153,7 @@ remove "$SELF_COPY"
 if [ "$PURGE" -eq 1 ]; then
     remove "$SUPPORT_DIR"
     remove "$LOG_DIR"
+    forget_app_prefs
 else
     if [ -f "$CONFIG" ]; then
         echo "    keeping $CONFIG"
@@ -160,4 +189,11 @@ log "EtherAudio has been removed."
 # nothing.
 echo "    Note: an \"EtherAudio\" entry may remain under System Settings > General >"
 echo "    Login Items. It does nothing now and can be removed there."
+if [ "$PURGE" -eq 0 ]; then
+    # Without --purge the app's preferences stay, including the record that
+    # Open at Login was already set up: a reinstall then does not register
+    # the login item again by itself.
+    echo "    If you remove it and reinstall later, turn on Open at Login in the"
+    echo "    EtherAudio menu (or uninstall with --purge)."
+fi
 

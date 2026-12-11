@@ -2,11 +2,9 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// EtherAudio routing UI for the engine's local JSON API (SPEC section 7).
-// - DOM is built with textContent, never innerHTML: stream names arrive via
-//   SAP from the network and are untrusted.
-// - Tables are reconciled by stream id so polls never steal focus.
-// - Polling pauses while the document is hidden.
+// Routing UI for the engine's JSON API (SPEC 7). DOM via textContent only
+// (SAP names and OS errors are untrusted); tables reconciled by id (polls
+// never steal focus); polling pauses while hidden.
 
 (function () {
 'use strict';
@@ -134,8 +132,8 @@ const IPV4 = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]
 
 class ApiError extends Error {}
 
-/** JSON request against the engine. Resolves to parsed JSON, or null for
- *  204. Rejects with ApiError carrying the engine's `error` message. */
+/** JSON request: parsed JSON (null for 204), or rejects with ApiError
+ *  carrying the engine's `error`. */
 async function api(method, path, body) {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), REQ_TIMEOUT_MS);
@@ -189,8 +187,8 @@ function notify(where, msg, kind) {
 
 // == polling
 
-/** setTimeout-chained poller: never overlaps requests, pauses when the
- *  page is hidden, and can be kicked to run immediately. */
+/** Chained poller: never overlaps requests, pauses while hidden, now()
+ *  runs it at once. */
 function poller(fn, ms) {
   let timer = null, running = false, again = false;
   async function tick() {
@@ -295,6 +293,10 @@ function renderStatus(st) {
   const sr = st.sample_rate ? (st.sample_rate / 1000) + ' kHz' : '—';
   setText($('f-format'), sr + ' · ' + (st.channels_play || 0) + ' out / ' + (st.channels_rec || 0) + ' in');
   setText($('foot-up'), st.uptime_s != null ? 'Engine up ' + fmtDuration(st.uptime_s) : '');
+  // SPEC 7: interface fallback/mismatch, null when fine.
+  const ie = typeof st.interface_error === 'string' ? st.interface_error : '';
+  $('if-warn').hidden = !ie;
+  setText($('if-warn-msg'), ie);
 
   renderClock(st.clock || {});
   const drv = st.driver || {};
@@ -422,8 +424,8 @@ function deleteButton(kind, id, getName) {
   return b;
 }
 
-/** Keyed reconcile of a tbody. Rows carry data-id; existing rows are
- *  updated in place (and only moved when the order changed). */
+/** Keyed tbody reconcile by data-id: rows updated in place, moved only
+ *  when the order changed. */
 function reconcile(tbody, items, create, update) {
   const existing = new Map();
   for (const tr of tbody.children) existing.set(tr.dataset.id, tr);
@@ -457,8 +459,8 @@ function swatch() { return el('span', { class: 'sw-color', attrs: { 'aria-hidden
 
 const streamColor = (kind, i) => (kind === 'tx' ? i : i + 3) % PALETTE;
 
-/** Shared TX/RX table renderer: `cells(f)` builds the kind-specific middle
- *  cells (keeping references on `f`), `fill(f, s)` updates them. */
+/** Shared TX/RX table: `cells(f)` builds the kind-specific cells (refs on
+ *  `f`), `fill(f, s)` updates them. */
 function renderStreams(kind, list, cells, fill) {
   const word = kind === 'tx' ? 'Transmit' : 'Receive';
   setText($(kind + '-count'), list.length);
@@ -468,10 +470,11 @@ function renderStreams(kind, list, cells, fill) {
     const tr = el('tr');
     const f = tr._f = {
       name: nameInput(kind, s.id, word + ' stream'), sub: el('span', { class: 'mono sub2' }),
+      err: el('span', { class: 'sub2 warn-t', hidden: true }),
       sw: enableSwitch(kind, s.id), del: deleteButton(kind, s.id, () => tr._name),
     };
     tr.append(
-      el('td', null, [el('div', { class: 'name-cell' }, [swatch(), el('div', { class: 'stack' }, [f.name, f.sub])])]),
+      el('td', null, [el('div', { class: 'name-cell' }, [swatch(), el('div', { class: 'stack' }, [f.name, f.sub, f.err])])]),
       ...cells(f),
       el('td', { class: 'c' }, [f.sw]),
       el('td', { class: 'act' }, [f.del]),
@@ -483,6 +486,10 @@ function renderStreams(kind, list, cells, fill) {
     tr._name = s.name;
     tr.style.setProperty('--sc', 'var(--s' + streamColor(kind, i) + ')');
     tr.classList.toggle('off', !s.enabled);
+    // SPEC 7: error (not running), else TX dest-clash warning.
+    const e = [s.error, s.warning].find((x) => typeof x === 'string') || '';
+    setText(f.err, e);
+    f.err.hidden = !e;
     updateNameInput(f.name, s.name || '');
     updateSwitch(f.sw, s.enabled, word + ' ' + s.name);
     setAttr(f.del, 'aria-label', 'Delete ' + word.toLowerCase() + ' stream ' + s.name);
@@ -578,9 +585,9 @@ function renderRx(list) {
   ], (f, s) => {
     setText(f.sub, s.source || '');
     setText(f.range, fmtRange(s.first_channel, s.channels, 'In '));
-    const sig = !s.enabled ? 'off' : s.receiving ? 'on' : 'none';
+    const sig = !s.enabled ? 'off' : s.receiving && !s.error ? 'on' : 'none';
     setAttr(f.sig, 'data-s', sig);
-    setText(f.sig, sig === 'on' ? 'Receiving' : sig === 'off' ? 'Off' : 'No packets');
+    setText(f.sig, sig === 'on' ? 'Receiving' : sig === 'off' ? 'Off' : s.error ? 'Error' : 'No packets');
     setText(f.lost, fmtInt(s.lost));
     setText(f.late, fmtInt(s.late));
     f.lost.classList.toggle('warn-t', s.lost > 0);
@@ -723,8 +730,8 @@ async function onRxSubmit(e) {
 
 // == channel map
 
-/** Build the 64-cell grid once. Cells are positioned explicitly so that
- *  stream label bands can overlay rows (16 columns, gap after 8). */
+/** Build the 64-cell grid once, cells placed explicitly so label bands
+ *  can overlay rows (16 columns, gap after 8). */
 function buildGrid(kind) {
   const grid = $('grid-' + kind);
   const cells = [];
@@ -741,8 +748,8 @@ function buildGrid(kind) {
     grid.append(cell);
     cells.push({ cell, bar, lv: -1, cls: -1, db: -120 });
   }
-  // Hover shows the exact level and owner; cells themselves are aria-hidden
-  // (the legend lists the routing for assistive tech).
+  // Hover: exact level and owner. Cells are aria-hidden (the legend
+  // serves assistive tech).
   grid.addEventListener('mouseover', (e) => {
     const c = e.target.closest('.cell');
     if (!c) return;
@@ -763,8 +770,7 @@ function gridPos(ch) {
 const mapStream = (kind) => (s, i) =>
   ({ id: String(s.id), name: s.name, first: s.first_channel, n: s.channels, color: streamColor(kind, i), on: s.enabled });
 
-/** Recompute which stream covers which channel; rebuilds label bands only
- *  when the routing actually changed. */
+/** Recompute channel coverage; rebuilds bands only if routing changed. */
 function renderCoverage() {
   const st = state.status || {};
   const sets = {
@@ -852,8 +858,8 @@ function highlight(kind, id) {
   }
 }
 
-/** Map dBFS to bar fraction (−60..0 → 0..1) and colour class. Runs every
- *  250 ms; touches the DOM only for cells whose value changed. */
+/** dBFS to bar fraction (−60..0 → 0..1) and colour class. Every 250 ms;
+ *  touches the DOM only for changed cells. */
 function renderMeters(m) {
   for (const kind of ['play', 'rec']) {
     const arr = m && Array.isArray(m[kind]) ? m[kind] : null;

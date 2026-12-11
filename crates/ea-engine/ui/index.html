@@ -3,7 +3,7 @@
   This Source Code Form is subject to the terms of the Mozilla Public
   License, v. 2.0. If a copy of the MPL was not distributed with this
   file, You can obtain one at https://mozilla.org/MPL/2.0/.
-  EtherAudio routing UI (SPEC section 7). No external resources: works offline.
+  EtherAudio routing UI (SPEC 7). No external resources.
 -->
 <html lang="en">
 <head>
@@ -56,8 +56,10 @@
 
 <div class="banner" id="offline" role="alert" hidden>
   <strong>Engine not reachable.</strong>
-  <span id="offline-msg">Retrying every second. Audio routing shown below may be out of date.</span>
+  <span id="offline-msg">Retrying every second.</span>
 </div>
+
+<div class="banner" id="if-warn" role="status" hidden><strong>Network interface:</strong> <span id="if-warn-msg"></span></div>
 
 <main id="main">
   <section class="panel" id="sec-map" aria-labelledby="h-map">

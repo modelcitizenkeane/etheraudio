@@ -181,6 +181,39 @@ impl RxRuntime {
         self.socket.as_raw_fd()
     }
 
+    /// Discards every datagram already queued on the socket and returns how
+    /// many there were (at most `max`). Control plane only, before the
+    /// runtime is first published to the rx thread: the socket starts
+    /// receiving when it is created, but the rx thread only polls it once
+    /// the new stream table is published, which comes after the config
+    /// file is saved (with fsync, which can take many milliseconds). Left
+    /// in the queue, the packets that arrived meanwhile reach the rx thread
+    /// all at once on its first wake for the stream, and the older ones
+    /// are counted as `late` although nothing went wrong. Discarding them
+    /// costs at most those few milliseconds at the very start of the
+    /// stream, which would have been silence anyway.
+    pub fn discard_backlog(&self, max: usize) -> usize {
+        let mut buf = [0u8; 64];
+        let mut n = 0;
+        while n < max {
+            // SAFETY: plain non-blocking recv(2) into a valid stack buffer;
+            // a longer datagram is truncated, which discards it as well.
+            let r = unsafe {
+                libc::recv(
+                    self.fd(),
+                    buf.as_mut_ptr().cast(),
+                    buf.len(),
+                    libc::MSG_DONTWAIT,
+                )
+            };
+            if r < 0 {
+                break;
+            }
+            n += 1;
+        }
+        n
+    }
+
     /// Whether a datagram with these addresses belongs to this stream
     /// (several sockets may share a port). RT-safe.
     #[inline]
@@ -283,6 +316,32 @@ mod tests {
             payload_type: 98,
             ts_offset: 0,
         }
+    }
+
+    #[test]
+    fn discard_backlog_empties_the_queue() {
+        let rt = RxRuntime::new(params(None, None), Ipv4Addr::LOCALHOST).unwrap();
+        let port = rt
+            .socket
+            .local_addr()
+            .unwrap()
+            .as_socket_ipv4()
+            .unwrap()
+            .port();
+        let tx = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        for i in 0..5u8 {
+            tx.send_to(&[i; 300], ("127.0.0.1", port)).unwrap();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert_eq!(rt.discard_backlog(3), 3);
+        assert_eq!(rt.discard_backlog(100), 2);
+        assert_eq!(rt.discard_backlog(100), 0);
+        // Later datagrams are received normally.
+        tx.send_to(&[9; 10], ("127.0.0.1", port)).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let mut b = [0u8; 64];
+        let info = net::recv_with_info(rt.fd(), &mut b).unwrap();
+        assert_eq!((info.len, b[0]), (10, 9));
     }
 
     #[test]

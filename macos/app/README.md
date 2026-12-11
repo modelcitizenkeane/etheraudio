@@ -21,7 +21,10 @@ is closed.
 
 - Adds a status item with the `waveform` SF Symbol (template image, so it
   follows light/dark menu bars). The icon changes to
-  `exclamationmark.triangle` when the engine is unreachable or stopped. The
+  `exclamationmark.triangle` when the engine is unreachable or stopped, when
+  it reports an `interface_error` (loopback fallback, configured interface
+  missing; shown as a "Network problem:" line), or when a stream reports an
+  `error` (its socket could not be created; one menu line per stream). The
   driver state alone never shows a warning. The driver refreshes its
   heartbeat at least once a second while it is connected to the engine, and
   on every IO cycle while an app plays or records. The menu shows
@@ -131,3 +134,15 @@ The AppKit/WebKit files need macOS to compile.
 - `uninstall.sh` runs as root and cannot remove a user's login item, but
   once the app is deleted the entry has nothing to launch and does nothing;
   it can be removed under System Settings → General → Login Items.
+  `uninstall.sh --purge` also deletes the app's user defaults (including
+  `LoginItemDefaultApplied`) of the user logged in at the console, so a
+  later reinstall registers the login item again. Without `--purge`, or for
+  other accounts, the flag stays and a reinstall does not register again:
+  turn on **Open at Login** in the menu.
+- Upgrading from the first 0.0.1 alpha build: that build's README said to
+  add EtherAudio under System Settings → General → Login Items by hand. Such
+  an entry is most likely separate from the `SMAppService.mainApp` item the
+  app now registers (not yet checked on a Mac), and the **Open at Login**
+  menu item only controls the latter, so remove the hand-added entry in
+  System Settings; otherwise EtherAudio may be listed twice and keep opening
+  at login after Open at Login is turned off.

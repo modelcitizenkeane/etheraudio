@@ -199,12 +199,11 @@ void EngineLink::Publish(Mapping* m)
     // The IO thread does not use `m` yet. SPEC 3.1: close its play window
     // before driver_state = 1 (a region a previous driver process wrote may
     // still hold that process's window); the IO thread's first write to it
-    // begins a new play timeline.
-    ClosePlayWindow(m->Header());
-    m->Header()->driver_heartbeat_ns.store(clock_.NowNs(), std::memory_order_release);
-    if (ioRunning_) {
-        m->Header()->driver_state.store(EA_DRIVER_STATE_IO_RUNNING, std::memory_order_release);
-    }
+    // begins a new play timeline. driver_state is written in both cases: a
+    // previous driver process that died during IO (coreaudiod crash or
+    // kill) left driver_state = 1 behind, and the engine would otherwise
+    // report IO running and count TX underruns while this process is idle.
+    PrepareNewMapping(m->Header(), ioRunning_, clock_.NowNs());
     const Mapping* old = current_.exchange(m, std::memory_order_acq_rel);
     if (!old) {
         return;

@@ -1021,12 +1021,18 @@ impl PtpPort {
                     );
                 }
             }
-            // Auto mode, and our own dataset beats every qualified master (or none exists).
+            // Auto mode, and our own dataset beats every qualified master (or
+            // none exists). A master that beats us and is still announcing
+            // blocks leading in both roles: a Follower whose parent merely
+            // dropped out of qualification (lost or late Announces) holds
+            // over until the parent qualifies again or times out (and then
+            // serves the normal listen period). A parent that is still
+            // qualified but now advertises a worse dataset than ours does
+            // not block, so we take over at once.
             _ if self.cfg.mode == PtpMode::Auto
+                && !self.better_master_pending(now, &d0)
                 && (self.role == PtpRole::Follower
-                    || (self.role == PtpRole::Listening
-                        && listen_done
-                        && !self.better_master_pending(now, &d0))) =>
+                    || (self.role == PtpRole::Listening && listen_done)) =>
             {
                 self.become_leader(now);
             }
@@ -1298,6 +1304,102 @@ mod tests {
             assert_eq!(p.role(), PtpRole::Follower, "interval {log_interval}");
             assert_eq!(p.gm_identity(), cid(9));
         }
+    }
+
+    /// F1: a following auto port whose master drops out of qualification
+    /// (one late Announce, then three lost) while still announcing must not
+    /// lead; it holds over, times the master out, listens and follows again.
+    #[test]
+    fn follower_does_not_lead_when_parent_only_unqualified() {
+        let mut gcfg = PtpConfig::new(cid(9), 0);
+        gcfg.mode = PtpMode::Leader;
+        gcfg.priority1 = 128;
+        gcfg.log_announce_interval = 0;
+        let mut gm = PtpPort::new(gcfg, 0);
+        let mut p = PtpPort::new(PtpConfig::new(cid(1), 0), 0);
+        let mut t = 0;
+        let mut queue: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut ann_n = 0u64;
+        let mut was_follower = false;
+        while t <= 40 * S {
+            gm.on_tick(t);
+            for o in drain(&mut gm) {
+                if o.msg_type == MessageType::Announce {
+                    ann_n += 1;
+                    // Announce #20 arrives 30 ms late; #21..#23 are lost.
+                    if (21..=23).contains(&ann_n) {
+                        continue;
+                    }
+                    let d = if ann_n == 20 { 30 * MS } else { 0 };
+                    queue.push((t + d, o.bytes.clone()));
+                }
+            }
+            queue.retain(|(at, b)| {
+                if *at <= t {
+                    p.on_general_message(b, t, Ipv4Addr::new(10, 0, 0, 9));
+                    false
+                } else {
+                    true
+                }
+            });
+            p.on_tick(t);
+            for o in drain(&mut p) {
+                assert!(
+                    !matches!(o.msg_type, MessageType::Announce | MessageType::Sync),
+                    "auto port sent {:?} at {} ms while its master was still announcing",
+                    o.msg_type,
+                    t / MS
+                );
+            }
+            was_follower |= p.role() == PtpRole::Follower;
+            t += 10 * MS;
+        }
+        assert!(was_follower);
+        assert_eq!(p.role(), PtpRole::Follower);
+        assert_eq!(p.gm_identity(), cid(9));
+    }
+
+    /// F1 counterpart: a following auto port whose (still qualified) parent
+    /// starts advertising a worse dataset than ours takes over at once.
+    #[test]
+    fn follower_leads_when_parent_becomes_worse() {
+        let mut gcfg = PtpConfig::new(cid(9), 0);
+        gcfg.mode = PtpMode::Leader;
+        gcfg.priority1 = 100;
+        gcfg.log_announce_interval = 0;
+        let mut gm = PtpPort::new(gcfg, 0);
+        let mut p = PtpPort::new(PtpConfig::new(cid(1), 0), 0);
+        let mut t = 0;
+        let mut worse_at = None;
+        let mut led_at = None;
+        while t <= 20 * S {
+            if worse_at.is_none() && p.role() == PtpRole::Follower && t >= 5 * S {
+                let mut c = gm.config().clone();
+                c.priority1 = 255;
+                gm.set_config(c, t);
+                worse_at = Some(t);
+            }
+            gm.on_tick(t);
+            for o in drain(&mut gm) {
+                if o.msg_type == MessageType::Announce {
+                    p.on_general_message(&o.bytes, t, Ipv4Addr::new(10, 0, 0, 9));
+                }
+            }
+            p.on_tick(t);
+            drain(&mut p);
+            if led_at.is_none() && p.role() == PtpRole::Leader {
+                led_at = Some(t);
+            }
+            t += 10 * MS;
+        }
+        let worse_at = worse_at.expect("port never followed the better master");
+        let led_at = led_at.expect("port never took over from the worse master");
+        assert!(
+            led_at >= worse_at && led_at - worse_at <= 2 * S,
+            "took over {} ms after the master got worse",
+            (led_at - worse_at) / MS
+        );
+        assert_eq!(p.gm_identity(), cid(1));
     }
 
     #[test]

@@ -69,11 +69,32 @@ impl Client {
     }
 }
 
+/// `s` safe to print to a terminal: control characters (C0, DEL, C1,
+/// which start escape sequences) and Unicode bidirectional overrides
+/// (which visually reorder text) become `?`. Server-supplied strings can
+/// come from the network (SAP stream names) and are always printed through
+/// this.
+pub fn printable(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            let bidi = matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+            if c.is_control() || bidi {
+                '?'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 /// Formats an HTTP error, using the API's `{ "error": ... }` body if any.
 pub fn error_message(code: u16, body: &str) -> String {
     match serde_json::from_str::<Value>(body) {
         Ok(v) if v["error"].is_string() => {
-            format!("{} (HTTP {code})", v["error"].as_str().unwrap_or(""))
+            format!(
+                "{} (HTTP {code})",
+                printable(v["error"].as_str().unwrap_or(""))
+            )
         }
         _ => format!("HTTP {code}"),
     }
@@ -97,6 +118,21 @@ mod tests {
             "bad channels (HTTP 400)"
         );
         assert_eq!(error_message(502, "<html>"), "HTTP 502");
+        assert_eq!(
+            error_message(400, r#"{"error":"bad \u001b[2Jname"}"#),
+            "bad ?[2Jname (HTTP 400)"
+        );
+    }
+
+    #[test]
+    fn printable_strips_terminal_controls() {
+        assert_eq!(printable("Stage L/R"), "Stage L/R");
+        assert_eq!(printable("Chör 1-8 \u{1F3B5}"), "Chör 1-8 \u{1F3B5}");
+        assert_eq!(
+            printable("a\x1b]52;c;QQ==\x07b\x1b[1Ac\u{9b}2Kd\u{7f}\n\r\t"),
+            "a?]52;c;QQ==?b?[1Ac?2Kd????"
+        );
+        assert_eq!(printable("x\u{202E}gnp.exe\u{2066}y"), "x?gnp.exe?y");
     }
 
     #[test]

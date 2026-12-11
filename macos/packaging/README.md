@@ -71,7 +71,8 @@ Partial rebuilds: `--skip-engine`, `--skip-driver`, `--skip-app` reuse the
 previous outputs.
 
 `tests/test-gatekeeper-note.sh` checks the not-notarized reminder that
-`build.sh` prints (bash only, runs on any OS).
+`build.sh` prints, and `tests/test-uninstall-prefs.sh` checks how
+`uninstall.sh --purge` deletes the app preferences (bash only, run on any OS).
 
 ## Installing on other Macs (pkg not notarized)
 
@@ -139,14 +140,31 @@ driver IPC.
 
 ```sh
 sudo "/Library/Application Support/EtherAudio/uninstall.sh"            # keeps config and logs
-sudo "/Library/Application Support/EtherAudio/uninstall.sh" --purge    # removes everything
+sudo "/Library/Application Support/EtherAudio/uninstall.sh" --purge    # also config, logs, app preferences
 ```
 
 The script unloads the daemon, quits the app, deletes the installed files,
 runs `pkgutil --forget` for every `church.thebarn.etheraudio.*` receipt and
-restarts coreaudiod. The app's "Open at Login" entry is a per-user login
-item that root cannot remove; with the app gone it does nothing, and it can be
-removed under System Settings > General > Login Items.
+restarts coreaudiod. `--purge` also deletes
+`/Library/Application Support/EtherAudio` (configuration), `/Library/Logs/EtherAudio`
+and the app's preferences (`defaults` domain `church.thebarn.etheraudio.app`:
+routing window frame and the Open at Login first-launch flag) of the user
+logged in at the console. Other accounts keep their app preferences; remove
+them with `defaults delete church.thebarn.etheraudio.app` as that user.
+
+The app's "Open at Login" entry is a per-user login item that root cannot
+remove; with the app gone it does nothing, and it can be removed under
+System Settings > General > Login Items. The app registers that item only
+on its first launch for a user, and remembers that it did in its
+preferences. After an uninstall without `--purge` (or for another account),
+a reinstall therefore does not create the login item again: turn on
+**Open at Login** in the EtherAudio menu.
+
+Upgrading from the first 0.0.1 alpha build: its app README said to add
+EtherAudio under System Settings > General > Login Items by hand. The app
+now adds its own entry, so remove the hand-added one there; otherwise
+EtherAudio may be listed twice and keep opening at login after **Open at
+Login** is turned off in the menu (the menu only controls its own entry).
 
 ## Troubleshooting
 

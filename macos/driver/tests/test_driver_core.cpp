@@ -325,6 +325,18 @@ void TestStoreMax()
     CHECK_EQ_U64(a.load(), 101);
     StoreMaxRelease(a, 101);
     CHECK_EQ_U64(a.load(), 101);
+
+    // PublishPlayWrittenUntil (SPEC 3.1): same max semantics on the header
+    // field. Its release fence cannot be observed on x86; the CTest
+    // driver_play_publish_fence checks the source keeps it and that
+    // WritePlayback publishes only through it.
+    FakeRegion r;
+    ea_shm_header_t* h = r.header();
+    h->play_written_until.store(1000);
+    PublishPlayWrittenUntil(h, 900);
+    CHECK_EQ_U64(h->play_written_until.load(), 1000);
+    PublishPlayWrittenUntil(h, 1048);
+    CHECK_EQ_U64(h->play_written_until.load(), 1048);
 }
 
 float Val(uint64_t t, uint32_t c)
@@ -1003,6 +1015,157 @@ void TestPlaybackStaleFrames()
     }
 }
 
+// RT-A regression: a HAL cycle still timed on the previous device timeline
+// right after a new origin was chosen must not start a play timeline far in
+// the future (which would mute every correctly timed write for as long as
+// IO had already run). PlaybackWriter drops it and the next correctly timed
+// write begins the new play timeline.
+void TestPlaybackWriterStaleTimestamp()
+{
+    // Bounds of PlayWriteTimePlausible.
+    {
+        const uint64_t m = 100000000;
+        CHECK(PlayWriteTimePlausible(m, m));
+        CHECK(PlayWriteTimePlausible(m - EA_PLAY_VALID_FRAMES, m));
+        CHECK(!PlayWriteTimePlausible(m - EA_PLAY_VALID_FRAMES - 1, m));
+        CHECK(PlayWriteTimePlausible(m + EA_RING_FRAMES, m));
+        CHECK(!PlayWriteTimePlausible(m + EA_RING_FRAMES + 1, m));
+        // Near media 0 and UINT64_MAX: no wrap-around.
+        CHECK(PlayWriteTimePlausible(0, 5));
+        CHECK(!PlayWriteTimePlausible(UINT64_MAX - 5, 5));
+        CHECK(PlayWriteTimePlausible(UINT64_MAX, UINT64_MAX - 3));
+        CHECK(!PlayWriteTimePlausible(0, UINT64_MAX - 3));
+    }
+
+    const uint32_t n = 512;
+    std::vector<float> loud(size_t(n) * EA_MAX_CHANNELS, 0.5f);
+    FakeRegion r;
+    StartIO(r);
+    const uint64_t inst = r.header()->engine_instance;
+    const int dummy = 0;
+    const void* mapping = &dummy;
+
+    DeviceClock clk;
+    PlaybackWriter player;
+    player.Reset();
+    uint64_t now = 1000000000000ull;
+    ClockAnchor eng = ClockAnchor::Nominal(now, 48000ull * 3600 * 24 * 365 * 50, 1);
+    EngineClockObservation obs;
+    obs.live = true;
+    obs.instance = inst;
+    obs.anchor = eng;
+    clk.Update(now, obs);
+    const uint64_t o1 = clk.Origin();
+
+    // HAL output buffer for "now": one buffer ahead of M(now).
+    auto devTime = [&](uint64_t origin) {
+        return double(eng.MediaAtU64(now) + n - origin);
+    };
+
+    // A few minutes' worth of IO at the start of the session...
+    for (int i = 0; i < 100; i++) {
+        CHECK(player.Write(r.base, mapping, clk, now, devTime(o1), loud.data(), n));
+        now += 10666667;
+    }
+    // ...and one hour later (the session kept running).
+    now += 3600ull * 1000000000ull;
+    clk.Update(now, obs);
+    CHECK(player.Write(r.base, mapping, clk, now, devTime(o1), loud.data(), n));
+    CHECK_EQ_U64(SentNonZeroFrames(r, 1, 0, UINT64_MAX) > 0, 1);
+
+    // The engine clock steps by +2 ms (new epoch): GetZeroTimeStamp picks a
+    // new origin about one hour of frames after the old one.
+    eng = ClockAnchor::Nominal(now, eng.MediaAtU64(now) + 96, 2);
+    obs.anchor = eng;
+    clk.Update(now, obs);
+    const uint64_t o2 = clk.Origin();
+    CHECK(o2 - o1 > 48000ull * 3500);
+    CHECK_EQ_U64(clk.Epoch(), 2);
+
+    // One cycle still carries a device time on the old timeline: dropped,
+    // nothing is published, no play timeline begins there.
+    const uint64_t pwuBefore = r.header()->play_written_until.load();
+    CHECK(!player.Write(r.base, mapping, clk, now, devTime(o1), loud.data(), n));
+    CHECK_EQ_U64(player.ImplausibleWrites(), 1);
+    CHECK_EQ_U64(r.header()->play_written_until.load(), pwuBefore);
+    CHECK_EQ_U64(r.header()->play_epoch.load(), 1);
+
+    // The HAL resyncs: the very first correctly timed write is sent, and
+    // every one after it.
+    now += 10666667;
+    uint64_t sent = 0;
+    for (int i = 0; i < 200; i++) {
+        const uint64_t start = eng.MediaAtU64(now) + n;
+        CHECK(player.Write(r.base, mapping, clk, now, devTime(o2), loud.data(), n));
+        sent += SentNonZeroFrames(r, 2, start, start + n) == n ? 1 : 0;
+        now += 10666667;
+    }
+    CHECK_EQ_U64(sent, 200);
+    CHECK_EQ_U64(player.ImplausibleWrites(), 1);
+    const uint64_t vf = r.header()->play_valid_from.load();
+    const uint64_t mNow = eng.MediaAtU64(now);
+    CHECK(vf <= mNow + EA_RING_FRAMES);
+    CHECK_EQ_U64(r.header()->play_epoch.load(), 2);
+
+    // Without the filter (the bug): the stale write would have started the
+    // timeline about an hour in the future, and the correct writes after it
+    // would all be dropped as rewrites older than the window.
+    {
+        FakeRegion r2;
+        StartIO(r2);
+        WritePlayback(r2.base, o2 + uint64_t(devTime(o1)), loud.data(), n, true, 2);
+        const uint64_t start = eng.MediaAtU64(now) + n;
+        WritePlayback(r2.base, start, loud.data(), n, false, 2);
+        CHECK_EQ_U64(SentNonZeroFrames(r2, 2, start, start + n), 0);
+    }
+
+    // A dropped write does not consume the new-timeline state: after a
+    // mapping change the first plausible write still begins a new timeline.
+    {
+        const int other = 0;
+        CHECK(!player.Write(r.base, &other, clk, now, devTime(o1), loud.data(), n));
+        CHECK(player.Write(r.base, &other, clk, now, devTime(o2), loud.data(), n));
+        CHECK_EQ_U64(r.header()->play_valid_from.load(), eng.MediaAtU64(now) + n);
+    }
+
+    // A wildly early time (before the window) is dropped too.
+    CHECK(!player.Write(
+        r.base, mapping, clk, now, devTime(o2) - 2.0 * EA_RING_FRAMES, loud.data(), n));
+    // Not representable: dropped without counting as implausible.
+    const uint64_t before = player.ImplausibleWrites();
+    CHECK(!player.Write(r.base, mapping, clk, now, -double(o2) - 1e6, loud.data(), n));
+    CHECK_EQ_U64(player.ImplausibleWrites(), before);
+}
+
+// RT-C / F2 regression: a newly mapped region gets driver_state from this
+// driver process's IO state, so driver_state = 1 left by a driver process
+// that died during IO is cleared when a new one connects while idle.
+void TestPrepareNewMapping()
+{
+    FakeRegion r;
+    auto* h = r.header();
+    // A dead driver process left IO running with an open window.
+    h->driver_state.store(EA_DRIVER_STATE_IO_RUNNING);
+    std::vector<float> loud(size_t(512) * EA_MAX_CHANNELS, 0.5f);
+    WritePlayback(r.base, 5000000, loud.data(), 512, true, 0);
+    CHECK(SentFrames(r, 0, 0, UINT64_MAX) > 0);
+
+    PrepareNewMapping(h, false, 777);
+    CHECK_EQ_U64(h->driver_state.load(), EA_DRIVER_STATE_IDLE);
+    CHECK_EQ_U64(h->play_valid_from.load(), EA_PLAY_WINDOW_CLOSED);
+    CHECK_EQ_U64(h->driver_heartbeat_ns.load(), 777);
+    CHECK_EQ_U64(SentFrames(r, 0, 0, UINT64_MAX), 0);
+
+    // A new mapping while IO runs: state 1, window closed until the first
+    // write of the new play timeline.
+    WritePlayback(r.base, 6000000, loud.data(), 512, true, 0);
+    PrepareNewMapping(h, true, 888);
+    CHECK_EQ_U64(h->driver_state.load(), EA_DRIVER_STATE_IO_RUNNING);
+    CHECK_EQ_U64(h->play_valid_from.load(), EA_PLAY_WINDOW_CLOSED);
+    CHECK_EQ_U64(h->driver_heartbeat_ns.load(), 888);
+    CHECK_EQ_U64(SentFrames(r, 0, 0, UINT64_MAX), 0);
+}
+
 // SPEC 4 Mach reply status: 0 ok, 1 NOT_READY, 2 BAD_VERSION, and on error
 // the descriptor carries MACH_PORT_NULL (crates/ea-core/src/mach_ipc.rs uses
 // the same numbers and checks them against etheraudio_ipc.h).
@@ -1043,6 +1206,8 @@ int main()
     TestStoreMax();
     TestRings();
     TestPlaybackStaleFrames();
+    TestPlaybackWriterStaleTimestamp();
+    TestPrepareNewMapping();
     TestReadRecord();
     TestDeviceToMedia();
     TestDeviceClock();

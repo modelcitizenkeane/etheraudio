@@ -12,13 +12,15 @@ use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use ea_core::hostclock;
-use ea_core::shm::PosixShm;
+use ea_core::shm::{
+    PosixShm, DRIVER_STATE_IDLE, DRIVER_STATE_IO_RUNNING, EA_MAX_IO_FRAMES, EA_PLAY_WINDOW_CLOSED,
+};
 use serde_json::Value;
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
@@ -55,7 +57,18 @@ impl EngineProc {
     /// Writes `config` to a private temp dir and starts the engine on
     /// interface `lo` with the given extra arguments. Waits until the API
     /// answers.
-    pub fn start(name: &str, mut config: Value, extra: &[&str]) -> EngineProc {
+    pub fn start(name: &str, config: Value, extra: &[&str]) -> EngineProc {
+        Self::start_opts(name, config, extra, true)
+    }
+
+    /// Like [`Self::start`]; with `interface_lo` false no `--interface`
+    /// override is passed, so the config's `interface` is used.
+    pub fn start_opts(
+        name: &str,
+        mut config: Value,
+        extra: &[&str],
+        interface_lo: bool,
+    ) -> EngineProc {
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         let pid = std::process::id();
         let dir = std::env::temp_dir().join(format!("ea-it-{pid}-{n}-{name}"));
@@ -68,16 +81,11 @@ impl EngineProc {
         let shm_name = format!("/eait-{pid}-{n}");
         let log = std::fs::File::create(dir.join("engine.log")).unwrap();
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_etheraudiod"));
-        cmd.arg("--config")
-            .arg(&cfg_path)
-            .args([
-                "--interface",
-                "lo",
-                "--shm-name",
-                &shm_name,
-                "--log-level",
-                "info",
-            ])
+        cmd.arg("--config").arg(&cfg_path);
+        if interface_lo {
+            cmd.args(["--interface", "lo"]);
+        }
+        cmd.args(["--shm-name", &shm_name, "--log-level", "info"])
             .args(extra)
             .stdin(Stdio::null())
             .stdout(log.try_clone().unwrap())
@@ -198,6 +206,23 @@ impl EngineProc {
         }
     }
 
+    /// Waits up to `timeout` for the engine to exit by itself; returns its
+    /// status, or None if it is still running.
+    pub fn wait_exit(&mut self, timeout: Duration) -> Option<ExitStatus> {
+        let t0 = Instant::now();
+        loop {
+            let child = self.child.as_mut().expect("running");
+            if let Some(st) = child.try_wait().unwrap() {
+                self.child = None;
+                return Some(st);
+            }
+            if t0.elapsed() > timeout {
+                return None;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    }
+
     /// Polls `f` every 50 ms until it returns Some or `timeout` passes.
     pub fn wait_for<T>(
         &self,
@@ -235,45 +260,174 @@ impl Drop for EngineProc {
     }
 }
 
-/// A fake driver thread: keeps `driver_state = 1` and writes `signal(t,
-/// ch)` for all 64 channels about 10 ms ahead of the media clock into the
-/// play ring, advancing `play_written_until`.
+/// How far ahead of the media clock the fake driver keeps the play ring
+/// written: 40 ms. A real HAL client writes about one IO buffer ahead;
+/// the fake driver is an ordinary (not real-time) thread, so it keeps a
+/// larger margin to ride out scheduling stalls of the test machine.
+pub const DRIVER_AHEAD_FRAMES: u64 = 1920;
+
+/// Frames the fake driver writes between two publications of
+/// `play_written_until` (at most `EA_MAX_IO_FRAMES`).
+const WRITE_CHUNK_FRAMES: u64 = 240;
+
+/// One play timeline the fake driver began (SPEC 3.1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Timeline {
+    /// `play_valid_from`: first media time of the timeline.
+    pub start: u64,
+    /// `play_epoch` it was written on.
+    pub epoch: u32,
+    /// The signal variant it writes.
+    pub variant: u32,
+    /// The engine's clock epoch when it began.
+    pub clock_epoch: u32,
+}
+
+/// Knobs and observations shared between a test and its [`FakeDriver`].
+#[derive(Default)]
+pub struct DriverCtl {
+    /// `(epoch_offset << 32) | variant`, one atomic so the driver never
+    /// sees half of a change. `epoch_offset` is added to the engine's
+    /// clock epoch to get the epoch the driver writes its play timeline on:
+    /// 0 is correct, anything else makes it write on a foreign epoch, which
+    /// the engine must send as silence. `variant` is passed to the signal
+    /// function. A change of either begins a new timeline.
+    mode: AtomicU64,
+    /// Gaps zero-filled on the same timeline (the driver thread stalled a
+    /// little), for diagnostics.
+    pub gap_fills: AtomicU64,
+    /// Every timeline begun so far, in order.
+    pub timelines: Mutex<Vec<Timeline>>,
+}
+
+impl DriverCtl {
+    /// Sets the epoch offset and signal variant (see `mode`).
+    pub fn set(&self, epoch_offset: u32, variant: u32) {
+        self.mode.store(
+            (epoch_offset as u64) << 32 | variant as u64,
+            Ordering::Relaxed,
+        );
+    }
+
+    /// `(epoch_offset, variant)`.
+    pub fn get(&self) -> (u32, u32) {
+        let m = self.mode.load(Ordering::Relaxed);
+        ((m >> 32) as u32, m as u32)
+    }
+
+    /// The timelines begun so far.
+    pub fn timelines(&self) -> Vec<Timeline> {
+        self.timelines.lock().unwrap().clone()
+    }
+}
+
+/// A fake driver thread that follows the SPEC 3.1 play-ring contract like
+/// the real driver's IO callback:
+///
+/// - IO start: closes the play window, then sets `driver_state = 1`.
+/// - Every ~2 ms ("IO cycle") it writes `signal(t, ch, variant)` for all
+///   64 channels up to [`DRIVER_AHEAD_FRAMES`] ahead of the media clock and
+///   publishes `play_written_until` after the frames are in the ring.
+/// - It begins a new play timeline (`BeginPlayTimeline`: close window,
+///   `play_epoch`, `play_written_until`, `play_valid_from`) on its first
+///   write, when the clock epoch, the epoch offset or the signal variant
+///   ([`DriverCtl::set`]) changes, when it finds the window closed, and when it
+///   fell behind by more than one write (like skipped HAL cycles). A
+///   smaller gap is written as silence together with the frames.
+/// - IO stop: `driver_state = 0`, then closes the window.
 pub struct FakeDriver {
     stop: Arc<AtomicBool>,
+    pub ctl: Arc<DriverCtl>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl FakeDriver {
-    pub fn start(shm_name: &str, signal: fn(u64, usize) -> f32) -> FakeDriver {
+    pub fn start(
+        shm_name: &str,
+        signal: impl Fn(u64, usize, u32) -> f32 + Send + 'static,
+    ) -> FakeDriver {
+        Self::start_with(shm_name, Arc::new(DriverCtl::default()), signal)
+    }
+
+    pub fn start_with(
+        shm_name: &str,
+        ctl: Arc<DriverCtl>,
+        signal: impl Fn(u64, usize, u32) -> f32 + Send + 'static,
+    ) -> FakeDriver {
         let shm = PosixShm::open(shm_name).expect("open shm");
         let stop = Arc::new(AtomicBool::new(false));
-        let s2 = Arc::clone(&stop);
+        let (s2, c2) = (Arc::clone(&stop), Arc::clone(&ctl));
         let thread = std::thread::spawn(move || {
             let h = shm.header();
             let ring = shm.play_ring();
-            h.driver_state.store(1, Ordering::Release);
-            let mut written = 0u64;
+            // StartIO: close the window before driver_state = 1.
+            h.close_play_window();
+            h.driver_state
+                .store(DRIVER_STATE_IO_RUNNING, Ordering::Release);
+            // Current timeline: (play_epoch, variant, clock epoch); None =
+            // no timeline yet.
+            let mut cur: Option<(u32, u32, u32)> = None;
             while !s2.load(Ordering::Relaxed) {
                 let now = hostclock::host_ns();
                 h.driver_heartbeat_ns.store(now, Ordering::Release);
                 if let Some(a) = h.read_clock_blocking() {
                     let m = a.media_at_u64(now);
-                    if written < m || written > m + 4800 {
-                        written = m;
-                    }
-                    let target = m + 480;
-                    if target > written {
-                        ring.fill_with(written, (target - written) as usize, 0, 64, signal);
-                        written = target;
-                        h.play_written_until.fetch_max(written, Ordering::Release);
+                    let (offset, variant) = c2.get();
+                    let epoch = a.epoch.wrapping_add(offset);
+                    let target = m + DRIVER_AHEAD_FRAMES;
+                    // This cycle writes [t, target): "now" or, if the last
+                    // cycle already wrote past now, from where it stopped.
+                    let p = h.play_written_until.load(Ordering::Relaxed);
+                    let t = p.max(m);
+                    let n = target.saturating_sub(t);
+                    let same = cur == Some((epoch, variant, a.epoch))
+                        && h.play_valid_from.load(Ordering::Relaxed) != EA_PLAY_WINDOW_CLOSED;
+                    let gap = t - p;
+                    let begin = !same || gap > n || gap + n > EA_MAX_IO_FRAMES as u64;
+                    // Writes [from, target) and publishes it in chunks, so
+                    // the frames needed first are published first (a debug
+                    // build computes the test signals slowly).
+                    let write = |from: u64| {
+                        let mut c = from;
+                        while c < target {
+                            let e = (c + WRITE_CHUNK_FRAMES).min(target);
+                            ring.fill_with(c, (e - c) as usize, 0, 64, |tt, ch| {
+                                signal(tt, ch, variant)
+                            });
+                            h.publish_play_written_until(e);
+                            c = e;
+                        }
+                    };
+                    if begin {
+                        let t0 = m;
+                        h.begin_play_timeline(t0, epoch);
+                        cur = Some((epoch, variant, a.epoch));
+                        c2.timelines.lock().unwrap().push(Timeline {
+                            start: t0,
+                            epoch,
+                            variant,
+                            clock_epoch: a.epoch,
+                        });
+                        write(t0);
+                    } else if n > 0 {
+                        if gap > 0 {
+                            // Same timeline, small gap: silence together
+                            // with the frames (one publication).
+                            ring.zero_range(p, t);
+                            c2.gap_fills.fetch_add(1, Ordering::Relaxed);
+                        }
+                        write(t);
                     }
                 }
                 std::thread::sleep(Duration::from_millis(2));
             }
-            h.driver_state.store(0, Ordering::Release);
+            // StopIO: driver_state = 0, then close the window.
+            h.driver_state.store(DRIVER_STATE_IDLE, Ordering::Release);
+            h.close_play_window();
         });
         FakeDriver {
             stop,
+            ctl,
             thread: Some(thread),
         }
     }

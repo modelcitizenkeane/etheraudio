@@ -15,9 +15,12 @@
 //   - header validation and engine liveness (SPEC 3, 3.2)
 //   - ring index math and ring copy helpers for the IO paths (SPEC 3, 3.1)
 //   - the play timeline protocol: PlanPlayback / WritePlayback (SPEC 3.1)
+//   - PrepareNewMapping: driver-side state of a newly mapped region
 //   - host tick <-> ns conversion (mach_timebase_info numer/denom)
 //   - classification of the engine's Mach reply status (SPEC 4)
 //   - DeviceClock: origin / seed / free-run state machine (SPEC 3.2)
+//   - PlaybackWriter: the IO thread's playback path (timeline detection,
+//     implausible write filter)
 //
 // Real-time safety: every function marked "RT-safe" performs no allocation,
 // takes no lock, makes no system call and does not log. They are used on the
@@ -473,6 +476,23 @@ inline void ClosePlayWindow(ea_shm_header_t* h) noexcept
     h->play_valid_from.store(EA_PLAY_WINDOW_CLOSED, std::memory_order_release);
 }
 
+/// Prepares a region the driver has just mapped, before the IO thread can
+/// see it (EngineLink::Publish; SPEC 3, 3.1): closes its play window (a
+/// previous driver process may have left its window open), refreshes
+/// driver_heartbeat_ns and sets driver_state to this process's IO state. A
+/// driver process that died during IO (coreaudiod crash or kill) never ran
+/// StopIO, so driver_state = 1 may still be in the engine's region; writing
+/// IDLE here clears it as soon as a new driver process connects while no IO
+/// runs. The window is closed before driver_state can become 1. Not used on
+/// the IO thread, but RT-safe.
+inline void PrepareNewMapping(ea_shm_header_t* h, bool ioRunning, uint64_t nowNs) noexcept
+{
+    ClosePlayWindow(h);
+    h->driver_heartbeat_ns.store(nowNs, std::memory_order_release);
+    h->driver_state.store(ioRunning ? EA_DRIVER_STATE_IO_RUNNING : EA_DRIVER_STATE_IDLE,
+        std::memory_order_release);
+}
+
 /// Begins a play timeline at media time `start` on clock epoch `epoch`
 /// (SPEC 3.1, before its first frames are written). The order matters: the
 /// window is closed first, so an engine that reads the new start can never
@@ -486,6 +506,23 @@ inline void BeginPlayTimeline(ea_shm_header_t* h, uint64_t start, uint32_t epoch
     h->play_epoch.store(epoch, std::memory_order_release);
     h->play_written_until.store(start, std::memory_order_release);
     h->play_valid_from.store(start, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_release);
+}
+
+/// Publishes frames written on the current play timeline (SPEC 3.1):
+/// play_written_until = max(play_written_until, end) (release), then a
+/// release fence before any further ring frames are written. The fence is
+/// required: a release store (or release CAS) orders only the accesses
+/// before it, so without the fence the next frames' ring stores could become
+/// visible before the new play_written_until on arm64, and an engine reader
+/// that copied such a lapped frame could reload the older value and accept
+/// it in play_window_intact. Mirrors ea_core ShmHeader::
+/// publish_play_written_until. Every publication of play_written_until on a
+/// running timeline must go through this function. RT-safe (one CAS and one
+/// `dmb ish` on arm64; no instruction on x86).
+inline void PublishPlayWrittenUntil(ea_shm_header_t* h, uint64_t end) noexcept
+{
+    StoreMaxRelease(h->play_written_until, end);
     std::atomic_thread_fence(std::memory_order_release);
 }
 
@@ -551,7 +588,8 @@ inline PlaybackPlan PlanPlayback(uint64_t validFrom,
 
 /// Playback (SPEC 3.1): writes `frames` frames for media time mediaStart on
 /// clock epoch `epoch` into the play ring of the region at `base` and
-/// publishes them (play_written_until = max(...), release).
+/// publishes them (PublishPlayWrittenUntil: max(...), release, then a
+/// release fence).
 ///
 /// `newTimeline` must be true for the first write after the device clock
 /// started a new timeline (StartIO, new origin after a clock step, or
@@ -590,7 +628,8 @@ inline void WritePlayback(void* base,
                 plan.writeFrom,
                 src + size_t(plan.writeFrom - mediaStart) * EA_MAX_CHANNELS,
                 uint32_t(plan.end - plan.writeFrom));
-            StoreMaxRelease(h->play_written_until, plan.end);
+            // Release CAS plus release fence (SPEC 3.1 lap check).
+            PublishPlayWrittenUntil(h, plan.end);
         }
         mediaStart += n;
         src += size_t(n) * EA_MAX_CHANNELS;
@@ -828,6 +867,89 @@ private:
     uint64_t reseed_ = 0;
     uint64_t generation_ = 0;
     ClockAnchor anchor_;
+};
+
+// ---------------------------------------------------------------------------
+// Playback path of the IO thread (EtherAudioDevice::OnWriteMixedOutput)
+// ---------------------------------------------------------------------------
+
+/// True if a playback write starting at media time `media` is plausible at
+/// media time `mediaNow` (the engine's M(now)): not more than
+/// EA_PLAY_VALID_FRAMES in the past and not more than EA_RING_FRAMES in the
+/// future. Core Audio hands output a little ahead of the time it is
+/// presented (at most a few IO buffers), so a write outside these bounds
+/// carries a sample time that does not belong to the current device
+/// timeline, e.g. one HAL cycle still timed on the previous timeline right
+/// after a new origin was chosen: its media time is then off by
+/// (new origin - old origin), about as long as IO had run. Starting a play
+/// timeline there would mute every correctly timed write until real time
+/// caught up with it. RT-safe.
+inline bool PlayWriteTimePlausible(uint64_t media, uint64_t mediaNow) noexcept
+{
+    const uint64_t lo = mediaNow > EA_PLAY_VALID_FRAMES ? mediaNow - EA_PLAY_VALID_FRAMES : 0;
+    const uint64_t hi =
+        mediaNow <= UINT64_MAX - EA_RING_FRAMES ? mediaNow + EA_RING_FRAMES : UINT64_MAX;
+    return media >= lo && media <= hi;
+}
+
+/// IO-thread state of the playback path: maps a HAL output buffer to media
+/// time through the device clock, drops implausibly timed writes, and starts
+/// a new play timeline on the first write of a new device timeline or
+/// mapping (SPEC 3.1). Not thread-safe: used only on the HAL IO path (and in
+/// StartIO, which libASPL serialises with it). RT-safe.
+class PlaybackWriter
+{
+public:
+    /// The next write begins a new play timeline (first StartIO).
+    void Reset() noexcept
+    {
+        mapping_ = nullptr;
+    }
+
+    /// Writes `frames` frames of `src` for HAL device sample time
+    /// `deviceSampleTime` into the region at `base`. `mapping` identifies
+    /// the region (a new value begins a new play timeline); `clock` must
+    /// follow that region's live engine (EtherAudioDevice::IoMapping
+    /// checked it). Returns false if the write was discarded (time not
+    /// representable, or implausible: see PlayWriteTimePlausible). A
+    /// discarded write does not consume the "new timeline" state, so the
+    /// next plausible write still begins a new play timeline. RT-safe.
+    bool Write(void* base,
+        const void* mapping,
+        const DeviceClock& clock,
+        uint64_t nowNs,
+        double deviceSampleTime,
+        const float* src,
+        uint32_t frames) noexcept
+    {
+        uint64_t media = 0;
+        if (!DeviceToMedia(clock.Origin(), deviceSampleTime, &media)) {
+            return false;
+        }
+        if (!PlayWriteTimePlausible(media, clock.Anchor().MediaAtU64(nowNs))) {
+            implausible_.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        const bool newTimeline = generation_ != clock.Generation() || mapping_ != mapping;
+        generation_ = clock.Generation();
+        mapping_ = mapping;
+        WritePlayback(base, media, src, frames, newTimeline, clock.Epoch());
+        return true;
+    }
+
+    /// Number of writes dropped as implausibly timed (diagnostics; may be
+    /// read from any thread).
+    uint64_t ImplausibleWrites() const noexcept
+    {
+        return implausible_.load(std::memory_order_relaxed);
+    }
+
+private:
+    // DeviceClock::Generation() and mapping of the last playback write, to
+    // detect the first write of a new timeline.
+    uint64_t generation_ = 0;
+    const void* mapping_ = nullptr;
+    std::atomic<uint64_t> implausible_{0};
 };
 
 } // namespace etheraudio

@@ -141,13 +141,12 @@ fn run(args: args::Args) -> Result<(), String> {
         return Ok(());
     };
     let iface = selected.iface.clone();
+    // For netwatch: a later change of the setting to automatic (SPEC 7).
+    let started_wanted = wanted.clone();
     let ip = iface.ipv4.expect("selection guarantees an IPv4 address");
     if let Some(w) = &selected.warning {
         log::warn!("{w}");
     }
-    // Automatic destinations are saved for good (SPEC 7): never from a
-    // loopback interface that was only a fallback.
-    let persist_auto_dests = !(iface.loopback && selected.auto);
     let clock_identity = match iface.usable_mac() {
         Some(mac) => ClockIdentity::from_mac(mac),
         None => ClockIdentity::random().map_err(|e| format!("random clock identity: {e}"))?,
@@ -224,8 +223,15 @@ fn run(args: args::Args) -> Result<(), String> {
         config_path: config_path.clone(),
         clock_identity,
         started_host_ns: started,
-        persist_auto_dests,
-        interface_warning: selected.warning.clone(),
+        // After the interface wait and the PTP socket setup; the PTP thread
+        // and its listen period start right after this (SPEC 5 SAP hold).
+        ptp_started_host_ns: hostclock::host_ns(),
+        // Automatic destinations are saved for good (SPEC 7): never from
+        // an interface that is only a fallback (EngineInfo::persist_auto_dests,
+        // decided again on every config change).
+        auto_selected: selected.auto,
+        loopback_fallback: selected.loopback_fallback,
+        interface_override: args.interface.clone(),
     };
     let engine = Arc::new(Engine::new(info, shm, Arc::clone(&clock_shared)));
     // Streams whose sockets cannot be created (port in use, failed join)
@@ -296,9 +302,9 @@ fn run(args: args::Args) -> Result<(), String> {
     let restart_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let e = Arc::clone(&engine);
     let reason = Arc::clone(&restart_reason);
-    let (current, auto) = (iface.clone(), selected.auto);
+    let current = iface.clone();
     threads.push(spawn("ea-netwatch", move || {
-        watch_interface(&e, &current, auto, &wanted, &reason)
+        watch_interface(&e, &current, started_wanted, &reason)
     })?);
 
     log::info!(
@@ -363,7 +369,8 @@ fn stop_signal_pending() -> bool {
 }
 
 /// Selects the network interface, waiting up to [`INTERFACE_WAIT_NS`] for
-/// a usable one before falling back to loopback. Returns None if a stop
+/// the configured one (if a name is configured) or any usable one before
+/// falling back to automatic selection or loopback. Returns None if a stop
 /// signal arrived while waiting.
 fn wait_for_interface(
     wanted: &str,
@@ -373,20 +380,28 @@ fn wait_for_interface(
     let mut logged = false;
     loop {
         let list = netif::list().map_err(|e| format!("listing network interfaces: {e}"))?;
-        if let Some(s) = netif::select_startup(&list, wanted) {
+        let deadline_passed = hostclock::host_ns() >= deadline;
+        if let Some(s) = netif::select_startup(&list, wanted, deadline_passed) {
             return Ok(Some(s));
         }
         if stop_signal_pending() {
             return Ok(None);
         }
-        if hostclock::host_ns() >= deadline {
+        if deadline_passed {
             return netif::loopback_fallback(&list, wanted).map(Some);
         }
         if !logged {
-            log::warn!(
-                "waiting up to {} s for a network interface with an IPv4 address",
-                INTERFACE_WAIT_NS / 1_000_000_000
-            );
+            if wanted.is_empty() {
+                log::warn!(
+                    "waiting up to {} s for a network interface with an IPv4 address",
+                    INTERFACE_WAIT_NS / 1_000_000_000
+                );
+            } else {
+                log::warn!(
+                    "waiting up to {} s for network interface {wanted:?} to have an IPv4 address",
+                    INTERFACE_WAIT_NS / 1_000_000_000
+                );
+            }
             logged = true;
         }
         std::thread::sleep(INTERFACE_POLL);
@@ -397,13 +412,16 @@ fn wait_for_interface(
 /// select its interface again (see [`netif::reselect_reason`]); if so it
 /// records why and raises SIGTERM, so the engine shuts down cleanly and
 /// exits non-zero for launchd to restart it.
+/// `started_wanted` is the configured name the interface was selected
+/// with, so a change of the setting since then is seen at the first check
+/// ([`netif::reselect_reason_after`]).
 fn watch_interface(
     engine: &Engine,
     current: &netif::NetInterface,
-    auto: bool,
-    wanted: &str,
+    started_wanted: String,
     reason: &Mutex<Option<String>>,
 ) {
+    let mut last_wanted = started_wanted;
     let mut next = hostclock::host_ns() + NETWATCH_PERIOD_NS;
     while !engine.shutdown.load(Ordering::Relaxed) {
         std::thread::sleep(std::time::Duration::from_millis(100));
@@ -413,7 +431,10 @@ fn watch_interface(
         }
         next = now + NETWATCH_PERIOD_NS;
         let Ok(list) = netif::list() else { continue };
-        if let Some(r) = netif::reselect_reason(current, auto, wanted, &list) {
+        let wanted = engine.wanted_interface();
+        let r = netif::reselect_reason_after(current, &last_wanted, &wanted, &list);
+        last_wanted = wanted;
+        if let Some(r) = r {
             log::warn!("{r}; restarting the engine to select the network interface again");
             *reason.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
             // SAFETY: sends a signal to our own process.

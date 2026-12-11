@@ -7,8 +7,9 @@
 //! - [`Discovery`] is the table of discovered streams, keyed by the SDP
 //!   session identity: `o=` username, session id and origin address (so a
 //!   changed stream, whose SAP message id hash changes with its session
-//!   version, replaces its old entry), with deletion by (SAP origin, msg id
-//!   hash) or by identity for the same or a newer version, and expiry after
+//!   version, replaces its old entry), with deletion by identity for the
+//!   same or a newer version (by SAP origin and nonzero msg id hash only
+//!   when the deletion names no session), and expiry after
 //!   120 s. The table is capped ([`MAX_DISCOVERED`] entries, SDPs up to
 //!   [`MAX_SDP_LEN`] bytes) so a flood from the LAN cannot exhaust memory.
 //! - [`Announcer`] tracks what we announced and decides what to send.
@@ -23,7 +24,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 
 use ea_core::sap::{self, SAP_EXPIRY_S, SAP_GROUP, SAP_INTERVAL_S, SAP_PORT, SAP_TTL};
-use ea_core::sdp::SdpStream;
+use ea_core::sdp::{self, SdpStream};
 use serde::Serialize;
 use socket2::{SockAddr, Socket};
 
@@ -75,7 +76,9 @@ impl Discovered {
         let s = &self.stream;
         DiscoveredJson {
             id: self.id.clone(),
-            name: s.name.clone(),
+            // From the network: no control characters (terminal escapes)
+            // reach API clients, the same cleaning RX names get.
+            name: crate::config::name_from_sdp(&s.name),
             origin_ip: s.origin_ip.to_string(),
             dest: s.dest_ip.to_string(),
             port: s.port,
@@ -143,21 +146,31 @@ impl Discovery {
         }
         let mut inner = self.lock();
         if pkt.deletion {
-            // RFC 2974 identifies the deleted announcement by (origin, msg id
-            // hash). A deletion of an older version (lower o= version) must
-            // not remove the newer announcement that replaced it.
-            // Our own entries are managed by the Announcer only.
-            let parsed = SdpStream::parse(text).ok();
+            // A deletion whose payload names the session (its o= line, alone
+            // or in a full SDP) removes only that session, and only if its
+            // version is not older than the entry's (deleting version N
+            // after announcing N+1 must not remove N+1). The 16-bit msg id
+            // hash is not unique (RFC 2974; some senders reuse one value,
+            // or 0, for all their sessions), so (SAP origin, msg id hash)
+            // is used only when the payload has no usable o= line, and
+            // never for hash 0. Our own entries are managed by the
+            // Announcer only.
+            let named = sdp::origin_identity(text);
             inner.entries.retain(|_, e| {
                 if e.local {
                     return true;
                 }
-                let by_hash = e.sap_origin == pkt.origin && e.msg_id_hash == pkt.msg_id_hash;
-                let by_session = parsed.as_ref().is_some_and(|p| {
-                    p.session_identity() == e.stream.session_identity()
-                        && p.session_version >= e.stream.session_version
-                });
-                !(by_hash || by_session)
+                let deleted = match &named {
+                    Some((key, version)) => {
+                        *key == e.stream.session_identity() && *version >= e.stream.session_version
+                    }
+                    None => {
+                        pkt.msg_id_hash != 0
+                            && e.sap_origin == pkt.origin
+                            && e.msg_id_hash == pkt.msg_id_hash
+                    }
+                };
+                !deleted
             });
             return true;
         }
@@ -563,6 +576,25 @@ mod tests {
         )
     }
 
+    /// F3: a SAP name with terminal escape sequences is served without
+    /// control characters.
+    #[test]
+    fn discovered_names_lose_control_characters() {
+        let d = Discovery::default();
+        let text = raw_sdp(
+            "-",
+            "42",
+            1,
+            "Choir\u{1b}]52;c;QQ==\u{7}\u{1b}[2KStage\u{9b}1A",
+        );
+        assert!(d.handle_datagram(&announce_text(&text, [10, 7, 7, 7], false), NS));
+        let l = d.list();
+        assert_eq!(l.len(), 1);
+        let j = l[0].to_json(2 * NS);
+        assert_eq!(j.name, "Choir ]52;c;QQ==  [2KStage 1A");
+        assert!(!j.name.chars().any(char::is_control));
+    }
+
     #[test]
     fn entries_are_replaced_by_origin_identity() {
         // SPEC 5: an announcement whose o= username, session id and origin
@@ -698,5 +730,53 @@ mod tests {
         assert_eq!(d.list().len(), 1);
         let t = raw_sdp("-", "100000", 1, "new");
         assert!(d.handle_datagram(&announce_text(&t, o, false), 200 * NS));
+    }
+
+    /// R3-NET-5: the msg id hash is not unique. A deletion that names one
+    /// session keeps the other sessions of the same origin that share its
+    /// hash (nonzero or 0).
+    #[test]
+    fn deletion_removes_only_the_named_session() {
+        let o = Ipv4Addr::new(10, 7, 7, 7);
+        for hash in [0x1234u16, 0] {
+            let d = Discovery::default();
+            let a = raw_sdp("-", "1", 1, "A");
+            let b = raw_sdp("-", "2", 1, "B");
+            assert!(d.handle_datagram(&sap::encode(false, hash, o, &a), NS));
+            assert!(d.handle_datagram(&sap::encode(false, hash, o, &b), NS));
+            assert_eq!(d.list().len(), 2);
+            // Full SDP of A.
+            assert!(d.handle_datagram(&sap::encode(true, hash, o, &a), 2 * NS));
+            let l = d.list();
+            assert_eq!(l.len(), 1, "hash {hash:#x}");
+            assert_eq!(l[0].stream.name, "B");
+            // An o=-only deletion of B (RFC 2974).
+            assert!(d.handle_datagram(&sap::encode(false, hash, o, &a), 3 * NS));
+            let only_o = "o=- 2 1 IN IP4 10.7.7.7\r\n";
+            assert!(d.handle_datagram(&sap::encode(true, hash, o, only_o), 4 * NS));
+            let l = d.list();
+            assert_eq!(l.len(), 1, "hash {hash:#x}");
+            assert_eq!(l[0].stream.name, "A");
+            // An o=-only deletion of an older version keeps the entry.
+            let b2 = raw_sdp("-", "2", 5, "B");
+            assert!(d.handle_datagram(&sap::encode(false, hash, o, &b2), 5 * NS));
+            assert!(d.handle_datagram(&sap::encode(true, hash, o, only_o), 6 * NS));
+            assert_eq!(d.list().len(), 2);
+        }
+        // No usable o= line: (SAP origin, msg id hash), but never hash 0.
+        let d = Discovery::default();
+        let a = raw_sdp("-", "1", 1, "A");
+        let b = raw_sdp("-", "2", 1, "B");
+        assert!(d.handle_datagram(&sap::encode(false, 0, o, &a), NS));
+        assert!(d.handle_datagram(&sap::encode(false, 0x77, o, &b), NS));
+        assert!(d.handle_datagram(&sap::encode(true, 0, o, "v=0\r\n"), 2 * NS));
+        assert_eq!(d.list().len(), 2, "hash 0 deletes nothing");
+        let other = Ipv4Addr::new(10, 7, 7, 8);
+        assert!(d.handle_datagram(&sap::encode(true, 0x77, other, "v=0\r\n"), 2 * NS));
+        assert_eq!(d.list().len(), 2, "another SAP origin");
+        assert!(d.handle_datagram(&sap::encode(true, 0x77, o, "v=0\r\n"), 2 * NS));
+        let l = d.list();
+        assert_eq!(l.len(), 1);
+        assert_eq!(l[0].stream.name, "A");
     }
 }
