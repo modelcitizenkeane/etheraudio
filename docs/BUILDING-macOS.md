@@ -127,8 +127,11 @@ Check the result:
 - With the engine running, `etheraudio status` reports `driver.connected`.
   While an app plays to or records from the device, it also reports
   `driver.io_running`.
-- `etheraudio shm meter` shows levels while an app plays into EtherAudio and
-  a TX stream is enabled.
+- The meters in the web UI (http://127.0.0.1:47800/) move while an app plays
+  into EtherAudio. `etheraudio shm tone` and `shm meter` do not work against
+  the installed engine on macOS: it shares memory with the driver over Mach
+  IPC, and those tools use POSIX shared memory (Linux, or debug builds run
+  with `--shm-name`).
 
 To uninstall everything, run `macos/packaging/uninstall.sh`. To remove only
 the driver: `sudo rm -rf /Library/Audio/Plug-Ins/HAL/EtherAudio.driver && sudo killall coreaudiod`.
