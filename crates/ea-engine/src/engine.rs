@@ -351,6 +351,14 @@ impl Engine {
         let ip = self.info.ip;
         let mut filled = false;
         if self.info.persist_auto_dests(&new) {
+            if !self.info.persist_auto_dests(&ctl.config) {
+                // This change ends the fallback (SPEC 7 R3-NET-3): save the
+                // addresses the running streams use now, resolved in memory
+                // without the SAP avoid set, instead of re-resolving them
+                // (which could move a stream that has no conflict). Only
+                // streams new in this change get the avoid set below.
+                filled |= keep_in_memory_dests(&ctl.config, &mut new, ip);
+            }
             // Skip groups other senders announce (SPEC 7): a host whose
             // address has the same last octet picks the same 239.69.x.n.
             let avoid: HashSet<Ipv4Addr> = self
@@ -360,7 +368,7 @@ impl Engine {
                 .filter(|e| !e.local && e.stream.dest_ip.is_multicast())
                 .map(|e| e.stream.dest_ip)
                 .collect();
-            filled = new
+            filled |= new
                 .assign_auto_dests_avoiding(ip, &avoid)
                 .map_err(|e| ApiError::bad_request(e.to_string()))?;
         }
@@ -784,6 +792,45 @@ pub fn tx_dest_conflict(
     ))
 }
 
+/// For a change that ends the fallback exception of SPEC 7: a transmit
+/// stream of `old` whose `dest` was empty runs on the address resolved in
+/// memory ([`Config::resolved_tx_dests`], the same rule); that address is
+/// copied into the stream with the same id in `new` if its `dest` is still
+/// empty, unless another stream of `new` already uses it. Returns whether
+/// anything was filled in.
+fn keep_in_memory_dests(old: &Config, new: &mut Config, ip: Ipv4Addr) -> bool {
+    let mut resolved = old.clone();
+    if resolved.assign_auto_dests(ip).is_err() {
+        return false;
+    }
+    let in_use: HashMap<&str, Ipv4Addr> = old
+        .tx_streams
+        .iter()
+        .zip(&resolved.tx_streams)
+        .filter(|(o, _)| o.dest.trim().is_empty())
+        .filter_map(|(o, r)| Some((o.id.as_str(), config::parse_dest(&r.dest).ok()?)))
+        .collect();
+    let mut taken: HashSet<Ipv4Addr> = new
+        .tx_streams
+        .iter()
+        .filter_map(|s| config::parse_dest(&s.dest).ok())
+        .collect();
+    let mut filled = false;
+    for s in new
+        .tx_streams
+        .iter_mut()
+        .filter(|s| s.dest.trim().is_empty())
+    {
+        if let Some(&d) = in_use.get(s.id.as_str()) {
+            if taken.insert(d) {
+                s.dest = d.to_string();
+                filled = true;
+            }
+        }
+    }
+    filled
+}
+
 fn check_api_only_fields(old: &Config, new: &Config) -> Result<(), ApiError> {
     if new.interface != old.interface && !new.interface.is_empty() {
         let list = crate::netif::list()
@@ -1169,6 +1216,89 @@ mod tests {
         .unwrap();
         assert_eq!(e.config().tx_streams[0].dest, "239.69.1.2");
         assert_eq!(e.status_json()["tx"][0]["dest"], "239.69.1.2");
+        e.shm.unlink();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// R1-NET-1: pinning the fallback interface saves the addresses the
+    /// streams use now, even if another sender announces one of them
+    /// through SAP: the conflicting stream keeps its address (the status
+    /// warns), no stream without a conflict moves, and only a stream added
+    /// in the same change skips the announced groups.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pinning_the_fallback_interface_keeps_dests_in_use() {
+        let (e, dir) = lo_engine("pinkeep", true);
+        let path = e.info.config_path.clone();
+        let start = Config {
+            interface: "no-such-if0".into(),
+            ..Config::default()
+        };
+        e.apply_initial(start).unwrap();
+        e.mutate_config(|c| {
+            c.tx_streams.push(tx_cfg("a"));
+            c.tx_streams.push(tx_cfg("b"));
+            Ok(())
+        })
+        .unwrap();
+        let dests = |st: &Value| -> Vec<String> {
+            st["tx"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|t| t["dest"].as_str().unwrap().to_string())
+                .collect()
+        };
+        assert_eq!(dests(&e.status_json()), ["239.69.1.1", "239.69.1.2"]);
+        let t = remote([239, 69, 1, 1], 5004, [127, 0, 0, 9], 7).stream.raw;
+        let pkt = sap_core::encode(false, 7, Ipv4Addr::new(127, 0, 0, 9), &t);
+        assert!(e.discovery.handle_datagram(&pkt, 1));
+        // `etheraudio interface set lo` (the interface in use).
+        e.mutate_config(|c| {
+            c.interface = "lo".into();
+            Ok(())
+        })
+        .unwrap();
+        let saved = config::load_or_create(&path, "h").unwrap().0;
+        let d: Vec<_> = saved.tx_streams.iter().map(|s| s.dest.clone()).collect();
+        assert_eq!(d, ["239.69.1.1", "239.69.1.2"], "dests in use saved");
+        let st = e.status_json();
+        assert_eq!(dests(&st), ["239.69.1.1", "239.69.1.2"]);
+        let w = st["tx"][0]["warning"].as_str().unwrap();
+        assert!(w.contains("239.69.1.1:5004"), "{w}");
+        assert_eq!(st["tx"][1]["warning"], Value::Null);
+        e.shm.unlink();
+        let _ = std::fs::remove_dir_all(dir);
+
+        // A stream added in the same change as the pin skips announced
+        // groups; the existing ones keep their addresses.
+        let (e, dir) = lo_engine("pinnew", true);
+        e.apply_initial(Config {
+            interface: "no-such-if0".into(),
+            ..Config::default()
+        })
+        .unwrap();
+        e.mutate_config(|c| {
+            c.tx_streams.push(tx_cfg("a"));
+            Ok(())
+        })
+        .unwrap();
+        let t = remote([239, 69, 1, 2], 5004, [127, 0, 0, 9], 8).stream.raw;
+        let pkt = sap_core::encode(false, 8, Ipv4Addr::new(127, 0, 0, 9), &t);
+        assert!(e.discovery.handle_datagram(&pkt, 1));
+        e.mutate_config(|c| {
+            c.interface = "lo".into();
+            c.tx_streams.push(tx_cfg("b"));
+            Ok(())
+        })
+        .unwrap();
+        let d: Vec<_> = e
+            .config()
+            .tx_streams
+            .iter()
+            .map(|s| s.dest.clone())
+            .collect();
+        assert_eq!(d, ["239.69.1.1", "239.69.1.3"]);
         e.shm.unlink();
         let _ = std::fs::remove_dir_all(dir);
     }

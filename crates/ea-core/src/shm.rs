@@ -271,13 +271,23 @@ impl ShmHeader {
     ///   `copied_lo < play_written_until − EA_PLAY_VALID_FRAMES` now. The
     ///   driver writes at most EA_MAX_IO_FRAMES frames past the value it
     ///   last published and issues a release fence between publishing and
-    ///   writing on, so a reader that copied a lapped frame also sees a
-    ///   `play_written_until` that rejects it.
+    ///   writing on, so a reader that copied a lapped frame reloads a
+    ///   `play_written_until` at or after that publication in its
+    ///   modification order. That value may be lower (the first value of a
+    ///   newer timeline), so it is loaded with Acquire before
+    ///   `play_valid_from` and `play_epoch`: a reader that sees a newer
+    ///   timeline's value also sees that timeline's `play_valid_from`
+    ///   (or the closed marker) and `play_epoch`, and rejects the copy.
     ///
-    /// Acquire fence, then three loads. RT-safe.
+    /// Acquire fence, then three loads (the first Acquire). RT-safe.
     pub fn play_window_intact(&self, w: &PlayWindow, copied_lo: u64) -> bool {
+        // Pairs with the driver's release fence after publishing, for frames
+        // copied out of the ring before this call.
         fence(Ordering::Acquire);
-        let p_now = self.play_written_until.load(Ordering::Relaxed);
+        // Acquire (not Relaxed): orders the two loads below after it, so a
+        // value stored by BeginPlayTimeline is never paired with the
+        // previous timeline's play_valid_from/play_epoch (SPEC 3.1).
+        let p_now = self.play_written_until.load(Ordering::Acquire);
         self.play_valid_from.load(Ordering::Relaxed) == w.valid_from
             && self.play_epoch.load(Ordering::Relaxed) == w.epoch
             && copied_lo >= p_now.saturating_sub(EA_PLAY_VALID_FRAMES as u64)
@@ -1260,6 +1270,58 @@ mod tests {
         let now = h.play_window(0);
         assert!(now.lo <= w.hi);
         assert!(h.play_window_intact(&w, now.lo));
+    }
+
+    /// RT2-2: a reader stalls after copying, the driver laps the copy and
+    /// then starts a new timeline whose start T0 is below the lapping
+    /// `play_written_until` (quick StopIO/StartIO on the same epoch, or a
+    /// backward step on a new epoch), so the lap test alone
+    /// (`lo >= T0 − EA_PLAY_VALID_FRAMES`) passes. The copy must still be
+    /// rejected: `play_written_until` is loaded with Acquire before
+    /// `play_valid_from`/`play_epoch`, so seeing T0 means seeing the new
+    /// timeline's fields. (x86 cannot show the reordering the Acquire
+    /// rules out on arm64; this pins the observable outcome.)
+    #[test]
+    fn play_window_intact_rejects_a_lap_followed_by_a_lower_timeline() {
+        for (epoch2, back) in [(0u32, 0u64), (1u32, 1_000_000u64)] {
+            let r = Region::new();
+            let mut v = r.view();
+            v.init_header(5);
+            let h = v.header();
+            let ring = v.play_ring();
+            h.driver_state
+                .store(DRIVER_STATE_IO_RUNNING, Ordering::Release);
+            let n = 4096u64;
+            let m = 10_000_000u64;
+            let mut p = m - 20_000;
+            let start1 = p;
+            h.begin_play_timeline(start1, 0);
+            while p < m + 2 * n {
+                ring.fill_with(p, n as usize, 0, 1, |t, _| (t % 1000) as f32 / 1000.0);
+                p += n;
+                h.publish_play_written_until(p);
+            }
+            let w = h.play_window(0);
+            let s = m - 48;
+            let (lo, _) = w.clip(s, s + 48);
+            assert_eq!(lo, s);
+            for _ in 0..2 {
+                ring.fill_with(p, n as usize, 0, 1, |_, _| 0.999);
+                p += n;
+                h.publish_play_written_until(p);
+            }
+            // New timeline starting below the lapping p, but late enough
+            // (same epoch) that it starts after timeline 1 began.
+            let t0 = if epoch2 == 0 { s + 1 } else { s - back };
+            assert!(t0 > start1 || epoch2 != 0);
+            assert!(t0 < p && lo >= t0.saturating_sub(EA_PLAY_VALID_FRAMES as u64));
+            h.begin_play_timeline(t0, epoch2);
+            assert_eq!(h.play_written_until.load(Ordering::Relaxed), t0);
+            assert!(
+                !h.play_window_intact(&w, lo),
+                "lapped copy accepted after a timeline switch (epoch {epoch2})"
+            );
+        }
     }
 
     /// A driver thread writes one long timeline in EA_MAX_IO_FRAMES chunks,

@@ -1137,6 +1137,114 @@ void TestPlaybackWriterStaleTimestamp()
     CHECK_EQ_U64(player.ImplausibleWrites(), before);
 }
 
+// RT2-1 regression: origins one EA_ZERO_TS_PERIOD apart. IO ran for about
+// 0.2 s across a period boundary, then the engine clock stepped forward by
+// more than the HAL output lead. A cycle still timed on the old origin then
+// lands about one period (< EA_RING_FRAMES) ahead of M(now), passes
+// PlayWriteTimePlausible and starts a play timeline in the future. The
+// first correctly timed write must abandon that timeline, so every correctly
+// timed write is sent; a timeline that is already playing must not be torn
+// down by one stray old write.
+void TestPlaybackWriterNearFutureStaleTimestamp()
+{
+    const uint32_t n = 64;
+    std::vector<float> loud(size_t(n) * EA_MAX_CHANNELS, 0.5f);
+    FakeRegion r;
+    StartIO(r);
+    const uint64_t inst = r.header()->engine_instance;
+    const int dummy = 0;
+    const void* mapping = &dummy;
+
+    DeviceClock clk;
+    PlaybackWriter player;
+    player.Reset();
+    uint64_t now = 1000000000000ull;
+    // M(now) starts 4000 frames before a period boundary.
+    ClockAnchor eng =
+        ClockAnchor::Nominal(now, uint64_t(EA_ZERO_TS_PERIOD) * 1000000 + EA_ZERO_TS_PERIOD - 4000, 1);
+    EngineClockObservation obs;
+    obs.live = true;
+    obs.instance = inst;
+    obs.anchor = eng;
+    clk.Update(now, obs);
+    const uint64_t o1 = clk.Origin();
+    auto devTime = [&](uint64_t origin) {
+        return double(eng.MediaAtU64(now) + n - origin);
+    };
+    const uint64_t cycleNs = 1333333; // 64 frames at 48 kHz
+
+    // About 0.2 s of IO on epoch 1, across the period boundary.
+    for (int i = 0; i < 150; i++) {
+        CHECK(player.Write(r.base, mapping, clk, now, devTime(o1), loud.data(), n));
+        now += cycleNs;
+    }
+
+    // The engine clock steps +5 ms (new epoch, new origin one period later).
+    const double staleDev = devTime(o1);
+    eng = ClockAnchor::Nominal(now, eng.MediaAtU64(now) + 240, 2);
+    obs.anchor = eng;
+    clk.Update(now, obs);
+    const uint64_t o2 = clk.Origin();
+    CHECK_EQ_U64(o2 - o1, EA_ZERO_TS_PERIOD);
+    const uint64_t staleMedia = o2 + uint64_t(staleDev);
+    const uint64_t mNow = eng.MediaAtU64(now);
+    // The stale cycle lies in the future but inside the plausibility bound.
+    CHECK(staleMedia > mNow + 2 * EA_MAX_IO_FRAMES);
+    CHECK(PlayWriteTimePlausible(staleMedia, mNow));
+    CHECK(player.Write(r.base, mapping, clk, now, staleDev, loud.data(), n));
+    CHECK_EQ_U64(r.header()->play_valid_from.load(), staleMedia);
+    CHECK_EQ_U64(player.ImplausibleWrites(), 0);
+    now += cycleNs;
+
+    // Every correctly timed write after it is sent.
+    uint64_t sent = 0;
+    for (int i = 0; i < 400; i++) {
+        const uint64_t start = eng.MediaAtU64(now) + n;
+        CHECK(player.Write(r.base, mapping, clk, now, devTime(o2), loud.data(), n));
+        sent += SentNonZeroFrames(r, 2, start, start + n) == n ? 1 : 0;
+        now += cycleNs;
+    }
+    CHECK_EQ_U64(sent, 400);
+    CHECK(r.header()->play_valid_from.load() <= eng.MediaAtU64(now));
+
+    // A timeline that is already playing (play_valid_from <= M(now)) is not
+    // torn down by a stray write that lies entirely before its start...
+    {
+        FakeRegion r4;
+        StartIO(r4);
+        PlaybackWriter p4;
+        p4.Reset();
+        const uint64_t vf = eng.MediaAtU64(now) + n;
+        CHECK(p4.Write(r4.base, mapping, clk, now, devTime(o2), loud.data(), n));
+        CHECK_EQ_U64(r4.header()->play_valid_from.load(), vf);
+        for (int i = 0; i < 4; i++) {
+            now += cycleNs;
+            CHECK(p4.Write(r4.base, mapping, clk, now, devTime(o2), loud.data(), n));
+        }
+        CHECK(vf <= eng.MediaAtU64(now));
+        const uint64_t pwuBefore = r4.header()->play_written_until.load();
+        CHECK(PlayWriteTimePlausible(vf - n, eng.MediaAtU64(now)));
+        CHECK(p4.Write(r4.base, mapping, clk, now, double(vf - n - o2), loud.data(), n));
+        CHECK_EQ_U64(r4.header()->play_valid_from.load(), vf);
+        CHECK_EQ_U64(r4.header()->play_written_until.load(), pwuBefore);
+        CHECK_EQ_U64(SentNonZeroFrames(r4, 2, vf, pwuBefore), pwuBefore - vf);
+    }
+    // ...nor by a write that overlaps a future timeline's start.
+    {
+        FakeRegion r3;
+        StartIO(r3);
+        PlaybackWriter p3;
+        p3.Reset();
+        const uint64_t m = eng.MediaAtU64(now);
+        const double first = double(m + 4 * n - o2);
+        CHECK(p3.Write(r3.base, mapping, clk, now, first, loud.data(), n));
+        CHECK_EQ_U64(r3.header()->play_valid_from.load(), m + 4 * n);
+        CHECK(p3.Write(r3.base, mapping, clk, now, first - n / 2, loud.data(), n));
+        CHECK_EQ_U64(r3.header()->play_valid_from.load(), m + 4 * n);
+        CHECK_EQ_U64(r3.header()->play_written_until.load(), m + 5 * n);
+    }
+}
+
 // RT-C / F2 regression: a newly mapped region gets driver_state from this
 // driver process's IO state, so driver_state = 1 left by a driver process
 // that died during IO is cleared when a new one connects while idle.
@@ -1207,6 +1315,7 @@ int main()
     TestRings();
     TestPlaybackStaleFrames();
     TestPlaybackWriterStaleTimestamp();
+    TestPlaybackWriterNearFutureStaleTimestamp();
     TestPrepareNewMapping();
     TestReadRecord();
     TestDeviceToMedia();

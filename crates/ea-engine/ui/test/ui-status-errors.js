@@ -97,6 +97,23 @@ async function main() {
     assert(!(await rxRow.locator('.warn-t.sub2').isVisible()));
     step('errors cleared when the engine reports null');
 
+    // R1-UI-1 regression: the logo's waveform stroke must resolve to a
+    // colour (an undefined custom property computes to none), in both
+    // colour schemes, and must differ from the logo's accent fill.
+    for (const scheme of ['light', 'dark']) {
+      await p.emulateMedia({ colorScheme: scheme });
+      const logo = await p.evaluate(() => {
+        const svg = document.querySelector('svg.logo');
+        return {
+          stroke: getComputedStyle(svg.querySelector('path')).stroke,
+          fill: getComputedStyle(svg.querySelector('rect')).fill,
+        };
+      });
+      assert.match(logo.stroke, /^rgb\(/, `logo stroke (${scheme}) is ${logo.stroke}`);
+      assert.notStrictEqual(logo.stroke, logo.fill, `logo stroke equals its fill (${scheme})`);
+    }
+    step('logo waveform visible in light and dark');
+
     assert.deepStrictEqual(errs, [], 'browser console errors');
     step('no console errors');
   } finally {
