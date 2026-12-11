@@ -23,6 +23,10 @@ Version string everywhere: `0.0.1`. License: MPL-2.0 for everything in this repo
 | Windows | Windows 10 | Later phase. ASIO driver only (see the blueprint). |
 | Linux | Ubuntu 24.04 LTS and its kernel | Later phase. Engine already runs there for tests; no audio device yet. |
 
+Version policy: every macOS release from 15 through the newest is supported, because nobody can confirm which version each ministry Mac runs. Testing covers both ends: the newest (Mac mini on 27) and the floor (macOS 15, in a macOS virtual machine on the Mac mini if no physical Mac runs 15), plus one M1 Pro machine at whatever version it has.
+
+Channel and rate policy: the church's production app opens as many channels as the device offers. 0.0.1 stays at 64 x 64. 0.0.2 raises the device to 128 x 128 (shared memory grows from 8 MB to 16 MB; 16 transmit streams of 8 channels). The device runs at 48 kHz only, the AES67 and Dante standard; the production app should run at 48 kHz so Core Audio never resamples.
+
 Priority order for 0.0.x: functional cohesion on macOS first. The device must always be present, survive sleep, wake, reboot, cable and network changes, coreaudiod restarts and engine restarts, and work cleanly with the church's own production app (which replaces ProPresenter, OBS and livestream audio). Interoperability with Dante and other AES67 gear stays in the protocol design but is tested after macOS cohesion.
 
 Out of scope for 0.0.1: Windows, WAN profile, Opus, NMOS, redundancy, encryption, sample rates other than 48 kHz, adaptive resampling.
