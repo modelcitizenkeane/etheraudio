@@ -20,7 +20,7 @@
 cmake_minimum_required(VERSION 3.20)
 
 # These must be set before project(). They are ignored on non-Apple hosts.
-set(CMAKE_OSX_DEPLOYMENT_TARGET "13.0" CACHE STRING "Minimum macOS version")
+set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "Minimum macOS version")
 set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "Target architectures (universal by default)")
 
 project(EtherAudioDriver VERSION 0.0.1 LANGUAGES C CXX)

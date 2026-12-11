@@ -310,7 +310,7 @@ etheraudio shm meter                                           # prints rec ring
 
 ## 9. macOS driver (AudioServerPlugIn)
 
-- C++17, libASPL (MIT) fetched by CMake FetchContent at a pinned tag, built as a universal (arm64 + x86_64) CFPlugin bundle, deployment target macOS 13.0.
+- C++17, libASPL (MIT) fetched by CMake FetchContent at a pinned tag, built as a universal (arm64 + x86_64) CFPlugin bundle, deployment target macOS 15.0.
 - One device "EtherAudio": output stream 64 ch, input stream 64 ch, float32 48 kHz only, no volume/mute controls in 0.0.1. Device UID per section 2. `ZeroTimeStampPeriod` = 16384. Safety offsets 0, latency 0 (engine adds network latency).
 - Overrides GetZeroTimeStampImpl per 3.2, StartIOImpl/StopIOImpl (driver_state), and implements an IORequestHandler: OnWriteMixedOutput → play ring, OnReadClientInput → rec ring (silence if unmapped or engine stale).
 - No allocation, locks, logging or IPC on the IO path.
@@ -318,7 +318,7 @@ etheraudio shm meter                                           # prints rec ring
 
 ## 10. macOS app
 
-- `EtherAudio.app`, LSUIElement (menu bar only), Swift + AppKit + WebKit, macOS 13+.
+- `EtherAudio.app`, LSUIElement (menu bar only), Swift + AppKit + WebKit, macOS 15+.
 - Menu: status line (engine running / clock locked / driver IO), "Open Routing…" (window with WKWebView on http://127.0.0.1:47800/), "Open in Browser", "Open Audio MIDI Setup", "View Log", "Quit".
 - Polls `/api/v1/status` every 2 s; shows a warning symbol when the engine is unreachable.
 - Info.plist: `NSAppTransportSecurity` → `NSAllowsLocalNetworking = true`.

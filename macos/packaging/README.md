@@ -7,7 +7,7 @@
 # EtherAudio macOS packaging
 
 Scripts and metadata that build, install and remove EtherAudio on macOS
-(`docs/SPEC.md` section 11). Everything here runs on macOS 13+ with the Xcode
+(`docs/SPEC.md` section 11). Everything here runs on macOS 15+ with the Xcode
 command line tools, Rust (`rustup target add aarch64-apple-darwin
 x86_64-apple-darwin`) and CMake.
 
@@ -17,7 +17,7 @@ x86_64-apple-darwin`) and CMake.
 | `install-dev.sh` | installs the staged build without a pkg (developer machines) |
 | `uninstall.sh` | removes EtherAudio (also installed to `/Library/Application Support/EtherAudio/uninstall.sh`) |
 | `church.thebarn.etheraudio.engine.plist` | launchd daemon for `etheraudiod` |
-| `distribution.xml` | productbuild distribution (title, MPL license, macOS 13+, arm64/x86_64) |
+| `distribution.xml` | productbuild distribution (title, MPL license, macOS 15+, arm64/x86_64) |
 | `scripts/preinstall` | stops the old daemon and app, removes the old driver bundle |
 | `scripts/postinstall` | fixes permissions, creates the log dir, loads the daemon, restarts coreaudiod, launches the app |
 
@@ -41,7 +41,7 @@ macos/packaging/build.sh
 
 Steps: `cargo build --release` for both Apple targets + `lipo`; CMake
 configure/build of `macos/driver` into `macos/driver/build` (universal,
-deployment target 13.0); `macos/app/build-app.sh`; staging into `dist/root`;
+deployment target 15.0); `macos/app/build-app.sh`; staging into `dist/root`;
 `codesign`; `pkgbuild` (scripts, every bundle non-relocatable) and
 `productbuild`. Output: `dist/EtherAudio-0.0.1.pkg`.
 

@@ -756,11 +756,36 @@ mod tests {
     }
 
     #[test]
-    fn check_in_fails_outside_launchd() {
-        // Not declared in any launchd plist: check-in must fail cleanly.
-        let shm = Arc::new(MachShm::allocate(4096).unwrap());
-        let r = spawn_shm_server(shm, "church.thebarn.etheraudio.test.not-registered");
-        assert!(matches!(r, Err(MachIpcError::CheckIn { .. })), "{r:?}");
+    fn check_in_outside_launchd_fails_cleanly_or_serves() {
+        // A name no launchd plist declares. Older macOS refuses the check-in.
+        // macOS 27 (first Mac test) registers it in the caller's own bootstrap
+        // namespace instead. Both are fine: on failure the engine logs a
+        // warning and runs without driver IPC, and the driver inside
+        // coreaudiod only looks in the system namespace, which only the
+        // launchd daemon plist populates. What must hold either way: no
+        // panic, a typed error on refusal, and a working server on success.
+        let shm = Arc::new(MachShm::allocate(EA_SHM_TOTAL_SIZE).unwrap());
+        let name = format!("church.thebarn.etheraudio.test.{}", std::process::id());
+        match spawn_shm_server(shm, &name) {
+            Err(MachIpcError::CheckIn { .. }) => {}
+            Ok(_thread) => {
+                let cname = CString::new(name).unwrap();
+                let mut port: mach_port_t = MACH_PORT_NULL;
+                // SAFETY: valid C string and out pointer.
+                let kr = unsafe {
+                    mach2::bootstrap::bootstrap_look_up(bootstrap_port, cname.as_ptr(), &mut port)
+                };
+                assert_eq!(kr, KERN_SUCCESS, "look-up after a successful check-in");
+                // The header was never initialised: the server answers NOT_READY.
+                let r = request(port, EA_SHM_VERSION, EA_MSG_ID_REQUEST).unwrap();
+                let status = r.status;
+                assert_eq!(status, EA_SHM_STATUS_NOT_READY);
+                // SAFETY: our send right.
+                unsafe { mach_port_deallocate(mach_task_self(), port) };
+                // The server thread ends with the test process.
+            }
+            Err(e) => panic!("unexpected error: {e:?}"),
+        }
     }
 
     #[test]

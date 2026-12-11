@@ -136,7 +136,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 button.image = image
                 button.title = ""
             } else {
-                // SF Symbols missing (should not happen on macOS 13+).
+                // SF Symbols missing (should not happen on macOS 15+).
                 button.image = nil
                 button.title = presentation.health == .unreachable ? "EA!" : "EA"
             }

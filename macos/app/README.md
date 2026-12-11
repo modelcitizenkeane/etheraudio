@@ -13,7 +13,7 @@ is closed.
 
 - Swift 5.9+, AppKit and WebKit only. No third-party packages and no Xcode
   project: `build-app.sh` compiles with `swiftc`.
-- macOS 13.0 or later, universal binary (arm64 + x86_64).
+- macOS 15.0 or later, universal binary (arm64 + x86_64).
 - Bundle id `church.thebarn.etheraudio.app`, version `0.0.1`, `LSUIElement`
   (no Dock icon), installed as `/Applications/EtherAudio.app`.
 
@@ -77,7 +77,7 @@ macos/app/build-app.sh --no-sign        # used by macos/packaging/build.sh
 ```
 
 The result is `macos/app/build/EtherAudio.app`. Each slice is compiled with
-`swiftc -parse-as-library -target <arch>-apple-macos13.0`, then merged with
+`swiftc -parse-as-library -target <arch>-apple-macos15.0`, then merged with
 `lipo`.
 
 The release package (`macos/packaging/build.sh`) builds the app the same way

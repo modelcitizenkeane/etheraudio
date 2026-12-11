@@ -37,7 +37,7 @@ set -euo pipefail
 VERSION="0.0.1"
 PKG_ID="church.thebarn.etheraudio.pkg"
 LABEL="church.thebarn.etheraudio.engine"
-MIN_MACOS="13.0"
+MIN_MACOS="15.0"
 RUST_TARGETS="aarch64-apple-darwin x86_64-apple-darwin"
 
 PACKAGING_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

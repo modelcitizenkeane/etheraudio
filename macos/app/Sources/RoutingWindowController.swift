@@ -67,7 +67,7 @@ final class RoutingWindowController: NSWindowController, NSWindowDelegate, WKNav
         }
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
     }
 
     /// Menu / keyboard action (Cmd-R): reload the web UI.

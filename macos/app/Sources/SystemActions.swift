@@ -80,7 +80,7 @@ enum SystemActions {
     /// Shows a modal informational alert. The app is an accessory (menu bar)
     /// app, so it activates itself first to bring the alert to the front.
     static func showError(title: String, message: String) {
-        NSApp.activate(ignoringOtherApps: true)
+        NSApp.activate()
         let alert = NSAlert()
         alert.alertStyle = .warning
         alert.messageText = title

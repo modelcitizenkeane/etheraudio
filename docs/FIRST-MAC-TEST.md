@@ -23,7 +23,7 @@ Stages 2 to 5 are the first time any of that runs. Expect problems there.
 
 ## 0. What you need
 
-- [ ] A ministry Mac on macOS 13 or later, with an admin account. Use a
+- [ ] A ministry Mac on macOS 15 or later, with an admin account. Use a
       machine that is not needed for a service in the next few days: the test
       restarts Core Audio, which cuts audio in every app for a moment.
 - [ ] About 5 GB of free disk (Xcode tools, Rust, build output).

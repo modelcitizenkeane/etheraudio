@@ -5,7 +5,7 @@
 #
 # Builds EtherAudio.app (menu bar app, docs/SPEC.md section 10) with swiftc
 # only: no Xcode project, no Swift packages. Compiles one slice per
-# architecture (arm64-apple-macos13.0, x86_64-apple-macos13.0), merges them
+# architecture (arm64-apple-macos15.0, x86_64-apple-macos15.0), merges them
 # with lipo and assembles the bundle:
 #
 #   EtherAudio.app/Contents/Info.plist
@@ -13,7 +13,7 @@
 #   EtherAudio.app/Contents/MacOS/EtherAudio
 #   EtherAudio.app/Contents/Resources/LICENSE.txt
 #
-# Requires macOS 13+ with the Xcode command line tools (Swift 5.9+).
+# Requires macOS 15+ with the Xcode command line tools (Swift 5.9+).
 #
 # Usage: macos/app/build-app.sh [options]
 #   --output DIR     where to put EtherAudio.app (default: macos/app/build)
@@ -28,7 +28,7 @@
 set -euo pipefail
 
 APP_NAME="EtherAudio"
-MIN_MACOS="13.0"
+MIN_MACOS="15.0"
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$APP_DIR/../.." && pwd)"
 

@@ -12,7 +12,7 @@ fix common problems. The engine, the app and the installer are built by
 `macos/packaging/build.sh` (see `macos/packaging/README.md`). That script
 calls the same CMake commands shown here.
 
-Versions in this guide: EtherAudio 0.0.1, macOS 13 (Ventura) or later, Apple
+Versions in this guide: EtherAudio 0.0.1, macOS 15 (Sequoia) or later, Apple
 silicon or Intel.
 
 ## 1. Prerequisites
@@ -52,7 +52,7 @@ cmake --build macos/driver/build -j
 ```
 
 The result is `macos/driver/build/EtherAudio.driver`. By default it is a
-universal binary (arm64 + x86_64), with deployment target 13.0 and `-O2`.
+universal binary (arm64 + x86_64), with deployment target 15.0 and `-O2`.
 Check it with:
 
 ```sh
@@ -82,7 +82,7 @@ cargo test -p ea-core mach_ipc
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `CMAKE_OSX_ARCHITECTURES` | `arm64;x86_64` | Use `arm64` alone for a faster local build. |
-| `CMAKE_OSX_DEPLOYMENT_TARGET` | `13.0` | Minimum macOS version. |
+| `CMAKE_OSX_DEPLOYMENT_TARGET` | `15.0` | Minimum macOS version. |
 | `EA_CODESIGN_ID` | empty | Sign the bundle after building: `-` for ad-hoc, or a `Developer ID Application: …` identity (adds the hardened runtime and a secure timestamp). |
 | `EA_DRIVER_TRACE` | `OFF` | Build with libASPL tracing, which logs every HAL call. Very verbose. Debugging only. |
 | `EA_DRIVER_BUILD_TESTS` | `ON` | Build the unit tests. |
