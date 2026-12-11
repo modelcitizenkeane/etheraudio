@@ -19,7 +19,7 @@ Version string everywhere: `0.0.1`. License: MPL-2.0 for everything in this repo
 
 | Platform | Minimum | Role |
 | --- | --- | --- |
-| macOS | 15.0 (Sequoia), Apple silicon and Intel | Primary. Every ministry computer. Reference test machine: Mac mini on macOS 27.0.1. |
+| macOS | 15.0 (Sequoia), universal build: Apple silicon and Intel | Primary. Every ministry computer. Audio and video machines: M1 Pro, 16 GB RAM (performance reference). At least 4 Intel Macs in other roles (Apple's last macOS for Intel is 26, so Intel tops out there). Test machine: Mac mini on macOS 27.0.1. |
 | Windows | Windows 10 | Later phase. ASIO driver only (see the blueprint). |
 | Linux | Ubuntu 24.04 LTS and its kernel | Later phase. Engine already runs there for tests; no audio device yet. |
 
