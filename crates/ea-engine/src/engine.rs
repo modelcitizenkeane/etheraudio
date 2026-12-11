@@ -563,6 +563,9 @@ impl Engine {
         let now = hostclock::host_ns();
         let h = self.shm.header();
         let clock = self.clock_status();
+        // The driver refreshes its heartbeat at least every 1 s while it has
+        // the region mapped, IO or not (SPEC 3, offset 80): a fresh
+        // heartbeat means "loaded and connected", io_running adds "in use".
         let driver_hb = h.driver_heartbeat_ns.load(Ordering::Acquire);
         let driver_fresh = driver_hb != 0 && now.saturating_sub(driver_hb) <= ENGINE_STALE_NS;
         let driver_running = h.driver_state.load(Ordering::Acquire) == DRIVER_STATE_IO_RUNNING;

@@ -263,7 +263,7 @@ test("present online, locked follower") {
     checkEqual(p.lines, [
         "Engine: running · v0.0.1 · up 1h 02m",
         "Clock: PTP locked · GM 00-1D-C1-FF-FE-12-34-56 · offset -1.2 µs",
-        "Driver: IO running",
+        "Driver: running",
         "Network: en0 · 192.168.1.20",
         "Streams: 1 of 1 sending · 2 of 2 receiving (1 silent)",
     ])
@@ -278,14 +278,15 @@ test("present online, leader, driver idle") {
     let p = StatusPresenter.present(.online(s, at: Date()))
     checkEqual(p.health, .ok)
     checkEqual(p.lines[1], "Clock: PTP leader (this Mac)")
-    checkEqual(p.lines[2], "Driver: connected, idle")
+    checkEqual(p.lines[2], "Driver: idle")
     checkEqual(p.lines[4], "Streams: 1 of 1 sending · 0 of 0 receiving")
 }
 
-test("present online, driver idle without heartbeat is not degraded") {
-    // Regression (APP-1): the driver only writes its heartbeat during IO, so
-    // a healthy idle system reports driver {connected:false, io_running:false}.
-    // That must not turn the menu bar icon into a warning.
+test("present online, driver not loaded is not degraded") {
+    // Regression (APP-1): a driver that is not loaded (or an older driver
+    // that only sent its heartbeat during IO) reports
+    // driver {connected:false, io_running:false}. That is shown as text and
+    // must not turn the menu bar icon into a warning.
     let json = fullStatusJSON.replacingOccurrences(
         of: "\"driver\": { \"connected\": true, \"io_running\": true }",
         with: "\"driver\": { \"connected\": false, \"io_running\": false }")
@@ -297,7 +298,28 @@ test("present online, driver idle without heartbeat is not degraded") {
     checkEqual(p.health, .ok)
     checkEqual(p.symbolName, "waveform")
     checkEqual(p.tooltip, "EtherAudio: running")
-    checkEqual(p.lines[2], "Driver: not in use")
+    checkEqual(p.lines[2], "Driver: not loaded")
+}
+
+test("driver line and health for each driver state") {
+    // Engine reachable: the driver never raises a warning, only the text
+    // changes. Engine unreachable: warning.
+    let cases: [(DriverStatus, String)] = [
+        (DriverStatus(connected: false, ioRunning: false), "Driver: not loaded"),
+        (DriverStatus(connected: true, ioRunning: false), "Driver: idle"),
+        (DriverStatus(connected: true, ioRunning: true), "Driver: running"),
+    ]
+    for (driver, line) in cases {
+        var s = try decode(fullStatusJSON)
+        s.driver = driver
+        let p = StatusPresenter.present(.online(s, at: Date()))
+        checkEqual(p.lines[2], line)
+        checkEqual(p.health, .ok)
+        checkEqual(p.symbolName, StatusPresenter.okSymbol)
+    }
+    let down = StatusPresenter.present(.offline(reason: "Connection refused", since: Date()))
+    checkEqual(down.health, .unreachable)
+    checkEqual(down.symbolName, StatusPresenter.warningSymbol)
 }
 
 test("present online, free-run with driver missing is ok") {
@@ -310,7 +332,7 @@ test("present online, free-run with driver missing is ok") {
     checkEqual(p.health, .ok)
     checkEqual(p.symbolName, "waveform")
     checkEqual(p.lines[1], "Clock: free-running (no PTP leader)")
-    checkEqual(p.lines[2], "Driver: not in use")
+    checkEqual(p.lines[2], "Driver: not loaded")
 }
 
 test("present stopped engine with idle driver is degraded") {

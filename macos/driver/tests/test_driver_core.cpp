@@ -350,8 +350,10 @@ void TestRings()
             buf[size_t(f) * EA_MAX_CHANNELS + c] = Val(t0 + f, c);
         }
     }
-    WritePlayback(r.base, t0, buf.data(), n);
+    h->driver_state.store(EA_DRIVER_STATE_IO_RUNNING);
+    WritePlayback(r.base, t0, buf.data(), n, true, 0);
     CHECK_EQ_U64(h->play_written_until.load(), t0 + n);
+    CHECK_EQ_U64(h->play_valid_from.load(), t0);
     const float* play = PlayRing(r.base);
     bool ok = true;
     for (uint32_t f = 0; f < n; f++) {
@@ -364,15 +366,24 @@ void TestRings()
     }
     CHECK(ok);
     // Rewriting an older block never moves play_written_until backwards.
-    WritePlayback(r.base, t0 - 1000, buf.data(), 16);
+    WritePlayback(r.base, t0 - 1000, buf.data(), 16, false, 0);
     CHECK_EQ_U64(h->play_written_until.load(), t0 + n);
-    WritePlayback(r.base, t0, buf.data(), 0);
+    CHECK_EQ_U64(h->play_valid_from.load(), t0);
+    WritePlayback(r.base, t0, buf.data(), 0, false, 0);
     CHECK_EQ_U64(h->play_written_until.load(), t0 + n);
-    // First write of a new timeline (backward clock step): stored as is.
-    WritePlayback(r.base, t0 - 100000, buf.data(), 16, true);
+    // First write of a new timeline (backward clock step): a new play
+    // timeline, so play_written_until moves backwards.
+    WritePlayback(r.base, t0 - 100000, buf.data(), 16, true, 1);
     CHECK_EQ_U64(h->play_written_until.load(), t0 - 100000 + 16);
-    WritePlayback(r.base, t0 - 200000, buf.data(), 16);
+    CHECK_EQ_U64(h->play_valid_from.load(), t0 - 100000);
+    CHECK_EQ_U64(h->play_epoch.load(), 1);
+    // A write far older than the window on the same timeline is dropped (it
+    // could only alias frames the engine is reading).
+    const size_t oldSlot = size_t(RingFrameIndex(t0 - 200000, EA_RING_FRAMES)) * EA_MAX_CHANNELS;
+    const float oldSlotValue = play[oldSlot + 5];
+    WritePlayback(r.base, t0 - 200000, buf.data(), 16, false, 1);
     CHECK_EQ_U64(h->play_written_until.load(), t0 - 100000 + 16);
+    CHECK(play[oldSlot + 5] == oldSlotValue);
 
     // RingRead returns what RingWrite stored (with wrap).
     std::vector<float> back(buf.size());
@@ -594,48 +605,103 @@ void TestDeviceClock()
     CHECK(z.hostNs <= t9);
 }
 
-// Mirror of crates/ea-engine/src/tx.rs PlayState::valid_range (SPEC 3.1):
-// the sub-range of [s, e) the engine reads from the play ring.
-void EngineValidRange(uint64_t pwu, uint64_t s, uint64_t e, uint64_t* lo, uint64_t* hi)
+// Mirror of the engine's play window (crates/ea-core/src/shm.rs
+// ShmHeader::play_window and play_window_intact, SPEC 3.1).
+struct EngineWindow
 {
-    const uint64_t l = std::max(s, pwu > EA_RING_FRAMES / 2 ? pwu - EA_RING_FRAMES / 2 : 0);
-    const uint64_t h = std::min(e, pwu);
-    if (h <= l) {
-        *lo = *hi = s;
-    } else {
-        *lo = l;
-        *hi = h;
-    }
-}
-
-// Counts frames in [from, to) that the engine would send (inside its valid
-// range for the current play_written_until) and that are not silent.
-uint64_t SentNonZeroFrames(FakeRegion& r, uint64_t from, uint64_t to)
-{
-    const uint64_t pwu = r.header()->play_written_until.load();
-    const float* ring = PlayRing(r.base);
     uint64_t lo = 0;
     uint64_t hi = 0;
-    EngineValidRange(pwu, from, to, &lo, &hi);
-    uint64_t n = 0;
-    for (uint64_t t = lo; t < hi; t++) {
-        const float* f = ring + size_t(RingFrameIndex(t, EA_RING_FRAMES)) * EA_MAX_CHANNELS;
-        for (uint32_t c = 0; c < EA_MAX_CHANNELS; c++) {
-            if (f[c] != 0.0f) {
-                n++;
-                break;
-            }
+    uint64_t validFrom = EA_PLAY_WINDOW_CLOSED;
+    uint32_t epoch = 0;
+
+    bool Empty() const
+    {
+        return hi <= lo;
+    }
+};
+
+EngineWindow ReadEngineWindow(const ea_shm_header_t* h, uint32_t engineEpoch)
+{
+    EngineWindow w;
+    const bool running =
+        h->driver_state.load(std::memory_order_acquire) == EA_DRIVER_STATE_IO_RUNNING;
+    const uint64_t v = h->play_valid_from.load(std::memory_order_acquire);
+    const uint32_t e = h->play_epoch.load(std::memory_order_acquire);
+    const uint64_t p = h->play_written_until.load(std::memory_order_acquire);
+    const uint64_t lo = std::max(v, p > EA_PLAY_VALID_FRAMES ? p - EA_PLAY_VALID_FRAMES : 0);
+    if (!running || v == EA_PLAY_WINDOW_CLOSED || e != engineEpoch || p <= lo) {
+        return w;
+    }
+    w.lo = lo;
+    w.hi = p;
+    w.validFrom = v;
+    w.epoch = e;
+    return w;
+}
+
+bool EngineWindowIntact(const ea_shm_header_t* h, const EngineWindow& w)
+{
+    std::atomic_thread_fence(std::memory_order_acquire);
+    return h->play_valid_from.load(std::memory_order_relaxed) == w.validFrom &&
+           h->play_epoch.load(std::memory_order_relaxed) == w.epoch;
+}
+
+bool FrameNonZero(const float* ring, uint64_t t)
+{
+    const float* f = ring + size_t(RingFrameIndex(t, EA_RING_FRAMES)) * EA_MAX_CHANNELS;
+    for (uint32_t c = 0; c < EA_MAX_CHANNELS; c++) {
+        if (f[c] != 0.0f) {
+            return true;
         }
+    }
+    return false;
+}
+
+// Counts frames in [from, to) that the engine, on clock epoch
+// `engineEpoch`, would send (inside its play window) and that are not silent.
+uint64_t SentNonZeroFrames(FakeRegion& r, uint32_t engineEpoch, uint64_t from, uint64_t to)
+{
+    const EngineWindow w = ReadEngineWindow(r.header(), engineEpoch);
+    const float* ring = PlayRing(r.base);
+    uint64_t n = 0;
+    for (uint64_t t = std::max(from, w.lo); t < std::min(to, w.hi); t++) {
+        n += FrameNonZero(ring, t) ? 1 : 0;
     }
     return n;
 }
 
-// DRV-1 regression: frames of the engine's send window that the current
-// timeline never wrote must be silent (timeline start, skipped HAL cycles,
-// engine-stale gap), and contiguous or overlapping writes must not destroy
-// valid audio.
+// Frames in [from, to) inside the engine's play window.
+uint64_t SentFrames(FakeRegion& r, uint32_t engineEpoch, uint64_t from, uint64_t to)
+{
+    const EngineWindow w = ReadEngineWindow(r.header(), engineEpoch);
+    const uint64_t lo = std::max(from, w.lo);
+    const uint64_t hi = std::min(to, w.hi);
+    return hi > lo ? hi - lo : 0;
+}
+
+// What the driver does at StartIO / StopIO (EngineLink::OnStartIO, OnStopIO).
+void StartIO(FakeRegion& r)
+{
+    ClosePlayWindow(r.header());
+    r.header()->driver_state.store(EA_DRIVER_STATE_IO_RUNNING, std::memory_order_release);
+}
+
+void StopIO(FakeRegion& r)
+{
+    r.header()->driver_state.store(EA_DRIVER_STATE_IDLE, std::memory_order_release);
+    ClosePlayWindow(r.header());
+}
+
+// SPEC 3.1 play timeline rules (DRV-1 regression): the engine never sends
+// a frame that the current play timeline did not write, whatever was left in
+// the ring by earlier sessions, timelines or ring laps.
 void TestPlaybackStaleFrames()
 {
+    // Shared constants agree with the engine (crates/ea-core/src/shm.rs).
+    static_assert(EA_MAX_IO_FRAMES == 6144, "SPEC 3.1");
+    static_assert(EA_PLAY_VALID_FRAMES == 10240, "SPEC 3.1");
+    static_assert(EA_PLAY_WINDOW_CLOSED == UINT64_MAX, "SPEC 3.1");
+
     // RingZero wraps and clears exactly the requested frames.
     {
         FakeRegion r;
@@ -654,113 +720,287 @@ void TestPlaybackStaleFrames()
         CHECK(ok);
         RingZero(ring, t, 0);
         CHECK(ring[size_t(RingFrameIndex(t - 1, EA_RING_FRAMES)) * EA_MAX_CHANNELS] == 1.0f);
-        RingZero(ring, 3, uint64_t(EA_RING_FRAMES) * 3); // clamped to one ring
-        bool allZero = true;
-        for (size_t i = 0; i < size_t(EA_RING_FRAMES) * EA_MAX_CHANNELS; i++) {
-            allZero = allZero && ring[i] == 0.0f;
-        }
-        CHECK(allZero);
     }
 
-    // PlaybackZeroRange cases.
+    // PlanPlayback cases.
     {
-        constexpr uint64_t kHalf = EA_RING_FRAMES / 2;
-        uint64_t lo = 0;
-        uint64_t hi = 0;
-        // New timeline: the whole window below mediaStart.
-        PlaybackZeroRange(5, 1000000, 512, true, &lo, &hi);
-        CHECK_EQ_U64(lo, 1000000 + 512 - kHalf);
-        CHECK_EQ_U64(hi, 1000000);
-        // New timeline after a backward step (prev far ahead): same.
-        PlaybackZeroRange(9000000, 1000000, 512, true, &lo, &hi);
-        CHECK_EQ_U64(lo, 1000000 + 512 - kHalf);
-        CHECK_EQ_U64(hi, 1000000);
-        // New timeline near media 0: clamped at 0.
-        PlaybackZeroRange(0, 100, 512, true, &lo, &hi);
-        CHECK_EQ_U64(lo, 0);
-        CHECK_EQ_U64(hi, 100);
-        // Contiguous: nothing.
-        PlaybackZeroRange(1000000, 1000000, 512, false, &lo, &hi);
-        CHECK_EQ_U64(hi - lo, 0);
-        // Overlapping / older rewrite on the same timeline: nothing.
-        PlaybackZeroRange(1000512, 1000000, 512, false, &lo, &hi);
-        CHECK_EQ_U64(hi - lo, 0);
-        PlaybackZeroRange(1000512, 990000, 16, false, &lo, &hi);
-        CHECK_EQ_U64(hi - lo, 0);
-        // Gap of two cycles: exactly the gap.
-        PlaybackZeroRange(1000000, 1001024, 512, false, &lo, &hi);
-        CHECK_EQ_U64(lo, 1000000);
-        CHECK_EQ_U64(hi, 1001024);
-        // Gap larger than the window: the window below mediaStart.
-        PlaybackZeroRange(1000000, 2000000, 512, false, &lo, &hi);
-        CHECK_EQ_U64(lo, 2000000 + 512 - kHalf);
-        CHECK_EQ_U64(hi, 2000000);
-        // Oversized write: window entirely inside the written block.
-        PlaybackZeroRange(0, 1000000, EA_RING_FRAMES, true, &lo, &hi);
-        CHECK_EQ_U64(hi - lo, 0);
+        constexpr uint64_t C = EA_PLAY_WINDOW_CLOSED;
+        // Requested new timeline, or closed window (after StartIO).
+        PlaybackPlan p = PlanPlayback(900000, 1000000, 2000000, 512, true);
+        CHECK(p.newTimeline);
+        CHECK_EQ_U64(p.writeFrom, 2000000);
+        CHECK_EQ_U64(p.zeroFrom, 2000000);
+        CHECK_EQ_U64(p.end, 2000512);
+        p = PlanPlayback(C, 1000000, 1000000, 512, false);
+        CHECK(p.newTimeline);
+        // Contiguous: plain write.
+        p = PlanPlayback(900000, 1000000, 1000000, 512, false);
+        CHECK(!p.newTimeline);
+        CHECK_EQ_U64(p.writeFrom - p.zeroFrom, 0);
+        CHECK_EQ_U64(p.writeFrom, 1000000);
+        // One skipped cycle: the gap is zeroed with this write.
+        p = PlanPlayback(900000, 1000000, 1000512, 512, false);
+        CHECK(!p.newTimeline);
+        CHECK_EQ_U64(p.zeroFrom, 1000000);
+        CHECK_EQ_U64(p.writeFrom, 1000512);
+        // Two skipped cycles: new timeline (zeroing would exceed the copy).
+        p = PlanPlayback(900000, 1000000, 1001024, 512, false);
+        CHECK(p.newTimeline);
+        // Gap + write over EA_MAX_IO_FRAMES: new timeline.
+        p = PlanPlayback(900000, 1000000, 1004000, 4000, false);
+        CHECK(p.newTimeline);
+        p = PlanPlayback(900000, 1000000, 1003072, 3072, false);
+        CHECK(!p.newTimeline);
+        CHECK_EQ_U64(p.end - p.zeroFrom, EA_MAX_IO_FRAMES);
+        // Overlapping rewrite on the same timeline.
+        p = PlanPlayback(900000, 1000512, 1000000, 1024, false);
+        CHECK(!p.newTimeline);
+        CHECK_EQ_U64(p.writeFrom, 1000000);
+        CHECK_EQ_U64(p.end, 1001024);
+        // Partly older than the window: the old part is dropped.
+        p = PlanPlayback(900000, 1000000, 1000000 - EA_PLAY_VALID_FRAMES - 100, 512, false);
+        CHECK(!p.newTimeline);
+        CHECK_EQ_U64(p.writeFrom, 1000000 - EA_PLAY_VALID_FRAMES);
+        // Entirely older than the window: nothing is written.
+        p = PlanPlayback(900000, 1000000, 900000, 512, false);
+        CHECK_EQ_U64(p.end - p.writeFrom, 0);
+        CHECK_EQ_U64(p.writeFrom - p.zeroFrom, 0);
+        // Near media 0.
+        p = PlanPlayback(0, 100, 50, 16, false);
+        CHECK_EQ_U64(p.writeFrom, 50);
+
+        // Property: the IO callback never zeroes more frames than it copies,
+        // and a same-timeline write stays inside
+        // [pwu - EA_PLAY_VALID_FRAMES, pwu + EA_MAX_IO_FRAMES), a span of
+        // exactly ring_frames that also holds the engine's window before and
+        // after the write: no written frame can alias (share a ring slot with)
+        // a different frame the engine may be reading.
+        uint64_t seed = 0x9E3779B97F4A7C15ull;
+        auto next = [&seed]() {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            return seed;
+        };
+        bool okZero = true;
+        bool okAlias = true;
+        for (int i = 0; i < 200000; i++) {
+            const uint64_t pwu = 50000000 + next() % 100000;
+            const uint64_t vf = pwu - next() % 30000;
+            const uint64_t start = pwu - 20000 + next() % 40000;
+            const uint32_t n = 1 + uint32_t(next() % EA_MAX_IO_FRAMES);
+            const PlaybackPlan q = PlanPlayback(vf, pwu, start, n, false);
+            okZero = okZero && q.writeFrom - q.zeroFrom <= n;
+            if (!q.newTimeline && q.end > q.zeroFrom) {
+                okAlias = okAlias && q.zeroFrom <= q.writeFrom &&
+                          q.zeroFrom >= pwu - EA_PLAY_VALID_FRAMES &&
+                          q.end <= pwu + EA_MAX_IO_FRAMES;
+            }
+        }
+        CHECK(okZero);
+        CHECK(okAlias);
     }
 
-    // Scenario from the review (stale_gap.cpp): session 1 plays loud audio,
-    // StopIO, StartIO 10 s later, session 2 plays silence starting at
-    // T = M_now + N. The engine sends [M_now - 48, T) next.
-    FakeRegion r;
-    auto* h = r.header();
     const uint32_t n = 512;
-    std::vector<float> loud(size_t(n) * EA_MAX_CHANNELS, 0.5f);
-    std::vector<float> quiet(size_t(n) * EA_MAX_CHANNELS, 0.0f);
-    uint64_t t = 1000000;
-    for (int i = 0; i < 94; i++, t += n) {
-        WritePlayback(r.base, t, loud.data(), n, i == 0);
-    }
-    const uint64_t mNow = 1000000 + 48000ull * 10 + 7;
-    const uint64_t tStart = mNow + n;
-    // Make sure the window of the new session holds old audio before the
-    // first write (the bug needs stale data at those ring indices).
+    std::vector<float> loud(size_t(EA_RING_FRAMES) * EA_MAX_CHANNELS, 0.5f);
+    std::vector<float> quiet(size_t(EA_RING_FRAMES) * EA_MAX_CHANNELS, 0.0f);
+
+    // 1. StartIO 10 s after a loud session: session 2 plays silence from
+    //    T = M_now + N. The engine sends [M_now - 4800, T) next. Before the
+    //    first write the window is closed even though driver_state = 1.
     {
-        const float* ring = PlayRing(r.base);
-        uint64_t staleBefore = 0;
-        for (uint64_t x = mNow - 48; x < tStart; x++) {
-            staleBefore += ring[size_t(RingFrameIndex(x, EA_RING_FRAMES)) * EA_MAX_CHANNELS] != 0.0f;
+        FakeRegion r;
+        auto* h = r.header();
+        StartIO(r);
+        uint64_t t = 1000000;
+        for (int i = 0; i < 94; i++, t += n) {
+            WritePlayback(r.base, t, loud.data(), n, i == 0, 0);
         }
-        CHECK(staleBefore > 0);
+        StopIO(r);
+        const uint64_t mNow = 1000000 + 48000ull * 10 + 7;
+        const uint64_t tStart = mNow + n;
+        uint64_t staleBefore = 0;
+        for (uint64_t x = mNow - 4800; x < tStart; x++) {
+            staleBefore += FrameNonZero(PlayRing(r.base), x) ? 1 : 0;
+        }
+        CHECK(staleBefore > 0); // the bug needs stale data at those slots
+        CHECK_EQ_U64(SentFrames(r, 0, 0, UINT64_MAX), 0);
+        StartIO(r);
+        CHECK_EQ_U64(SentFrames(r, 0, 0, UINT64_MAX), 0);
+        WritePlayback(r.base, tStart, quiet.data(), n, true, 0);
+        CHECK_EQ_U64(h->play_written_until.load(), tStart + n);
+        CHECK_EQ_U64(SentNonZeroFrames(r, 0, 0, UINT64_MAX), 0);
+        CHECK_EQ_U64(SentFrames(r, 0, 0, tStart), 0);
     }
-    WritePlayback(r.base, tStart, quiet.data(), n, true);
-    CHECK_EQ_U64(h->play_written_until.load(), tStart + n);
-    CHECK_EQ_U64(SentNonZeroFrames(r, mNow - 48, tStart), 0);
-    // The whole window the engine may send is silent.
-    CHECK_EQ_U64(SentNonZeroFrames(r, tStart + n - EA_RING_FRAMES, tStart + n), 0);
 
-    // Same session: 40 loud cycles, then the HAL skips two cycles.
-    uint64_t t2 = tStart + n;
-    for (int i = 0; i < 40; i++, t2 += n) {
-        WritePlayback(r.base, t2, loud.data(), n);
+    // 2. Quick StopIO/StartIO (an app changes its buffer size): session 1
+    //    wrote up to M + 2N, session 2 starts at M + N. Session 1's frames
+    //    for [M, M + N) were not written by session 2.
+    {
+        FakeRegion r;
+        StartIO(r);
+        const uint64_t m = 7000003;
+        WritePlayback(r.base, m - 4 * n, loud.data(), 6 * n, true, 0);
+        StopIO(r);
+        StartIO(r);
+        WritePlayback(r.base, m + n, loud.data(), n, true, 0);
+        CHECK_EQ_U64(SentFrames(r, 0, 0, m + n), 0);
+        CHECK_EQ_U64(SentNonZeroFrames(r, 0, m + n, m + 2 * n), n);
     }
-    const uint64_t loudEnd = t2;
-    const uint64_t gapStart = t2;
-    t2 += 2 * n;
-    WritePlayback(r.base, t2, quiet.data(), n);
-    CHECK_EQ_U64(h->play_written_until.load(), t2 + n);
-    CHECK_EQ_U64(SentNonZeroFrames(r, gapStart, gapStart + 2 * n), 0);
-    // The audio written before the gap is untouched (all of it that is
-    // still inside the window [pwu - ring_frames/2, pwu)).
-    CHECK_EQ_U64(SentNonZeroFrames(r, loudEnd - 40ull * n, loudEnd),
-        EA_RING_FRAMES / 2 - 3ull * n);
 
-    // Engine-stale period on the same timeline (writes discarded for 300 ms,
-    // more than half a ring): the window below the new write is silent and
-    // play_written_until jumps forward.
-    const uint64_t t3 = t2 + n + 14400;
-    WritePlayback(r.base, t3, loud.data(), n);
-    CHECK_EQ_U64(h->play_written_until.load(), t3 + n);
-    CHECK_EQ_U64(SentNonZeroFrames(r, 0, t3), 0);
-    CHECK_EQ_U64(SentNonZeroFrames(r, t3, t3 + n), n);
+    // 3. Skipped HAL cycles on one timeline.
+    {
+        FakeRegion r;
+        StartIO(r);
+        // Old audio one ring lap earlier in every slot.
+        uint64_t t = 3000000;
+        WritePlayback(r.base, t - EA_RING_FRAMES, loud.data(), EA_RING_FRAMES, true, 0);
+        WritePlayback(r.base, t, loud.data(), n, true, 0);
+        t += n;
+        for (int i = 0; i < 20; i++, t += n) {
+            WritePlayback(r.base, t, loud.data(), n, false, 0);
+        }
+        // One skipped cycle: the gap is silent, the audio before it is
+        // still sent.
+        const uint64_t gap1 = t;
+        t += n;
+        WritePlayback(r.base, t, quiet.data(), n, false, 0);
+        t += n;
+        CHECK_EQ_U64(SentNonZeroFrames(r, 0, gap1, gap1 + n), 0);
+        CHECK_EQ_U64(SentFrames(r, 0, gap1, gap1 + n), n);
+        CHECK_EQ_U64(SentNonZeroFrames(r, 0, gap1 - 4 * n, gap1), 4 * n);
+        // Two skipped cycles: a new play timeline; nothing before it is
+        // sent (the unsent pre-gap frames become silence, never stale).
+        WritePlayback(r.base, t, loud.data(), n, false, 0);
+        t += n;
+        const uint64_t gap2 = t;
+        t += 2 * n;
+        WritePlayback(r.base, t, loud.data(), n, false, 0);
+        CHECK_EQ_U64(r.header()->play_valid_from.load(), t);
+        CHECK_EQ_U64(SentFrames(r, 0, 0, t), 0);
+        CHECK(FrameNonZero(PlayRing(r.base), gap2 + 10)); // stale slot not sent
+        CHECK_EQ_U64(SentNonZeroFrames(r, 0, t, t + n), n);
+        // Engine-stale period (writes discarded for 300 ms): same.
+        const uint64_t t3 = t + n + 14400;
+        WritePlayback(r.base, t3, loud.data(), n, false, 0);
+        CHECK_EQ_U64(SentFrames(r, 0, 0, t3), 0);
+        CHECK_EQ_U64(SentNonZeroFrames(r, 0, t3, t3 + n), n);
+        // A rewrite of an older block on the same timeline keeps the audio
+        // written after it.
+        WritePlayback(r.base, t3 + n, loud.data(), n, false, 0);
+        WritePlayback(r.base, t3 + 100, quiet.data(), 16, false, 0);
+        CHECK_EQ_U64(r.header()->play_written_until.load(), t3 + 2 * n);
+        CHECK_EQ_U64(SentNonZeroFrames(r, 0, t3, t3 + 2 * n), 2ull * n - 16);
+    }
 
-    // A rewrite of an older block on the same timeline keeps the audio
-    // written after it.
-    WritePlayback(r.base, t3 + n, loud.data(), n);
-    WritePlayback(r.base, t3 + 100, quiet.data(), 16);
-    CHECK_EQ_U64(h->play_written_until.load(), t3 + 2 * n);
-    CHECK_EQ_U64(SentNonZeroFrames(r, t3, t3 + 2 * n), 2ull * n - 16);
+    // 4. Clock steps (backward and forward, not multiples of ring_frames),
+    //    with the engine or the driver noticing first.
+    for (int64_t delta : {int64_t(-5003), int64_t(-48000 * 3 - 17), int64_t(7777)}) {
+        FakeRegion r;
+        StartIO(r);
+        const uint64_t m = 20000000;
+        WritePlayback(r.base, m - 4 * n, loud.data(), 4 * n, true, 1);
+        WritePlayback(r.base, m, loud.data(), 2 * n, false, 1);
+        const uint64_t m2 = uint64_t(int64_t(m) + delta);
+        // Engine stepped to epoch 2; the driver still writes epoch 1.
+        WritePlayback(r.base, m + 2 * n, loud.data(), n, false, 1);
+        CHECK_EQ_U64(SentFrames(r, 2, 0, UINT64_MAX), 0);
+        // Driver moves to epoch 2 (new origin -> new timeline).
+        WritePlayback(r.base, m2 + n, quiet.data(), n, true, 2);
+        // Engine still on epoch 1: nothing (no old-epoch frames either).
+        CHECK_EQ_U64(SentFrames(r, 1, 0, UINT64_MAX), 0);
+        // Engine on epoch 2: exactly the new frames, all silent.
+        CHECK_EQ_U64(SentFrames(r, 2, 0, UINT64_MAX), n);
+        CHECK_EQ_U64(SentNonZeroFrames(r, 2, 0, UINT64_MAX), 0);
+        CHECK_EQ_U64(SentFrames(r, 2, 0, m2 + n), 0);
+    }
+
+    // 5. Engine restart: a fresh region has no valid frames until the first
+    //    write; a region a previous driver process left behind is closed by
+    //    EngineLink::Publish (ClosePlayWindow).
+    {
+        FakeRegion r;
+        r.header()->driver_state.store(EA_DRIVER_STATE_IO_RUNNING);
+        CHECK_EQ_U64(SentFrames(r, 0, 0, UINT64_MAX), 0);
+        WritePlayback(r.base, 5000000, loud.data(), n, true, 0);
+        CHECK_EQ_U64(SentFrames(r, 0, 0, UINT64_MAX), n);
+        ClosePlayWindow(r.header());
+        CHECK_EQ_U64(SentFrames(r, 0, 0, UINT64_MAX), 0);
+    }
+
+    // 6. HAL buffers larger than EA_MAX_IO_FRAMES are written in chunks and
+    //    end up complete.
+    {
+        FakeRegion r;
+        StartIO(r);
+        const uint32_t big = 8192;
+        std::vector<float> buf(size_t(big) * EA_MAX_CHANNELS);
+        for (uint32_t f = 0; f < big; f++) {
+            buf[size_t(f) * EA_MAX_CHANNELS + 3] = Val(f, 3);
+        }
+        WritePlayback(r.base, 9000000, buf.data(), big, true, 0);
+        CHECK_EQ_U64(r.header()->play_written_until.load(), 9000000 + big);
+        CHECK_EQ_U64(r.header()->play_valid_from.load(), 9000000);
+        const float* ring = PlayRing(r.base);
+        bool ok = true;
+        for (uint32_t f = 0; f < big; f++) {
+            ok = ok && ring[size_t(RingFrameIndex(9000000 + f, EA_RING_FRAMES)) * EA_MAX_CHANNELS + 3] ==
+                           Val(f, 3);
+        }
+        CHECK(ok);
+    }
+
+    // 7. Concurrency: the IO thread keeps starting play timelines (new
+    //    epochs, starts moving backwards and forwards so new frames land on
+    //    the slots of the previous timeline) while an engine-side reader
+    //    copies frames out of its window. With the re-check after copying,
+    //    no copied frame may come from a timeline other than the one whose
+    //    epoch the reader used.
+    {
+        FakeRegion r;
+        auto* h = r.header();
+        StartIO(r);
+        std::atomic<bool> done{false};
+        std::atomic<uint64_t> accepted{0};
+        std::atomic<uint64_t> foreign{0};
+        std::thread reader([&] {
+            std::vector<float> copy(size_t(1024) * EA_MAX_CHANNELS);
+            while (!done.load(std::memory_order_acquire)) {
+                const uint32_t epoch = h->play_epoch.load(std::memory_order_acquire);
+                const EngineWindow w = ReadEngineWindow(h, epoch);
+                if (w.Empty()) {
+                    continue;
+                }
+                const uint32_t cnt = uint32_t(std::min<uint64_t>(w.hi - w.lo, 1024));
+                RingRead(PlayRing(r.base), w.lo, copy.data(), cnt);
+                if (!EngineWindowIntact(h, w)) {
+                    continue;
+                }
+                accepted.fetch_add(1);
+                for (uint32_t f = 0; f < cnt; f++) {
+                    if (copy[size_t(f) * EA_MAX_CHANNELS + 1] != float(epoch)) {
+                        foreign.fetch_add(1);
+                        break;
+                    }
+                }
+            }
+        });
+        std::vector<float> src(size_t(96) * EA_MAX_CHANNELS);
+        for (uint32_t k = 1; k < 20000; k++) {
+            for (uint32_t f = 0; f < 96; f++) {
+                src[size_t(f) * EA_MAX_CHANNELS + 1] = float(k);
+            }
+            const uint64_t start = 10000000 + uint64_t(k % 7) * 50;
+            WritePlayback(r.base, start, src.data(), 96, true, k);
+            for (uint64_t t = start + 96; t < start + 8 * 96; t += 96) {
+                WritePlayback(r.base, t, src.data(), 96, false, k);
+            }
+        }
+        done.store(true, std::memory_order_release);
+        reader.join();
+        CHECK_EQ_U64(foreign.load(), 0);
+        CHECK(accepted.load() > 0);
+    }
 }
 
 // SPEC 4 Mach reply status: 0 ok, 1 NOT_READY, 2 BAD_VERSION, and on error

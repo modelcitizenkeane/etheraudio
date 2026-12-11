@@ -19,7 +19,7 @@ sections 3, 4 and 9. Build and install steps:
 | --- | --- |
 | `include/etheraudio_shm.h` | Shared memory layout (C11, also valid C++17), asserted against the SPEC. Mirror of `crates/ea-core/src/shm.rs`. |
 | `include/etheraudio_ipc.h` | Mach IPC constants (service name, message ids, reply status 0 ok / 1 NOT_READY / 2 BAD_VERSION; usable on any platform) and the message structs for handing the region to the driver (Apple only). Mirror of `crates/ea-core/src/mach_ipc.rs`, whose tests compare the constants with this file. |
-| `src/DriverCore.hpp` | Platform-independent core: clock anchor math, HAL zero time stamps, seqlock read, header validation, ring IO (including zeroing the play ring frames a timeline never wrote), Mach reply status classification, `DeviceClock` state machine. Unit tested on Linux. |
+| `src/DriverCore.hpp` | Platform-independent core: clock anchor math, HAL zero time stamps, seqlock read, header validation, ring IO and the play timeline protocol (SPEC 3.1: `play_valid_from` / `play_epoch` mark which play frames the engine may send, so stale frames are never sent and the IO callback does no large memset), Mach reply status classification, `DeviceClock` state machine. Unit tested on Linux. |
 | `src/EngineLink.{hpp,cpp}` | Connector thread: `bootstrap_look_up`, request/reply, `mach_vm_map`, validation, atomic publication, remap on engine restart, deferred unmapping. |
 | `src/EtherAudioDevice.{hpp,cpp}` | libASPL `Device` subclass and `IORequestHandler`: StartIO/StopIO, GetZeroTimeStamp, play/rec ring IO. |
 | `src/Platform.hpp` | `mach_absolute_time` host clock and `os_log` logging. |

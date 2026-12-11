@@ -32,6 +32,10 @@ int main(void)
     CHECK(offsetof(ea_shm_header_t, engine_state) == 64);
     CHECK(offsetof(ea_shm_header_t, clock_seq) == 128);
     CHECK(offsetof(ea_shm_header_t, rec_zeroed_until) == 208);
+    CHECK(offsetof(ea_shm_header_t, play_valid_from) == 216);
+    CHECK(offsetof(ea_shm_header_t, play_epoch) == 224);
+    CHECK(EA_PLAY_VALID_FRAMES == 10240u);
+    CHECK(EA_PLAY_WINDOW_CLOSED == UINT64_MAX);
     CHECK(EA_SHM_TOTAL_SIZE == 8392704u);
 
     ea_shm_header_t* h = (ea_shm_header_t*)calloc(1, sizeof(ea_shm_header_t));

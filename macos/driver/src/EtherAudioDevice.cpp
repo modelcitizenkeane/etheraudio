@@ -181,12 +181,13 @@ void EtherAudioDevice::OnWriteMixedOutput(const std::shared_ptr<aspl::Stream>& /
     if (!m || !DeviceToMedia(deviceClock_.Origin(), timestamp, &media)) {
         return; // engine absent: discard output (SPEC 3.2)
     }
-    // SPEC 3.1: write frames for device time T at media time T + origin, then
-    // play_written_until = max(...) (release). The first write of a new
-    // timeline (StartIO, new origin, new mapping) stores it as is instead.
-    // WritePlayback also zeroes the part of the engine's send window this
-    // timeline never wrote (timeline start, skipped HAL cycles), so stale
-    // audio from an earlier session or ring lap is never transmitted.
+    // SPEC 3.1: write frames for device time T at media time T + origin and
+    // publish play_written_until = max(...) (release). The first write of a
+    // new device timeline (StartIO, new origin after a clock step, new
+    // mapping) begins a new play timeline tagged with the clock epoch, which
+    // takes every older frame out of the engine's window without touching
+    // the ring; so do gaps WritePlayback cannot fill cheaply. No large
+    // memset happens here.
     const bool newTimeline =
         playGeneration_ != deviceClock_.Generation() || playMapping_ != m;
     playGeneration_ = deviceClock_.Generation();
@@ -195,7 +196,8 @@ void EtherAudioDevice::OnWriteMixedOutput(const std::shared_ptr<aspl::Stream>& /
         media,
         static_cast<const float*>(bytes),
         bytesCount / kBytesPerFrame,
-        newTimeline);
+        newTimeline,
+        deviceClock_.Epoch());
 }
 
 void EtherAudioDevice::OnReadClientInput(const std::shared_ptr<aspl::Client>& /*client*/,

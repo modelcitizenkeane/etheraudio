@@ -15,10 +15,10 @@ struct StatusPresentation: Equatable {
         /// Engine reachable and running.
         case ok
         /// Engine reachable but something needs attention (engine stopped).
-        /// A driver without IO is not degraded: the driver only refreshes
-        /// its heartbeat while an app does IO through the device, so
-        /// `driver.connected` is false whenever no app uses EtherAudio,
-        /// which is the normal idle state (SPEC section 3, offset 80).
+        /// The driver never makes the status degraded: "not loaded" is
+        /// shown as text only (Core Audio loads the driver on its own
+        /// schedule, and older drivers only sent a heartbeat during IO, so
+        /// `driver.connected` alone must not raise a warning).
         case degraded
         /// Engine unreachable, or no answer yet.
         case unreachable
@@ -91,9 +91,8 @@ enum StatusPresenter {
         // Streams
         lines.append(streamsText(tx: s.tx, rx: s.rx))
 
-        // Only the engine state decides between ok and degraded. The driver
-        // reports connected=false whenever no app is doing IO (normal idle),
-        // so counting it here would show a permanent false warning.
+        // Only the engine state decides between ok and degraded; the driver
+        // line is informational (see Health.degraded).
         let health: StatusPresentation.Health
         if !s.engineState.isRunning {
             health = .degraded
@@ -143,12 +142,14 @@ enum StatusPresenter {
         }
     }
 
+    /// The driver refreshes its heartbeat at least every second while it
+    /// has the engine's shared memory mapped, IO or not (SPEC section 3,
+    /// offset 80), so `connected == false` means the driver is not loaded
+    /// (or not connected to this engine).
     static func driverText(_ d: DriverStatus) -> String {
-        if d.ioRunning { return "IO running" }
-        if d.connected { return "connected, idle" }
-        // No heartbeat within 2 s: usually just no app using the device.
-        // The API cannot tell this apart from a driver that is not loaded.
-        return "not in use"
+        if d.ioRunning { return "running" }
+        if d.connected { return "idle" }
+        return "not loaded"
     }
 
     static func streamsText(tx: [TxStreamStatus], rx: [RxStreamStatus]) -> String {

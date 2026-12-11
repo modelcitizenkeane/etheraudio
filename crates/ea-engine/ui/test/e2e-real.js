@@ -65,7 +65,7 @@ async function main() {
     // that is the normal idle state, not a warning.
     const st = await (await p.request.get(BASE + 'api/v1/status')).json();
     assert.strictEqual(st.driver.connected, false);
-    assert.strictEqual(await p.textContent('#driver-state'), 'Not in use');
+    assert.strictEqual(await p.textContent('#driver-state'), 'Not loaded');
     assert.strictEqual(await p.getAttribute('#p-driver', 'data-tone'), 'idle');
     step('idle driver is not a warning');
 

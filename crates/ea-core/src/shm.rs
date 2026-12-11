@@ -34,15 +34,17 @@ pub const EA_MAX_CHANNELS: u32 = 64;
 pub const EA_RING_FRAMES: u32 = 16_384;
 /// HAL zero time stamp period in frames.
 pub const EA_ZERO_TS_PERIOD: u32 = 16_384;
-/// Largest number of frames the driver writes into the play ring in one
-/// write (SPEC 3.1). The HAL limits client IO buffers to about 3/8 of the
-/// zero time stamp period (6144 frames for 16384).
+/// Most frames the driver writes into the play ring between two
+/// publications of `play_written_until` (SPEC 3.1). Larger HAL buffers are
+/// written in chunks of at most this many frames.
 pub const EA_MAX_IO_FRAMES: u32 = 6_144;
 /// The engine reads play ring frames `S` only when
 /// `play_written_until − EA_PLAY_VALID_FRAMES <= S < play_written_until`
 /// (SPEC 3.1). Frames further back may already be overwritten by a write
 /// of up to [`EA_MAX_IO_FRAMES`] frames that has not been published yet.
 pub const EA_PLAY_VALID_FRAMES: u32 = EA_RING_FRAMES - EA_MAX_IO_FRAMES;
+/// `play_valid_from` value meaning "no play frame is valid" (SPEC 3.1).
+pub const EA_PLAY_WINDOW_CLOSED: u64 = u64::MAX;
 
 /// Byte size of one ring: frames × channels × 4.
 pub const EA_RING_BYTES: usize = EA_RING_FRAMES as usize * EA_MAX_CHANNELS as usize * 4;
@@ -110,7 +112,8 @@ pub struct ShmHeader {
     pub driver_state: AtomicU32,
     /// 72: host ns, updated at least every 100 ms (engine writes).
     pub engine_heartbeat_ns: AtomicU64,
-    /// 80: host ns, updated each IO cycle while running (driver writes).
+    /// 80: host ns, updated at least every 1 s while the driver has the
+    /// region mapped and each IO cycle while running (driver writes).
     pub driver_heartbeat_ns: AtomicU64,
     _pad0: [u8; 40],
     /// 128: seqlock counter, odd while the clock block is being written.
@@ -133,7 +136,13 @@ pub struct ShmHeader {
     /// 208: rec ring frames in `[rec_zeroed_until - ring_frames,
     /// rec_zeroed_until)` are zeroed or valid (engine writes, Release).
     pub rec_zeroed_until: AtomicU64,
-    _reserved: [u8; EA_SHM_HEADER_SIZE - 216],
+    /// 216: first media sample time of the current play timeline, or
+    /// [`EA_PLAY_WINDOW_CLOSED`] (driver writes, SPEC 3.1).
+    pub play_valid_from: AtomicU64,
+    /// 224: `clock_epoch` the current play timeline was written on (driver
+    /// writes, SPEC 3.1).
+    pub play_epoch: AtomicU32,
+    _reserved: [u8; EA_SHM_HEADER_SIZE - 228],
 }
 
 // Compile-time layout checks (also asserted in tests).
@@ -146,11 +155,154 @@ const _: () = {
     assert!(offset_of!(ShmHeader, ns_per_sample_bits) == 152);
     assert!(offset_of!(ShmHeader, play_written_until) == 192);
     assert!(offset_of!(ShmHeader, rec_zeroed_until) == 208);
+    assert!(offset_of!(ShmHeader, play_valid_from) == 216);
+    assert!(offset_of!(ShmHeader, play_epoch) == 224);
+    assert!(EA_PLAY_VALID_FRAMES + EA_MAX_IO_FRAMES == EA_RING_FRAMES);
     assert!(EA_SHM_TOTAL_SIZE == 8_392_704);
     assert!(EA_REC_RING_OFFSET & 63 == 0);
 };
 
+/// The play ring frames the engine may send as audio (SPEC 3.1):
+/// `[lo, hi)`, all written by the driver's current play timeline. Every
+/// other frame is silence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlayWindow {
+    /// First valid frame.
+    pub lo: u64,
+    /// One past the last valid frame (`lo == hi`: nothing is valid).
+    pub hi: u64,
+    /// `play_valid_from` and `play_epoch` as read;
+    /// [`ShmHeader::play_window_intact`] compares against them after the
+    /// frames were copied.
+    pub valid_from: u64,
+    /// See `valid_from`.
+    pub epoch: u32,
+    /// `driver_state == 1` (an empty window while the driver runs is an
+    /// underrun; while it is idle it is not).
+    pub driver_running: bool,
+}
+
+impl PlayWindow {
+    /// Nothing is valid.
+    pub const EMPTY: PlayWindow = PlayWindow {
+        lo: 0,
+        hi: 0,
+        valid_from: EA_PLAY_WINDOW_CLOSED,
+        epoch: 0,
+        driver_running: false,
+    };
+
+    /// The SPEC 3.1 rule applied to one consistent snapshot of the play
+    /// fields. `epoch` is the clock epoch of the anchor the reader uses for
+    /// `M_now`. Pure.
+    pub fn from_fields(
+        driver_running: bool,
+        valid_from: u64,
+        play_epoch: u32,
+        written_until: u64,
+        epoch: u32,
+    ) -> PlayWindow {
+        let lo = valid_from.max(written_until.saturating_sub(EA_PLAY_VALID_FRAMES as u64));
+        if !driver_running
+            || valid_from == EA_PLAY_WINDOW_CLOSED
+            || play_epoch != epoch
+            || written_until <= lo
+        {
+            return PlayWindow {
+                driver_running,
+                ..PlayWindow::EMPTY
+            };
+        }
+        PlayWindow {
+            lo,
+            hi: written_until,
+            valid_from,
+            epoch: play_epoch,
+            driver_running,
+        }
+    }
+
+    /// True if no frame is valid.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.hi <= self.lo
+    }
+
+    /// The valid sub-range of `[s, e)`; empty (`start == end`) when none
+    /// of it is valid.
+    #[inline]
+    pub fn clip(&self, s: u64, e: u64) -> (u64, u64) {
+        let lo = s.max(self.lo);
+        let hi = e.min(self.hi);
+        if hi <= lo {
+            (s, s)
+        } else {
+            (lo, hi)
+        }
+    }
+}
+
 impl ShmHeader {
+    /// Reads the engine's play window (SPEC 3.1): `driver_state`, then
+    /// `play_valid_from`, `play_epoch` and `play_written_until` (all
+    /// Acquire, in this order). `epoch` is the clock epoch of the reader's
+    /// anchor. The three play fields are not one atomic snapshot: frames
+    /// copied out of the window are only valid if
+    /// [`play_window_intact`](Self::play_window_intact) holds afterwards.
+    /// RT-safe (four atomic loads).
+    pub fn play_window(&self, epoch: u32) -> PlayWindow {
+        let running = self.driver_state.load(Ordering::Acquire) == DRIVER_STATE_IO_RUNNING;
+        let v = self.play_valid_from.load(Ordering::Acquire);
+        let e = self.play_epoch.load(Ordering::Acquire);
+        let p = self.play_written_until.load(Ordering::Acquire);
+        PlayWindow::from_fields(running, v, e, p, epoch)
+    }
+
+    /// Call after copying frames of `w` out of the play ring: false if the
+    /// driver started another play timeline since `w` was read (the copied
+    /// frames may then be that timeline's audio for other media times, or
+    /// `w` may pair one timeline's start with another's end), in which case
+    /// the copied frames must be replaced by silence (SPEC 3.1). Acquire
+    /// fence, then two loads. RT-safe.
+    pub fn play_window_intact(&self, w: &PlayWindow) -> bool {
+        fence(Ordering::Acquire);
+        self.play_valid_from.load(Ordering::Relaxed) == w.valid_from
+            && self.play_epoch.load(Ordering::Relaxed) == w.epoch
+    }
+
+    /// Driver side (SPEC 3.1): closes the play window, so the engine sends
+    /// silence until the next play timeline starts. Used before
+    /// `driver_state` becomes 1 and when IO stops. Only for driver
+    /// stand-ins (`etheraudio shm tone`, tests); the real driver is C++.
+    pub fn close_play_window(&self) {
+        self.play_valid_from
+            .store(EA_PLAY_WINDOW_CLOSED, Ordering::Release);
+    }
+
+    /// Driver side (SPEC 3.1): starts a play timeline at media time
+    /// `start` on clock epoch `epoch`. Call before writing the timeline's
+    /// first frames, then publish them with
+    /// [`publish_play_written_until`](Self::publish_play_written_until).
+    pub fn begin_play_timeline(&self, start: u64, epoch: u32) {
+        self.play_valid_from
+            .store(EA_PLAY_WINDOW_CLOSED, Ordering::Relaxed);
+        self.play_epoch.store(epoch, Ordering::Release);
+        self.play_written_until.store(start, Ordering::Release);
+        self.play_valid_from.store(start, Ordering::Release);
+        // Orders the stores above before the ring writes that follow, for
+        // readers that check play_window_intact after copying frames.
+        fence(Ordering::Release);
+    }
+
+    /// Driver side (SPEC 3.1): publishes frames written on the current play
+    /// timeline: `play_written_until = max(play_written_until, end)`
+    /// (Release). Single writer.
+    pub fn publish_play_written_until(&self, end: u64) {
+        if end > self.play_written_until.load(Ordering::Relaxed) {
+            self.play_written_until.store(end, Ordering::Release);
+        }
+    }
+
     /// Publishes a clock anchor through the seqlock (SPEC 3). Single writer
     /// (the engine) only. Lock free and allocation free.
     pub fn write_clock(&self, a: &ClockAnchor) {
@@ -729,7 +881,9 @@ mod tests {
         assert_eq!(offset_of!(ShmHeader, play_written_until), 192);
         assert_eq!(offset_of!(ShmHeader, rec_written_until), 200);
         assert_eq!(offset_of!(ShmHeader, rec_zeroed_until), 208);
-        assert_eq!(offset_of!(ShmHeader, _reserved), 216);
+        assert_eq!(offset_of!(ShmHeader, play_valid_from), 216);
+        assert_eq!(offset_of!(ShmHeader, play_epoch), 224);
+        assert_eq!(offset_of!(ShmHeader, _reserved), 228);
     }
 
     /// A 64-byte aligned heap buffer standing in for a mapping.
@@ -875,6 +1029,177 @@ mod tests {
                         }
                     }
                     assert!(good > 0 || h.read_clock_blocking().is_some());
+                });
+            }
+        });
+    }
+
+    /// The C mirror the driver compiles against.
+    const C_SHM_HEADER: &str = include_str!("../../../macos/driver/include/etheraudio_shm.h");
+
+    /// The tokens after `#define NAME` in the C header, joined by spaces.
+    fn c_define(name: &str) -> String {
+        C_SHM_HEADER
+            .lines()
+            .find_map(|line| {
+                let mut it = line.split_whitespace();
+                (it.next() == Some("#define") && it.next() == Some(name))
+                    .then(|| it.collect::<Vec<_>>().join(" "))
+            })
+            .unwrap_or_else(|| panic!("{name} not defined in etheraudio_shm.h"))
+    }
+
+    /// SPEC 3.1: the driver and the engine use the same play window
+    /// constants and field offsets.
+    #[test]
+    fn play_constants_match_c_header() {
+        assert_eq!(c_define("EA_RING_FRAMES"), format!("{EA_RING_FRAMES}u"));
+        assert_eq!(c_define("EA_MAX_IO_FRAMES"), format!("{EA_MAX_IO_FRAMES}u"));
+        assert_eq!(
+            c_define("EA_PLAY_VALID_FRAMES"),
+            "(EA_RING_FRAMES - EA_MAX_IO_FRAMES)"
+        );
+        assert_eq!(c_define("EA_PLAY_WINDOW_CLOSED"), "UINT64_MAX");
+        assert_eq!(EA_PLAY_WINDOW_CLOSED, u64::MAX);
+        assert_eq!(EA_PLAY_VALID_FRAMES, 10_240);
+        for (field, off) in [
+            ("play_written_until", 192),
+            ("play_valid_from", 216),
+            ("play_epoch", 224),
+        ] {
+            let assert_line = format!("offsetof(ea_shm_header_t, {field}) == {off}");
+            assert!(
+                C_SHM_HEADER.contains(&assert_line),
+                "etheraudio_shm.h must assert {assert_line}"
+            );
+        }
+        assert!(C_SHM_HEADER.contains("_reserved[EA_SHM_HEADER_SIZE - 228]"));
+    }
+
+    #[test]
+    fn play_window_rule() {
+        let w = |run, vf, pe, p, e| PlayWindow::from_fields(run, vf, pe, p, e);
+        // Normal: [max(valid_from, p - VALID), p).
+        assert_eq!(
+            w(true, 1_000, 3, 5_000, 3),
+            PlayWindow {
+                lo: 1_000,
+                hi: 5_000,
+                valid_from: 1_000,
+                epoch: 3,
+                driver_running: true
+            }
+        );
+        assert_eq!(
+            w(true, 0, 0, 50_000, 0).lo,
+            50_000 - EA_PLAY_VALID_FRAMES as u64
+        );
+        // Driver not running, window closed, other epoch: nothing.
+        assert!(w(false, 1_000, 3, 5_000, 3).is_empty());
+        assert!(w(true, EA_PLAY_WINDOW_CLOSED, 3, 5_000, 3).is_empty());
+        assert!(w(true, 1_000, 2, 5_000, 3).is_empty());
+        // Timeline begun, nothing published yet.
+        assert!(w(true, 5_000, 3, 5_000, 3).is_empty());
+        let win = w(true, 1_000, 3, 5_000, 3);
+        assert_eq!(win.clip(900, 948), (900, 900));
+        assert_eq!(win.clip(990, 1_038), (1_000, 1_038));
+        assert_eq!(win.clip(4_980, 5_028), (4_980, 5_000));
+        assert_eq!(win.clip(5_000, 5_048), (5_000, 5_000));
+        assert_eq!(PlayWindow::EMPTY.clip(7, 55), (7, 7));
+    }
+
+    #[test]
+    fn play_timeline_protocol() {
+        let r = Region::new();
+        let mut v = r.view();
+        v.init_header(5);
+        let h = v.header();
+        let ring = v.play_ring();
+        // Fresh region: nothing valid even with driver_state = 1.
+        h.driver_state
+            .store(DRIVER_STATE_IO_RUNNING, Ordering::Release);
+        assert!(h.play_window(0).is_empty());
+        // Timeline 1 on epoch 4 from 100_000.
+        h.begin_play_timeline(100_000, 4);
+        assert!(h.play_window(4).is_empty(), "begun, nothing published");
+        ring.fill_with(100_000, 512, 0, 64, |_, _| 0.5);
+        h.publish_play_written_until(100_512);
+        let w1 = h.play_window(4);
+        assert_eq!((w1.lo, w1.hi), (100_000, 100_512));
+        assert!(h.play_window(5).is_empty(), "engine on another epoch");
+        assert!(h.play_window_intact(&w1));
+        // Publishing never moves backwards on one timeline.
+        h.publish_play_written_until(100_100);
+        assert_eq!(h.play_window(4).hi, 100_512);
+        // A backward step: timeline 2 starts below timeline 1 (not a
+        // multiple of the ring). The old frames are no longer valid and a
+        // window read before the switch is detected as broken.
+        h.begin_play_timeline(90_001, 5);
+        assert!(!h.play_window_intact(&w1));
+        assert!(h.play_window(4).is_empty());
+        assert!(h.play_window(5).is_empty());
+        h.publish_play_written_until(90_513);
+        assert_eq!(h.play_window(5).clip(89_952, 90_000), (89_952, 89_952));
+        assert_eq!(h.play_window(5).clip(90_000, 90_048), (90_001, 90_048));
+        // StopIO / StartIO close the window.
+        h.close_play_window();
+        assert!(h.play_window(5).is_empty());
+    }
+
+    /// A driver thread keeps starting play timelines (each on its own epoch,
+    /// with its own sample value) whose frames overlap the previous
+    /// timeline's, moving backwards and forwards. Reader threads must never
+    /// accept a frame that the timeline of the epoch they read with did not
+    /// write (SPEC 3.1 read rule plus play_window_intact).
+    #[test]
+    fn play_window_never_mixes_timelines() {
+        let r = Region::new();
+        let mut v = r.view();
+        v.init_header(11);
+        let h = v.header();
+        h.driver_state
+            .store(DRIVER_STATE_IO_RUNNING, Ordering::Release);
+        let stop = std::sync::atomic::AtomicBool::new(false);
+        let rejected = AtomicU64::new(0);
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                let ring = v.play_ring();
+                for k in 1..20_000u32 {
+                    let start = 10_000_000 + u64::from(k % 7) * 50;
+                    h.begin_play_timeline(start, k);
+                    let mut t = start;
+                    for _ in 0..8 {
+                        ring.fill_with(t, 48, 0, 2, |_, _| k as f32);
+                        t += 48;
+                        h.publish_play_written_until(t);
+                    }
+                }
+                stop.store(true, Ordering::Release);
+            });
+            for _ in 0..2 {
+                s.spawn(|| {
+                    let ring = v.play_ring();
+                    let mut checked = 0u64;
+                    while !stop.load(Ordering::Acquire) {
+                        let epoch = h.play_epoch.load(Ordering::Acquire);
+                        let w = h.play_window(epoch);
+                        if w.is_empty() {
+                            continue;
+                        }
+                        let bad = (w.lo..w.hi)
+                            .map(|t| (t, ring.read_sample(t, 1)))
+                            .find(|&(_, x)| x != epoch as f32);
+                        if h.play_window_intact(&w) {
+                            assert_eq!(
+                                bad, None,
+                                "frame of another timeline in {w:?} (epoch {epoch})"
+                            );
+                            checked += 1;
+                        } else {
+                            rejected.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    assert!(checked > 0);
                 });
             }
         });

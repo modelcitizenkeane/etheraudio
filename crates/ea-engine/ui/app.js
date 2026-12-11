@@ -298,12 +298,12 @@ function renderStatus(st) {
 
   renderClock(st.clock || {});
   const drv = st.driver || {};
-  if (drv.io_running) setPill($('p-driver'), 'ok', 'IO running');
-  else if (drv.connected) setPill($('p-driver'), 'idle', 'Connected, idle');
-  else setPill($('p-driver'), 'idle', 'Not in use');
+  // Never a warning: the driver heartbeats every second while loaded.
+  setPill($('p-driver'), drv.io_running ? 'ok' : 'idle',
+    drv.io_running ? 'Running' : drv.connected ? 'Idle' : 'Not loaded');
   setAttr($('p-driver'), 'title', drv.connected
-    ? 'The Core Audio driver has mapped the engine buffers.'
-    : 'No app is doing audio IO through EtherAudio (or the driver is not installed).');
+    ? 'Core Audio driver connected; Running = an app is doing IO.'
+    : 'The Core Audio driver is not loaded or not connected.');
 
   renderTx(Array.isArray(st.tx) ? st.tx : []);
   renderRx(Array.isArray(st.rx) ? st.rx : []);

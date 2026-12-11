@@ -7,33 +7,30 @@
 //! Every 1 ms (absolute deadline) the thread reads the media clock from
 //! shared memory and, for every enabled transmit stream, sends each packet
 //! of 48 frames `[S, S+48)` whose last sample is in the past
-//! (`M_now >= S + 48`). Samples the driver has not written (at or after
-//! `play_written_until`), samples older than `play_written_until −
-//! EA_PLAY_VALID_FRAMES`, and everything while `driver_state != 1` are sent
-//! as silence.
+//! (`M_now >= S + 48`). Only frames inside the play window
+//! ([`ShmHeader::play_window`], SPEC 3.1) are sent as audio: frames the
+//! driver's current play timeline wrote, on the clock epoch the engine is
+//! using, not older than `play_written_until − EA_PLAY_VALID_FRAMES`.
+//! Everything else, and everything while `driver_state != 1`, is silence.
+//! After copying a packet's frames the window is re-checked
+//! ([`ShmHeader::play_window_intact`]); if the driver started a new play
+//! timeline meanwhile the packet is sent silent.
 //!
-//! The thread also keeps the play ring clean ([`PlaySweep`], SPEC 3.1):
-//! every frame is zeroed once it is [`PLAY_SWEEP_LAG`] samples in the past,
-//! and the whole ring is zeroed on a clock epoch change. A slot the driver
-//! did not write on the current timeline (the frames between "now" and the
-//! first write after StartIO, or a gap after skipped HAL cycles) therefore
-//! reads as silence instead of audio from an earlier session or timeline.
+//! The engine never writes the play ring: the driver is its only writer,
+//! so the engine cannot erase frames the driver wrote for later.
 //!
 //! REAL-TIME: the loop does not allocate, lock, log or block other than
 //! the periodic absolute sleep and non-blocking `sendto`. The packet buffer
 //! lives on the stack; the stream table is read through RCU.
 
-use std::sync::atomic::Ordering::{Acquire, Relaxed};
+use std::sync::atomic::Ordering::Relaxed;
 
 use ea_core::clock::ClockAnchor;
 use ea_core::hostclock;
 use ea_core::l24;
 use ea_core::ring::Ring;
 use ea_core::rtp::{self, RtpHeader, AES67_PAYLOAD_TYPE, RTP_HEADER_LEN};
-use ea_core::shm::{
-    ShmHeader, DRIVER_STATE_IO_RUNNING, EA_PLAY_VALID_FRAMES, EA_RING_FRAMES,
-    SEQLOCK_RT_MAX_RETRIES,
-};
+use ea_core::shm::{PlayWindow, ShmHeader, SEQLOCK_RT_MAX_RETRIES};
 
 use crate::config::MAX_TX_CHANNELS;
 use crate::rcu::RcuReader;
@@ -49,85 +46,24 @@ pub const MAX_BEHIND_PACKETS: u64 = 20;
 pub const TX_BUF_LEN: usize =
     RTP_HEADER_LEN + TX_FRAMES_PER_PACKET as usize * MAX_TX_CHANNELS as usize * 3;
 
-/// How far behind the media clock the play ring is zeroed: the 100 ms
-/// meter window plus the tx catch-up window. Must stay below
-/// `ring_frames − (driver lead)`, where the driver writes at most about two
-/// IO buffers ahead of the media clock.
-pub const PLAY_SWEEP_LAG: u64 =
-    crate::heartbeat::METER_WINDOW + MAX_BEHIND_PACKETS * TX_FRAMES_PER_PACKET;
-/// At most this many frames are zeroed per wake (catch-up after a stall),
-/// so a stalled sweep never reaches slots the driver is writing ahead.
-pub const PLAY_SWEEP_MAX_PER_WAKE: u64 = 2_048;
-
-/// Play ring maintenance state, owned by the tx thread (SPEC 3.1).
-#[derive(Clone, Copy, Debug, Default)]
-pub struct PlaySweep {
-    /// Every frame below this media time has been zeroed once (unless the
-    /// sweep skipped ahead after a long stall).
-    pub cleared_until: u64,
-    /// Clock epoch the sweep position belongs to.
-    pub epoch: Option<u32>,
+/// The play side as seen by one tx wake.
+#[derive(Clone, Copy)]
+pub struct PlaySource<'a> {
+    /// The play ring.
+    pub ring: &'a Ring<'a>,
+    /// The play window read at the start of the wake.
+    pub window: PlayWindow,
+    /// The header to re-check the window against after copying frames
+    /// (`None` only in unit tests that use a bare ring).
+    pub header: Option<&'a ShmHeader>,
 }
 
-impl PlaySweep {
-    /// Zeroes play ring frames that fell [`PLAY_SWEEP_LAG`] behind `m_now`.
-    /// On the first call and on a clock epoch change the whole ring is
-    /// zeroed: the frames of the old timeline mean nothing on the new one.
-    /// RT-safe (bounded work, no allocation).
-    pub fn maintain(&mut self, play: &Ring<'_>, m_now: u64, epoch: u32) {
-        let target = m_now.saturating_sub(PLAY_SWEEP_LAG);
-        if self.epoch != Some(epoch) || self.cleared_until > target + EA_RING_FRAMES as u64 {
-            play.zero_range(0, EA_RING_FRAMES as u64);
-            self.epoch = Some(epoch);
-            self.cleared_until = target;
-            return;
-        }
-        if target > self.cleared_until {
-            let start = self
-                .cleared_until
-                .max(target.saturating_sub(PLAY_SWEEP_MAX_PER_WAKE));
-            play.zero_range(start, target);
-            self.cleared_until = target;
-        }
-    }
-}
-
-/// Snapshot of the play-side shared state for one tx cycle.
-#[derive(Clone, Copy, Debug)]
-pub struct PlayState {
-    /// `driver_state == 1`.
-    pub driver_running: bool,
-    /// `play_written_until` (acquire).
-    pub written_until: u64,
-}
-
-impl PlayState {
-    /// Reads the driver fields (acquire). RT-safe.
+impl PlaySource<'_> {
+    /// True if frames copied out of `window` may be sent (SPEC 3.1).
     #[inline]
-    pub fn load(h: &ShmHeader) -> PlayState {
-        PlayState {
-            driver_running: h.driver_state.load(Acquire) == DRIVER_STATE_IO_RUNNING,
-            written_until: h.play_written_until.load(Acquire),
-        }
-    }
-
-    /// The valid sub-range of `[s, e)` that may be read from the play ring.
-    /// Empty (start == end) when nothing is valid.
-    #[inline]
-    pub fn valid_range(&self, s: u64, e: u64) -> (u64, u64) {
-        if !self.driver_running {
-            return (s, s);
-        }
-        let lo = s.max(
-            self.written_until
-                .saturating_sub(EA_PLAY_VALID_FRAMES as u64),
-        );
-        let hi = e.min(self.written_until);
-        if hi <= lo {
-            (s, s)
-        } else {
-            (lo, hi)
-        }
+    fn intact(&self) -> bool {
+        self.header
+            .is_none_or(|h| h.play_window_intact(&self.window))
     }
 }
 
@@ -135,8 +71,7 @@ impl PlayState {
 /// `buf` and returns `(length, underrun)`. RT-safe (no allocation).
 pub fn build_tx_packet(
     e: &TxEntry,
-    play: &Ring<'_>,
-    play_state: &PlayState,
+    play: &PlaySource<'_>,
     s: u64,
     seq: u16,
     buf: &mut [u8],
@@ -151,36 +86,35 @@ pub fn build_tx_packet(
         timestamp: s as u32,
         ssrc: e.rt.ssrc,
     };
-    let (lo, hi) = play_state.valid_range(s, s + n);
-    let underrun = play_state.driver_running && hi - lo < n;
+    let (lo, hi) = play.window.clip(s, s + n);
+    let mut copied = hi - lo;
     let len = rtp::build_packet(&header, payload_len, buf, |payload| {
         payload.fill(0);
-        if hi > lo {
+        if copied > 0 {
             let off = (lo - s) as usize * ch * 3;
             // Cannot fail: the payload is sized for exactly these frames.
             let _ = l24::encode_l24_from_ring(
-                play,
+                play.ring,
                 lo,
-                (hi - lo) as usize,
+                copied as usize,
                 e.first_ch,
                 ch,
                 &mut payload[off..],
             );
+            if !play.intact() {
+                // A new play timeline began while we copied: the frames
+                // may be its audio for other media times.
+                payload.fill(0);
+                copied = 0;
+            }
         }
     })
     .unwrap_or(0);
-    (len, underrun)
+    (len, play.window.driver_running && copied < n)
 }
 
 /// Sends every due packet of one stream. RT-safe.
-pub fn service_stream(
-    e: &TxEntry,
-    play: &Ring<'_>,
-    play_state: &PlayState,
-    m_now: u64,
-    epoch: u32,
-    buf: &mut [u8],
-) {
+pub fn service_stream(e: &TxEntry, play: &PlaySource<'_>, m_now: u64, epoch: u32, buf: &mut [u8]) {
     let rt = &e.rt;
     let c = &rt.counters;
     let n = TX_FRAMES_PER_PACKET;
@@ -202,7 +136,7 @@ pub fn service_stream(
     let mut sent = 0;
     while next + n <= m_now && sent < MAX_PACKETS_PER_WAKE {
         let seq = rt.seq.load(Relaxed) as u16;
-        let (len, underrun) = build_tx_packet(e, play, play_state, next, seq, buf);
+        let (len, underrun) = build_tx_packet(e, play, next, seq, buf);
         if len > 0 {
             match rt.socket.send_to(&buf[..len], &e.dest) {
                 Ok(_) => {
@@ -240,7 +174,6 @@ pub fn run(
     }
     let mut buf = [0u8; TX_BUF_LEN];
     let mut last_anchor: Option<ClockAnchor> = None;
-    let mut sweep = PlaySweep::default();
     let mut deadline = hostclock::host_ns() + TX_PERIOD_NS;
 
     // ---- REAL-TIME LOOP: no allocation, locks, logging ----
@@ -260,15 +193,18 @@ pub fn run(
             continue;
         };
         let m_now = anchor.media_at_u64(now);
-        let play_state = PlayState::load(header);
+        let src = PlaySource {
+            ring: &play,
+            window: header.play_window(anchor.epoch),
+            header: Some(header),
+        };
         {
             let table = reader.read();
             for e in &table.tx {
-                service_stream(e, &play, &play_state, m_now, anchor.epoch, &mut buf);
+                service_stream(e, &src, m_now, anchor.epoch, &mut buf);
             }
         }
         reader.quiescent();
-        sweep.maintain(&play, m_now, anchor.epoch);
     }
 }
 
@@ -276,8 +212,14 @@ pub fn run(
 mod tests {
     use super::*;
     use crate::streams::{tx_dest, TxRuntime};
+    use crate::testutil::TestShm;
     use ea_core::ring::OwnedRing;
+    use ea_core::shm::{
+        DRIVER_STATE_IDLE, DRIVER_STATE_IO_RUNNING, EA_MAX_IO_FRAMES, EA_PLAY_VALID_FRAMES,
+        EA_RING_FRAMES,
+    };
     use std::net::{Ipv4Addr, UdpSocket};
+    use std::sync::atomic::Ordering::Release;
     use std::sync::Arc;
 
     fn entry(first_ch: usize, channels: usize, port: u16) -> TxEntry {
@@ -289,78 +231,17 @@ mod tests {
         }
     }
 
-    #[test]
-    fn valid_range_rules() {
-        let off = PlayState {
-            driver_running: false,
-            written_until: 1000,
-        };
-        assert_eq!(off.valid_range(0, 48), (0, 0));
-        let on = PlayState {
-            driver_running: true,
-            written_until: 1000,
-        };
-        assert_eq!(on.valid_range(900, 948), (900, 948));
-        assert_eq!(on.valid_range(980, 1028), (980, 1000));
-        assert_eq!(on.valid_range(1000, 1048), (1000, 1000));
-        let far = PlayState {
-            driver_running: true,
-            written_until: 100_000,
-        };
-        // Older than written_until - EA_PLAY_VALID_FRAMES is stale.
-        assert_eq!(far.valid_range(0, 48), (0, 0));
-        assert_eq!(far.valid_range(89_740, 89_788), (89_760, 89_788));
+    /// A window for a bare ring: timeline from `vf` on epoch 1.
+    fn win(running: bool, vf: u64, written_until: u64) -> PlayWindow {
+        PlayWindow::from_fields(running, vf, 1, written_until, 1)
     }
 
-    #[test]
-    fn written_until_may_move_backwards() {
-        // SPEC 3.1: the first write of a new timeline stores
-        // play_written_until directly, possibly lower than before. The
-        // engine only ever uses the current value.
-        let before = PlayState {
-            driver_running: true,
-            written_until: 50_000_000,
-        };
-        let after = PlayState {
-            written_until: 40_000_512,
-            ..before
-        };
-        assert_eq!(
-            before.valid_range(40_000_000, 40_000_048),
-            (40_000_000, 40_000_000)
-        );
-        assert_eq!(
-            after.valid_range(40_000_000, 40_000_048),
-            (40_000_000, 40_000_048)
-        );
-        assert_eq!(
-            after.valid_range(40_000_480, 40_000_528),
-            (40_000_480, 40_000_512)
-        );
-    }
-
-    #[test]
-    fn large_io_buffers_stay_valid() {
-        // DRV-2: with a 4096-frame HAL buffer the driver writes [c+N, c+2N)
-        // at cycle c, so play_written_until is c + 8192 while the engine
-        // still sends the packet ending near c.
-        let n = 4096u64;
-        for c in [1_000_000u64, 1_000_016, 1_000_040] {
-            let st = PlayState {
-                driver_running: true,
-                written_until: c + 2 * n,
-            };
-            let s = c / 48 * 48 - 48;
-            assert_eq!(st.valid_range(s, s + 48), (s, s + 48), "c={c}");
-            let s = c / 48 * 48;
-            assert_eq!(st.valid_range(s, s + 48), (s, s + 48), "c={c}");
+    fn bare<'a>(ring: &'a Ring<'a>, window: PlayWindow) -> PlaySource<'a> {
+        PlaySource {
+            ring,
+            window,
+            header: None,
         }
-        // The window never reaches a slot a pending write of up to
-        // EA_MAX_IO_FRAMES frames may already be overwriting.
-        assert_eq!(
-            EA_PLAY_VALID_FRAMES + ea_core::shm::EA_MAX_IO_FRAMES,
-            EA_RING_FRAMES
-        );
     }
 
     fn peak_of_packet(buf: &[u8], len: usize, channels: usize) -> f32 {
@@ -370,88 +251,262 @@ mod tests {
         out.iter().fold(0f32, |a, v| a.max(v.abs()))
     }
 
-    #[test]
-    fn restart_does_not_replay_old_session_audio() {
-        // RT-1: session 1 left program audio in every ring slot. Minutes
-        // later (the tx thread kept running) a new IO session writes from
-        // T0 = M_now + 512 only. The frames [M_now - 960, T0) must be
-        // silence, not the old audio.
-        let owned = OwnedRing::new(EA_RING_FRAMES as usize, 64);
-        let ring = owned.ring();
-        let s1 = 48_000 * 3_600 * 24 * 365 * 50u64;
-        ring.fill_with(s1 - 16_384, 16_384 + 512, 0, 64, |_, _| 0.7);
-        let mut sweep = PlaySweep::default();
-        sweep.maintain(&ring, s1, 7);
-        // The whole ring was zeroed on the first call (fresh epoch).
-        ring.fill_with(s1 - 16_384, 16_384 + 512, 0, 64, |_, _| 0.7);
-        // Session 1 ends; the tx thread keeps waking every 1 ms.
-        let mut m = s1;
-        let m_now = s1 + 40_000 + 10;
-        while m < m_now {
-            m += 48;
-            sweep.maintain(&ring, m, 7);
-        }
-        // Session 2: the driver writes 512 frames of silence at T0.
-        let t0 = m_now + 512;
-        ring.zero_range(t0, t0 + 512);
-        let st = PlayState {
-            driver_running: true,
-            written_until: t0 + 512,
+    /// Peak of every packet the engine would send that lies entirely inside
+    /// `[from, to)` (packets start at multiples of 48), reading the window
+    /// from the header as the tx thread does.
+    fn sent_peaks(shm: &TestShm, epoch: u32, from: u64, to: u64) -> Vec<(u64, f32)> {
+        let v = &shm.view;
+        let ring = v.play_ring();
+        let src = PlaySource {
+            ring: &ring,
+            window: v.header().play_window(epoch),
+            header: Some(v.header()),
         };
         let e = entry(0, 8, 9);
         let mut buf = [0u8; TX_BUF_LEN];
-        let mut s = (m_now / 48 - 20) * 48;
-        while s + 48 <= t0 + 512 {
-            let (len, _) = build_tx_packet(&e, &ring, &st, s, 1, &mut buf);
-            assert_eq!(peak_of_packet(&buf, len, 8), 0.0, "stale audio at S={s}");
+        let mut out = Vec::new();
+        let mut s = from.div_ceil(48) * 48;
+        while s + 48 <= to {
+            let (len, _) = build_tx_packet(&e, &src, s, 1, &mut buf);
+            out.push((s, peak_of_packet(&buf, len, 8)));
             s += 48;
         }
-        // Meter window and future frames are left alone by the sweep.
-        let mut sw = PlaySweep::default();
-        sw.maintain(&ring, m_now, 1);
-        ring.fill_with(m_now - PLAY_SWEEP_LAG, 10_000, 0, 64, |_, _| 0.25);
-        sw.maintain(&ring, m_now + 48, 1);
-        assert_eq!(ring.read_sample(m_now - PLAY_SWEEP_LAG, 0), 0.0);
-        assert_eq!(ring.read_sample(m_now + 48 - PLAY_SWEEP_LAG - 1, 3), 0.0);
-        assert_eq!(ring.read_sample(m_now + 48 - PLAY_SWEEP_LAG, 3), 0.25);
-        assert_eq!(ring.read_sample(m_now + 4_000, 63), 0.25);
+        out
+    }
+
+    fn assert_silent(peaks: &[(u64, f32)], what: &str) {
+        for &(s, p) in peaks {
+            assert_eq!(p, 0.0, "{what}: audio sent at S={s}");
+        }
+    }
+
+    /// Driver stand-in following SPEC 3.1: writes `n` frames of `v` at `t`
+    /// on the current timeline and publishes them.
+    fn drv_write(shm: &TestShm, t: u64, n: u64, v: f32) {
+        shm.view
+            .play_ring()
+            .fill_with(t, n as usize, 0, 64, |_, _| v);
+        shm.view.header().publish_play_written_until(t + n);
     }
 
     #[test]
-    fn gap_and_epoch_change_read_as_silence() {
-        let owned = OwnedRing::new(EA_RING_FRAMES as usize, 64);
-        let ring = owned.ring();
-        let mut sweep = PlaySweep::default();
-        let base = 10_000_000u64;
-        sweep.maintain(&ring, base, 1);
-        // Steady playback for longer than a ring.
-        let mut m = base;
-        while m < base + 30_000 {
-            ring.fill_with(m + 512, 48, 0, 64, |_, _| 0.5);
-            m += 48;
-            sweep.maintain(&ring, m, 1);
+    fn window_rules() {
+        let off = win(false, 0, 1000);
+        assert_eq!(off.clip(0, 48), (0, 0));
+        let on = win(true, 0, 1000);
+        assert_eq!(on.clip(900, 948), (900, 948));
+        assert_eq!(on.clip(980, 1028), (980, 1000));
+        assert_eq!(on.clip(1000, 1048), (1000, 1000));
+        // Older than written_until - EA_PLAY_VALID_FRAMES is stale.
+        let far = win(true, 0, 100_000);
+        assert_eq!(far.clip(0, 48), (0, 0));
+        assert_eq!(far.clip(89_740, 89_788), (89_760, 89_788));
+        // Frames before the start of the current timeline are silence.
+        let started = win(true, 99_990, 100_000);
+        assert_eq!(started.clip(99_952, 100_000), (99_990, 100_000));
+        // Another epoch, or a closed window: silence.
+        assert!(PlayWindow::from_fields(true, 0, 2, 1000, 1).is_empty());
+        assert!(win(true, ea_core::shm::EA_PLAY_WINDOW_CLOSED, 1000).is_empty());
+    }
+
+    #[test]
+    fn large_io_buffers_stay_valid() {
+        // DRV-2: with a 4096-frame HAL buffer the driver writes [c+N, c+2N)
+        // at cycle c, so play_written_until is c + 8192 while the engine
+        // still sends the packet ending near c.
+        let n = 4096u64;
+        for c in [1_000_000u64, 1_000_016, 1_000_040] {
+            let st = win(true, 900_000, c + 2 * n);
+            let s = c / 48 * 48 - 48;
+            assert_eq!(st.clip(s, s + 48), (s, s + 48), "c={c}");
+            let s = c / 48 * 48;
+            assert_eq!(st.clip(s, s + 48), (s, s + 48), "c={c}");
         }
+        // The window never reaches a slot a pending write of up to
+        // EA_MAX_IO_FRAMES frames may already be overwriting.
+        assert_eq!(EA_PLAY_VALID_FRAMES + EA_MAX_IO_FRAMES, EA_RING_FRAMES);
+    }
+
+    #[test]
+    fn start_io_does_not_replay_old_session_audio() {
+        // RT-1: session 1 left program audio in every ring slot. Minutes
+        // later a new IO session writes from T0 = M_now + 512 only. The
+        // frames [M_now - 960, T0) must be silence, not the old audio.
+        let shm = TestShm::new();
+        let h = shm.view.header();
+        let s1 = 48_000 * 3_600 * 24 * 365 * 50u64;
+        h.driver_state.store(DRIVER_STATE_IO_RUNNING, Release);
+        h.begin_play_timeline(s1 - 16_384, 7);
+        drv_write(&shm, s1 - 16_384, 16_384 + 512, 0.7);
+        let before = sent_peaks(&shm, 7, s1 - 480, s1);
+        assert!(
+            before.iter().all(|&(_, p)| (p - 0.7).abs() < 1e-6),
+            "{before:?}"
+        );
+        // StopIO.
+        h.close_play_window();
+        h.driver_state.store(DRIVER_STATE_IDLE, Release);
+        let m_now = s1 + 40_010;
+        assert_silent(&sent_peaks(&shm, 7, m_now - 960, m_now), "driver idle");
+        // StartIO: the window stays closed until the first write.
+        h.close_play_window();
+        h.driver_state.store(DRIVER_STATE_IO_RUNNING, Release);
+        assert_silent(
+            &sent_peaks(&shm, 7, m_now - 960, m_now + 1024),
+            "before first write",
+        );
+        // Session 2 writes 512 frames of silence at T0.
+        let t0 = m_now + 512;
+        h.begin_play_timeline(t0, 7);
+        drv_write(&shm, t0, 512, 0.0);
+        assert_silent(&sent_peaks(&shm, 7, m_now - 960, t0 + 512), "after StartIO");
+    }
+
+    #[test]
+    fn quick_restart_does_not_send_previous_session_tail() {
+        // StopIO and StartIO within a few ms (an app changing its buffer
+        // size): session 1 already wrote audio up to M_now + 1024, session
+        // 2's first write lands at M_now + 512. The tail of session 1 for
+        // [M_now, M_now + 512) was not written by session 2.
+        let shm = TestShm::new();
+        let h = shm.view.header();
+        let m = 5_000_000u64;
+        h.driver_state.store(DRIVER_STATE_IO_RUNNING, Release);
+        h.begin_play_timeline(m - 4096, 0);
+        drv_write(&shm, m - 4096, 4096 + 1024, 0.5);
+        h.close_play_window();
+        h.driver_state.store(DRIVER_STATE_IDLE, Release);
+        h.close_play_window();
+        h.driver_state.store(DRIVER_STATE_IO_RUNNING, Release);
+        h.begin_play_timeline(m + 512, 0);
+        drv_write(&shm, m + 512, 256, 0.25);
+        let peaks = sent_peaks(&shm, 0, m - 96, m + 768);
+        assert_eq!(peaks.len(), 17);
+        for (s, p) in peaks {
+            // The packet holding M_now + 512 carries session 2's first frames.
+            let expect = if s + 48 > m + 512 { 0.25 } else { 0.0 };
+            assert!((p - expect).abs() < 1e-6, "S={s}: {p} != {expect}");
+        }
+    }
+
+    #[test]
+    fn skipped_hal_cycles_read_as_silence() {
         // An overload makes the HAL skip 2000 frames: the driver resumes at
-        // m + 2512 while frames [m + 512, m + 2512) are never written.
-        let resume = m + 2_512;
-        ring.fill_with(resume, 512, 0, 64, |_, _| 0.5);
-        let st = PlayState {
-            driver_running: true,
-            written_until: resume + 512,
+        // a later media time, which (gap larger than its write) starts a
+        // new play timeline. The gap was never written: its slots still
+        // hold audio from one ring lap earlier.
+        let shm = TestShm::new();
+        let h = shm.view.header();
+        h.driver_state.store(DRIVER_STATE_IO_RUNNING, Release);
+        let base = 10_000_000u64;
+        h.begin_play_timeline(base, 3);
+        let mut t = base;
+        while t < base + 30_000 {
+            drv_write(&shm, t, 512, 0.5);
+            t += 512;
+        }
+        let resume = t + 2_000;
+        h.begin_play_timeline(resume, 3);
+        drv_write(&shm, resume, 512, 0.25);
+        assert_eq!(
+            shm.view.play_ring().read_sample(t + 100, 0),
+            0.5,
+            "stale slot"
+        );
+        assert_silent(&sent_peaks(&shm, 3, t - 960, resume), "gap");
+        let after = sent_peaks(&shm, 3, resume, resume + 512);
+        assert!(after.iter().all(|&(_, p)| (p - 0.25).abs() < 1e-6));
+    }
+
+    #[test]
+    fn clock_steps_never_send_other_timeline_audio() {
+        // Backward and forward steps that are not multiples of
+        // ring_frames, with the driver noticing before or after the engine.
+        for (delta, driver_first) in [
+            (-5_003i64, false),
+            (-5_003, true),
+            (7_777, false),
+            (7_777, true),
+        ] {
+            let shm = TestShm::new();
+            let h = shm.view.header();
+            h.driver_state.store(DRIVER_STATE_IO_RUNNING, Release);
+            let m = 20_000_000u64;
+            h.begin_play_timeline(m - 8_192, 1);
+            drv_write(&shm, m - 8_192, 8_192 + 1_024, 0.5);
+            let m2 = (m as i64 + delta) as u64;
+            if driver_first {
+                // The driver already moved to epoch 2; the engine has not
+                // read the new clock yet and still sends epoch-1 times.
+                h.begin_play_timeline(m2 + 512, 2);
+                drv_write(&shm, m2 + 512, 512, 0.25);
+                assert_silent(&sent_peaks(&shm, 1, m - 960, m + 1_024), "engine behind");
+            } else {
+                // The engine moved to epoch 2; the driver still writes its
+                // epoch-1 timeline.
+                drv_write(&shm, m + 1_024, 512, 0.5);
+                assert_silent(&sent_peaks(&shm, 2, m2 - 960, m2 + 2_048), "driver behind");
+                h.begin_play_timeline(m2 + 512, 2);
+                drv_write(&shm, m2 + 512, 512, 0.25);
+            }
+            assert_silent(
+                &sent_peaks(&shm, 2, m2 - 960, m2 + 512),
+                "before first write",
+            );
+            let after = sent_peaks(&shm, 2, m2 + 528, m2 + 1_008);
+            assert!(
+                after.iter().all(|&(_, p)| (p - 0.25).abs() < 1e-6),
+                "{after:?}"
+            );
+            // The engine never wrote the play ring: the driver's frames are
+            // all still there.
+            assert_eq!(shm.view.play_ring().read_sample(m2 + 1_000, 5), 0.25);
+        }
+    }
+
+    #[test]
+    fn engine_restart_starts_closed() {
+        // A new engine instance creates a fresh region: even with
+        // driver_state = 1 nothing is valid until the driver begins a play
+        // timeline in it.
+        let shm = TestShm::new();
+        let h = shm.view.header();
+        h.driver_state.store(DRIVER_STATE_IO_RUNNING, Release);
+        shm.view.play_ring().fill_with(0, 16_384, 0, 64, |_, _| 0.5);
+        assert!(h.play_window(0).is_empty());
+        assert_silent(&sent_peaks(&shm, 0, 960, 16_000), "fresh region");
+    }
+
+    #[test]
+    fn timeline_switch_during_copy_is_sent_silent() {
+        // The window is read, then the driver starts a new timeline whose
+        // first write lands on the same ring slots before the packet is
+        // built: the copied frames are the new timeline's audio for other
+        // media times and must not be sent.
+        let shm = TestShm::new();
+        let h = shm.view.header();
+        h.driver_state.store(DRIVER_STATE_IO_RUNNING, Release);
+        let m = 3_000_000u64;
+        h.begin_play_timeline(m - 2_048, 4);
+        drv_write(&shm, m - 2_048, 2_048 + 512, 0.5);
+        let ring = shm.view.play_ring();
+        let src = PlaySource {
+            ring: &ring,
+            window: h.play_window(4),
+            header: Some(h),
         };
-        assert_eq!(ring.read_sample(m + 600, 0), 0.0);
-        assert_eq!(ring.read_sample(resume - 1, 7), 0.0);
         let e = entry(0, 8, 9);
         let mut buf = [0u8; TX_BUF_LEN];
-        let s = (m + 1_000) / 48 * 48;
-        let (len, _) = build_tx_packet(&e, &ring, &st, s, 1, &mut buf);
+        let s = m - 480;
+        let (len, underrun) = build_tx_packet(&e, &src, s, 1, &mut buf);
+        assert_eq!(peak_of_packet(&buf, len, 8), 0.5);
+        assert!(!underrun);
+        let t = s + 16_384 * 3;
+        h.begin_play_timeline(t, 4);
+        drv_write(&shm, t, 48, 0.75);
+        let (len, underrun) = build_tx_packet(&e, &src, s, 2, &mut buf);
         assert_eq!(peak_of_packet(&buf, len, 8), 0.0);
-        // A clock epoch change zeroes the whole ring.
-        ring.fill_with(0, EA_RING_FRAMES as usize, 0, 64, |_, _| 0.5);
-        sweep.maintain(&ring, m - 480_000, 2);
-        let mut peaks = [0f32; 64];
-        ring.peak(0, EA_RING_FRAMES as u64, 0, &mut peaks);
-        assert!(peaks.iter().all(|&p| p == 0.0));
+        assert!(underrun);
     }
 
     #[test]
@@ -463,11 +518,8 @@ mod tests {
         });
         let e = entry(2, 2, 9);
         let mut buf = [0u8; TX_BUF_LEN];
-        let st = PlayState {
-            driver_running: true,
-            written_until: 520,
-        };
-        let (len, underrun) = build_tx_packet(&e, &ring, &st, 480, 7, &mut buf);
+        let st = bare(&ring, win(true, 0, 520));
+        let (len, underrun) = build_tx_packet(&e, &st, 480, 7, &mut buf);
         assert_eq!(len, 12 + 48 * 2 * 3);
         assert!(underrun);
         let p = rtp::parse(&buf[..len]).unwrap();
@@ -488,11 +540,8 @@ mod tests {
                 assert_eq!((a, b), (0.0, 0.0));
             }
         }
-        let idle = PlayState {
-            driver_running: false,
-            written_until: 10_000,
-        };
-        let (len, underrun) = build_tx_packet(&e, &ring, &idle, 480, 8, &mut buf);
+        let idle = bare(&ring, win(false, 0, 10_000));
+        let (len, underrun) = build_tx_packet(&e, &idle, 480, 8, &mut buf);
         assert!(!underrun);
         assert!(buf[12..len].iter().all(|&b| b == 0));
     }
@@ -505,22 +554,19 @@ mod tests {
         let owned = OwnedRing::new(16384, 64);
         let ring = owned.ring();
         let base = 48_000 * 1000 + 10; // mid-packet
-        let st = PlayState {
-            driver_running: true,
-            written_until: base + 48 * 4,
-        };
+        let st = bare(&ring, win(true, 0, base + 48 * 4));
         let mut buf = [0u8; TX_BUF_LEN];
-        service_stream(&e, &ring, &st, base, 1, &mut buf);
+        service_stream(&e, &st, base, 1, &mut buf);
         // First call only arms the stream.
         assert_eq!(e.rt.counters.packets.load(Relaxed), 0);
-        service_stream(&e, &ring, &st, base + 48 * 3, 1, &mut buf);
+        service_stream(&e, &st, base + 48 * 3, 1, &mut buf);
         assert_eq!(e.rt.counters.packets.load(Relaxed), 3);
         // A large stall makes the stream skip ahead.
-        service_stream(&e, &ring, &st, base + 48 * 100, 1, &mut buf);
+        service_stream(&e, &st, base + 48 * 100, 1, &mut buf);
         assert!(e.rt.counters.skipped.load(Relaxed) > 0);
         // An epoch change re-arms without sending.
         let before = e.rt.counters.packets.load(Relaxed);
-        service_stream(&e, &ring, &st, 5_000_000, 2, &mut buf);
+        service_stream(&e, &st, 5_000_000, 2, &mut buf);
         assert_eq!(e.rt.counters.packets.load(Relaxed), before);
         std::thread::sleep(std::time::Duration::from_millis(20));
         let mut seqs = Vec::new();

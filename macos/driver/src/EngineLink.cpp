@@ -56,6 +56,7 @@ EngineLink::~EngineLink()
     retiredCount_ = 0;
     if (const Mapping* m = current_.exchange(nullptr, std::memory_order_acq_rel)) {
         m->Header()->driver_state.store(EA_DRIVER_STATE_IDLE, std::memory_order_release);
+        ClosePlayWindow(m->Header());
         Unmap(m);
     }
 }
@@ -87,6 +88,10 @@ void EngineLink::OnStartIO()
     std::lock_guard<std::mutex> lock(mutex_);
     ioRunning_ = true;
     if (const Mapping* m = current_.load(std::memory_order_acquire)) {
+        // SPEC 3.1: close the play window before driver_state = 1, so the
+        // engine sends nothing an earlier IO session wrote (its frames for
+        // times after StopIO) before this session's first write.
+        ClosePlayWindow(m->Header());
         m->Header()->driver_state.store(EA_DRIVER_STATE_IO_RUNNING, std::memory_order_release);
     }
 }
@@ -97,6 +102,7 @@ void EngineLink::OnStopIO()
     ioRunning_ = false;
     if (const Mapping* m = current_.load(std::memory_order_acquire)) {
         m->Header()->driver_state.store(EA_DRIVER_STATE_IDLE, std::memory_order_release);
+        ClosePlayWindow(m->Header());
     }
     // No IO cycle can be in flight now (libASPL serialises StopIO with IO
     // operations), so retired mappings can go.
@@ -112,12 +118,31 @@ void EngineLink::Run()
     pthread_setname_np("EtherAudio EngineLink");
     EA_LOG_INFO("engine link: connector thread started, service %{public}s", EA_MACH_SERVICE);
 
+    constexpr uint64_t kPollIntervalNs = uint64_t(kPollIntervalMs) * 1000000u;
+    bool stepped = false;
+    uint64_t lastStepNs = 0;
     std::unique_lock<std::mutex> lock(mutex_);
     while (!stop_) {
         lock.unlock();
-        Step();
+        const uint64_t now = clock_.NowNs();
+        if (!stepped || now - lastStepNs >= kPollIntervalNs) {
+            stepped = true;
+            lastStepNs = now;
+            Step();
+        }
+        RefreshHeartbeat();
         lock.lock();
-        cv_.wait_for(lock, std::chrono::milliseconds(kPollIntervalMs), [this] { return stop_; });
+        cv_.wait_for(
+            lock, std::chrono::milliseconds(kHeartbeatIntervalMs), [this] { return stop_; });
+    }
+}
+
+void EngineLink::RefreshHeartbeat()
+{
+    // Only this thread replaces or unmaps the current mapping (Publish), so
+    // it stays valid here without the mutex.
+    if (const Mapping* m = current_.load(std::memory_order_acquire)) {
+        m->Header()->driver_heartbeat_ns.store(clock_.NowNs(), std::memory_order_release);
     }
 }
 
@@ -129,6 +154,9 @@ void EngineLink::Step()
     if (cur && EngineAlive(cur->Header(), clock_.NowNs())) {
         return;
     }
+    // About to reconnect, which can block for the IPC timeouts: refresh the
+    // heartbeat first (the engine is stale then, so it is not reading it).
+    RefreshHeartbeat();
 
     // Unmapped, or the engine's heartbeat has been stale for 2 s (or it
     // stopped): ask the service for its current region.
@@ -168,6 +196,12 @@ void EngineLink::Step()
 void EngineLink::Publish(Mapping* m)
 {
     std::lock_guard<std::mutex> lock(mutex_);
+    // The IO thread does not use `m` yet. SPEC 3.1: close its play window
+    // before driver_state = 1 (a region a previous driver process wrote may
+    // still hold that process's window); the IO thread's first write to it
+    // begins a new play timeline.
+    ClosePlayWindow(m->Header());
+    m->Header()->driver_heartbeat_ns.store(clock_.NowNs(), std::memory_order_release);
     if (ioRunning_) {
         m->Header()->driver_state.store(EA_DRIVER_STATE_IO_RUNNING, std::memory_order_release);
     }
@@ -176,6 +210,7 @@ void EngineLink::Publish(Mapping* m)
         return;
     }
     old->Header()->driver_state.store(EA_DRIVER_STATE_IDLE, std::memory_order_release);
+    ClosePlayWindow(old->Header());
     if (!ioRunning_) {
         // No IO cycle can hold `old` (IO only runs between OnStartIO and
         // OnStopIO, which take this mutex).

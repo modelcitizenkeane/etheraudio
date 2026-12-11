@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use ea_core::hostclock;
-use ea_core::shm::{ShmView, DRIVER_STATE_IO_RUNNING, EA_MAX_CHANNELS, EA_PLAY_VALID_FRAMES};
+use ea_core::shm::{ShmView, EA_MAX_CHANNELS};
 
 use crate::engine::{Engine, Meters};
 
@@ -19,17 +19,16 @@ pub const HEARTBEAT_PERIOD: Duration = Duration::from_millis(50);
 pub const METER_WINDOW: u64 = 4_800;
 
 /// Computes linear peaks over the last 100 ms of media time for the play
-/// ring (only samples the driver actually wrote, with the same validity
-/// window as the tx thread, SPEC 3.1) and the rec ring.
-pub fn compute_peaks(view: &ShmView, m_now: u64, play: &mut [f32], rec: &mut [f32]) {
+/// ring (only frames inside the play window, like the tx thread, SPEC 3.1)
+/// and the rec ring. `epoch` is the clock epoch `m_now` was computed with.
+pub fn compute_peaks(view: &ShmView, m_now: u64, epoch: u32, play: &mut [f32], rec: &mut [f32]) {
     let h = view.header();
     let start = m_now.saturating_sub(METER_WINDOW);
-    let driver = h.driver_state.load(Ordering::Acquire) == DRIVER_STATE_IO_RUNNING;
-    let pwu = h.play_written_until.load(Ordering::Acquire);
-    if driver {
-        let lo = start.max(pwu.saturating_sub(EA_PLAY_VALID_FRAMES as u64));
-        view.play_ring().peak(lo, m_now.min(pwu), 0, play);
-    } else {
+    let w = h.play_window(epoch);
+    let (lo, hi) = w.clip(start, m_now);
+    // Ring::peak with an empty range clears `play`.
+    view.play_ring().peak(lo, hi, 0, play);
+    if hi > lo && !h.play_window_intact(&w) {
         play.iter_mut().for_each(|p| *p = 0.0);
     }
     view.rec_ring().peak(start, m_now, 0, rec);
@@ -49,7 +48,7 @@ pub fn run(engine: &Engine) {
         meter_tick = !meter_tick;
         if meter_tick {
             if let Some(a) = h.read_clock_blocking() {
-                compute_peaks(view, a.media_at_u64(now), &mut play, &mut rec);
+                compute_peaks(view, a.media_at_u64(now), a.epoch, &mut play, &mut rec);
                 Meters::store(&engine.meters.play, &play);
                 Meters::store(&engine.meters.rec, &rec);
             }
@@ -62,40 +61,54 @@ pub fn run(engine: &Engine) {
 mod tests {
     use super::*;
     use crate::testutil::TestShm;
+    use ea_core::shm::{DRIVER_STATE_IO_RUNNING, EA_PLAY_VALID_FRAMES};
 
     #[test]
-    fn peaks_respect_driver_state() {
+    fn peaks_use_the_play_window() {
         let shm = TestShm::new();
         let v = &shm.view;
+        let h = v.header();
         let m = 1_000_000u64;
         v.play_ring().fill_with(m - 4800, 4800, 2, 1, |_, _| 0.5);
         v.rec_ring().fill_with(m - 100, 10, 5, 1, |_, _| -0.25);
         let mut play = vec![0f32; 64];
         let mut rec = vec![0f32; 64];
-        compute_peaks(v, m, &mut play, &mut rec);
+        compute_peaks(v, m, 0, &mut play, &mut rec);
         assert_eq!(play[2], 0.0, "driver idle: play meters show nothing");
         assert_eq!(rec[5], 0.25);
-        v.header().driver_state.store(1, Ordering::Release);
-        v.header().play_written_until.store(m, Ordering::Release);
-        compute_peaks(v, m, &mut play, &mut rec);
+        h.driver_state
+            .store(DRIVER_STATE_IO_RUNNING, Ordering::Release);
+        compute_peaks(v, m, 0, &mut play, &mut rec);
+        assert_eq!(play[2], 0.0, "no play timeline yet (fresh region)");
+        h.begin_play_timeline(m - 4800, 0);
+        h.publish_play_written_until(m);
+        compute_peaks(v, m, 0, &mut play, &mut rec);
         assert_eq!(play[2], 0.5);
         assert_eq!(play[3], 0.0);
-        // Samples beyond play_written_until are not counted.
-        v.header()
-            .play_written_until
-            .store(m - 4800, Ordering::Release);
-        compute_peaks(v, m, &mut play, &mut rec);
+        compute_peaks(v, m, 1, &mut play, &mut rec);
+        assert_eq!(play[2], 0.0, "other clock epoch");
+        // Frames before the start of the current timeline are not counted
+        // (StartIO after the old frames were written).
+        h.begin_play_timeline(m - 10, 0);
+        h.publish_play_written_until(m + 512);
+        compute_peaks(v, m, 0, &mut play, &mut rec);
+        assert_eq!(play[2], 0.5);
+        h.begin_play_timeline(m, 0);
+        h.publish_play_written_until(m + 512);
+        compute_peaks(v, m, 0, &mut play, &mut rec);
         assert_eq!(play[2], 0.0);
         // Frames older than the play validity window are not counted.
-        v.header()
-            .play_written_until
-            .store(m + EA_PLAY_VALID_FRAMES as u64, Ordering::Release);
-        compute_peaks(v, m, &mut play, &mut rec);
+        h.begin_play_timeline(0, 0);
+        h.publish_play_written_until(m + EA_PLAY_VALID_FRAMES as u64);
+        compute_peaks(v, m, 0, &mut play, &mut rec);
         assert_eq!(play[2], 0.0);
-        v.header()
-            .play_written_until
-            .store(m + EA_PLAY_VALID_FRAMES as u64 - 100, Ordering::Release);
-        compute_peaks(v, m, &mut play, &mut rec);
+        h.begin_play_timeline(0, 0);
+        h.publish_play_written_until(m + EA_PLAY_VALID_FRAMES as u64 - 100);
+        compute_peaks(v, m, 0, &mut play, &mut rec);
         assert_eq!(play[2], 0.5);
+        // Closed window (StopIO / StartIO before the first write).
+        h.close_play_window();
+        compute_peaks(v, m, 0, &mut play, &mut rec);
+        assert_eq!(play[2], 0.0);
     }
 }

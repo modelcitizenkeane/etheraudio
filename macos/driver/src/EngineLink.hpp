@@ -8,7 +8,9 @@
 // A non-real-time connector thread looks up the engine's Mach service,
 // requests the memory entry, maps it, validates the header and publishes the
 // mapping through an atomic pointer (release). The IO thread only ever does
-// an acquire load of that pointer (Current()).
+// an acquire load of that pointer (Current()). The connector thread also
+// refreshes driver_heartbeat_ns every 500 ms while a mapping is current,
+// IO or not (SPEC 3), so the engine reports an idle driver as connected.
 //
 // Lifetime of mappings: a published mapping is never unmapped while IO is
 // running. When the connector replaces it (engine restarted), the old mapping
@@ -48,6 +50,10 @@ class EngineLink
 public:
     /// Retry interval while unmapped, and liveness poll interval.
     static constexpr int kPollIntervalMs = 1000;
+    /// driver_heartbeat_ns refresh interval while a mapping is current
+    /// (SPEC 3: at least every 1 s while mapped, so the engine can tell an
+    /// idle driver from one that is not loaded).
+    static constexpr int kHeartbeatIntervalMs = 500;
     /// Retired mappings kept until StopIO; more than this many engine
     /// restarts during one continuous IO session leak the extra mappings.
     static constexpr size_t kMaxRetired = 8;
@@ -99,6 +105,9 @@ private:
 
     void Run();
     void Step();
+    /// Stores driver_heartbeat_ns in the current mapping, if any. Connector
+    /// thread only.
+    void RefreshHeartbeat();
     ConnectResult Connect(Mapping** out);
     void Publish(Mapping* m);
     static void Unmap(const Mapping* m);

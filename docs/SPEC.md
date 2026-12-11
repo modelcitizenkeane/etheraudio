@@ -61,9 +61,12 @@ EA_SAMPLE_RATE      = 48000
 EA_MAX_CHANNELS     = 64
 EA_RING_FRAMES      = 16384        // power of two
 EA_ZERO_TS_PERIOD   = 16384        // HAL zero timestamp period, frames
-EA_MAX_IO_FRAMES    = 6144         // largest single play ring write (HAL limit: 3/8 of the zero timestamp period)
+EA_MAX_IO_FRAMES    = 6144         // most play ring frames written between two publications of play_written_until
 EA_PLAY_VALID_FRAMES = EA_RING_FRAMES − EA_MAX_IO_FRAMES = 10240
+EA_PLAY_WINDOW_CLOSED = 2^64 − 1   // play_valid_from value: no play frame is valid
 ```
+
+Both sides take these from `etheraudio_shm.h` / `ea_core::shm`; a test in ea-core checks that the two agree.
 
 Header (offsets in bytes):
 
@@ -84,16 +87,18 @@ Header (offsets in bytes):
 | 64 | atomic u32 | engine_state | engine | 0 stopped, 1 running free-run clock, 2 running PTP-locked |
 | 68 | atomic u32 | driver_state | driver | 0 idle, 1 IO running |
 | 72 | atomic u64 | engine_heartbeat_ns | engine | host ns, updated ≥ every 100 ms |
-| 80 | atomic u64 | driver_heartbeat_ns | driver | host ns, updated each IO cycle while running |
+| 80 | atomic u64 | driver_heartbeat_ns | driver | host ns, updated at least every 1 s while mapped, and each IO cycle while running |
 | 128 | atomic u32 | clock_seq | engine | seqlock counter: odd while writing |
 | 132 | u32 | clock_epoch | engine | increments on clock discontinuity (step) |
 | 136 | u64 | anchor_host_ns | engine | host monotonic ns at anchor |
 | 144 | u64 | anchor_sample | engine | media sample time at anchor |
 | 152 | f64 | ns_per_sample | engine | host ns per media sample (nominal 20833.333…) |
-| 192 | atomic u64 | play_written_until | driver | one past the highest sample time written into play ring (release) |
+| 192 | atomic u64 | play_written_until | driver | one past the highest sample time written by the current play timeline (release; see 3.1) |
 | 200 | atomic u64 | rec_written_until | engine | one past the highest sample time written into rec ring (release) |
 | 208 | atomic u64 | rec_zeroed_until | engine | rec ring frames below this sample time (and ≥ it minus ring_frames) are zeroed or valid |
-| 216..4095 | | reserved | | zero |
+| 216 | atomic u64 | play_valid_from | driver | first sample time of the current play timeline, or EA_PLAY_WINDOW_CLOSED (see 3.1) |
+| 224 | atomic u32 | play_epoch | driver | `clock_epoch` the current play timeline is written on (see 3.1) |
+| 228..4095 | | reserved | | zero |
 
 Seqlock: writer increments clock_seq (becomes odd, release), writes 132..159, increments clock_seq (even, release). Reader loops: s1 = load(acquire); if odd retry; read fields; fence acquire; s2 = load; retry if s1 != s2. Readers on real-time threads retry at most 4 times, then use their last good copy.
 
@@ -107,9 +112,17 @@ Media sample time `M(host_ns) = anchor_sample + (host_ns − anchor_host_ns) / n
 
 The engine re-publishes the anchor at least every 100 ms. Small servo corrections change `ns_per_sample` and the anchor smoothly (the new anchor must agree with the previous mapping at the current instant within 1 µs). A step larger than 1 ms increments `clock_epoch`.
 
-Playback (apps → network): Core Audio hands the driver output for device sample time T (meaning "present at T"). The driver writes those frames into the play ring at media time T + origin (see 3.2) and then stores `play_written_until = max(...)` (release). Exception: on the first write of a new timeline (new StartIO, engine change, or `clock_epoch` change) the driver stores the value directly, so it may move backwards. The engine must tolerate `play_written_until` decreasing. The engine TX thread sends a packet covering media samples [S, S+48) once `M_now ≥ S + 48`. For any sample ≥ `play_written_until`, or when `driver_state != 1`, or when the frame is older than `play_written_until − EA_PLAY_VALID_FRAMES`, the engine sends silence. (The window is wider than ring_frames/2 so HAL IO buffers up to 4096 frames, where `play_written_until` runs about two buffers ahead of the frames being sent, are not partly muted. It stays safe because a single driver write never exceeds EA_MAX_IO_FRAMES frames, so frames inside the window cannot be overwritten by a write that is not yet published; the driver must split or truncate larger writes.) The heartbeat play meters use the same window.
+Playback (apps → network): Core Audio hands the driver output for device sample time T (meaning "present at T"); the driver writes it into the play ring at media time T + origin (see 3.2). The driver is the only writer of the play ring and of `play_valid_from`, `play_epoch` and `play_written_until`; the engine never writes any of them.
 
-Play ring hygiene (engine): the TX thread zeroes every play ring frame (all channels) once it is more than 5760 samples (100 ms meter window + 20 packets of TX catch-up) behind `M_now`, at most 2048 frames per wake, and zeroes the whole play ring when `clock_epoch` changes. So a frame the driver did not write on the current timeline (between `M_now` and the first write after StartIO, or a gap left by skipped HAL cycles) reads as silence, never as audio from an earlier IO session or timeline. This needs the driver to write at most `ring_frames − 5760` samples ahead of `M_now` (about two IO buffers of up to 4096 frames). Driver-side zeroing of unwritten frames on a new timeline is allowed and harmless.
+A *play timeline* is a run of driver writes that is contiguous in media time on one clock epoch. The engine sends play frame S as audio only if it lies in the play window of the current timeline; every other frame is sent as silence:
+
+- Engine read rule (TX thread and play meters; `ea_core::shm::ShmHeader::play_window`): load `driver_state`, then `v = play_valid_from`, `e = play_epoch`, `p = play_written_until` (all acquire, in this order). The window is `[max(v, p − EA_PLAY_VALID_FRAMES), p)` if `driver_state == 1`, `v ≠ EA_PLAY_WINDOW_CLOSED` and `e` equals the `clock_epoch` of the anchor the engine computed `M_now` with; otherwise it is empty. After copying frames out of the window the engine issues an acquire fence and reloads `play_valid_from` and `play_epoch` (`play_window_intact`); if either differs from `v`, `e`, the copied frames are discarded and silence is sent (the driver began another timeline meanwhile). The TX thread sends a packet covering [S, S+48) once `M_now ≥ S + 48`.
+- Driver, beginning a timeline at media time T0 on epoch E (`BeginPlayTimeline`, before writing its first frames): `play_valid_from = EA_PLAY_WINDOW_CLOSED` (relaxed), `play_epoch = E` (release), `play_written_until = T0` (release), `play_valid_from = T0` (release), then a release fence. Then it writes the frames and publishes them.
+- Driver, publishing frames [a, b) of the current timeline: `play_written_until = max(play_written_until, b)` (release), after the frames are in the ring. Between two publications it writes at most EA_MAX_IO_FRAMES frames; larger HAL buffers are written and published in chunks.
+- The driver begins a new timeline on the first write after StartIO, after a new mapping (engine restart), after the device clock started a new timeline (`clock_epoch` change, new origin), and whenever it finds the window closed; `play_epoch` is the epoch of the anchor that origin belongs to. On the same timeline, a write [T, T+n) with `p = play_written_until`: if T = p it is a plain write; if T > p (skipped HAL cycles, an engine-stale period) and `T − p ≤ n` and `T − p + n ≤ EA_MAX_IO_FRAMES`, the gap [p, T) is written as silence together with the frames (the IO callback never zeroes more frames than it copies); any larger gap begins a new timeline at T; if T < p (rewrite) frames below `p − EA_PLAY_VALID_FRAMES` are dropped and the rest written.
+- The driver closes the window (`play_valid_from = EA_PLAY_WINDOW_CLOSED`, release) before it sets `driver_state = 1` (StartIO, or a new mapping while IO runs) and after it sets `driver_state = 0` (StopIO).
+
+Why this holds: every frame in the window was written by the current timeline after it began (on that timeline writes are contiguous from `play_valid_from`, and gaps are either zero-filled or start a new timeline), so the engine never sends audio from an earlier IO session, an earlier ring lap, an earlier engine region, or another clock epoch, whatever the size or direction of a clock step. A same-timeline write stays inside [p − EA_PLAY_VALID_FRAMES, p + EA_MAX_IO_FRAMES), a span of exactly ring_frames that also contains the window before and after the write, so it never overwrites a ring slot holding another frame of the window. A new timeline's first frames may land on slots of the old window; the close-first order of `BeginPlayTimeline` plus the engine's re-check after copying make the engine drop anything it copied across that switch. The window is wider than ring_frames/2 so HAL IO buffers up to 4096 frames, where `play_written_until` runs about two buffers ahead of the frames being sent, are not partly muted. The cost: frames of the old timeline not yet sent at a switch (at most about two IO buffers) are sent as silence. Pairs (`play_valid_from`, `play_epoch`) never repeat within one region (within an epoch each timeline starts later than the previous one), which makes the re-check exact. A writer that never sets `play_valid_from`/`play_epoch` (both 0) behaves like one timeline from media time 0 on epoch 0 (only test stand-ins do this). The heartbeat play meters use the same window and re-check. `etheraudio shm tone` follows the same driver rules (it never zero-fills gaps).
 
 Recording (network → apps): an RTP packet with extended timestamp R is written into the rec ring at media time `R + rx_latency_samples` (default 5 ms = 240). The driver reads input for device sample time T from media time T + origin. The engine keeps the "future" half of the rec ring clean: on every RX thread wake it zeroes all frames in `[rec_zeroed_until, M_now + ring_frames/2)` and advances `rec_zeroed_until` (release). Packets landing at or after `M_now + ring_frames/2` or before `M_now` are counted as late/early and dropped.
 

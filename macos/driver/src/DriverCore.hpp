@@ -14,6 +14,7 @@
 //   - seqlock read of the shared clock block (SPEC 3)
 //   - header validation and engine liveness (SPEC 3, 3.2)
 //   - ring index math and ring copy helpers for the IO paths (SPEC 3, 3.1)
+//   - the play timeline protocol: PlanPlayback / WritePlayback (SPEC 3.1)
 //   - host tick <-> ns conversion (mach_timebase_info numer/denom)
 //   - classification of the engine's Mach reply status (SPEC 4)
 //   - DeviceClock: origin / seed / free-run state machine (SPEC 3.2)
@@ -448,78 +449,153 @@ inline bool DeviceToMedia(uint64_t origin, double deviceSampleTime, uint64_t* ou
     return true;
 }
 
-/// The play ring frames [lo, hi) WritePlayback must zero before it publishes
-/// play_written_until, given the value it held before (`prevWrittenUntil`).
-///
-/// SPEC 3.1: the engine sends every play ring frame S with
-/// play_written_until - ring_frames/2 <= S < play_written_until as audio, so
-/// every frame in that window must belong to the current timeline. The window
-/// after this write ends at
-///   pwu = newTimeline ? end : max(prev, end)      (end = mediaStart + frames)
-/// and starts at pwu - ring_frames/2. Frames [mediaStart, end) are written
-/// now. Below mediaStart:
-///   - new timeline: nothing in the window was written on this timeline, so
-///     [pwu - ring_frames/2, mediaStart) is zeroed (StartIO, engine change,
-///     clock epoch change);
-///   - same timeline: frames below `prev` are valid (written or zeroed earlier
-///     on this timeline), so only a gap [max(prev, pwu - ring_frames/2),
-///     mediaStart) left by skipped HAL cycles or an engine-stale period is
-///     zeroed; contiguous writes zero nothing.
-/// Returns lo == hi when nothing has to be zeroed. RT-safe.
-inline void PlaybackZeroRange(uint64_t prevWrittenUntil,
-    uint64_t mediaStart,
-    uint32_t frames,
-    bool newTimeline,
-    uint64_t* outLo,
-    uint64_t* outHi) noexcept
+// ---------------------------------------------------------------------------
+// Playback: the play timeline protocol (SPEC 3.1)
+//
+// The driver is the only writer of the play ring. The engine sends play
+// frame S as audio only if driver_state == 1, play_epoch equals the clock
+// epoch it uses, and
+//     max(play_valid_from, play_written_until - EA_PLAY_VALID_FRAMES)
+//         <= S < play_written_until.
+// So every frame in that window must have been written by the current play
+// timeline: a run of writes that is contiguous in media time on one clock
+// epoch. Anything that breaks the run (StartIO, new mapping, new device
+// clock timeline, a gap the write cannot fill cheaply) starts a new
+// timeline, which moves play_valid_from to the new write and so drops every
+// older frame from the window without touching the ring.
+// ---------------------------------------------------------------------------
+
+/// Closes the engine's play window (play_valid_from = EA_PLAY_WINDOW_CLOSED,
+/// release): the engine sends silence until the next play timeline begins.
+/// Called before driver_state becomes 1 and when IO stops. RT-safe.
+inline void ClosePlayWindow(ea_shm_header_t* h) noexcept
 {
-    constexpr uint64_t kHalf = EA_RING_FRAMES / 2;
-    const uint64_t end = mediaStart + frames;
-    const uint64_t pwu = newTimeline ? end : std::max(prevWrittenUntil, end);
-    const uint64_t windowLo = pwu > kHalf ? pwu - kHalf : 0;
-    const uint64_t lo = newTimeline ? windowLo : std::max(prevWrittenUntil, windowLo);
-    *outLo = lo;
-    *outHi = lo < mediaStart ? mediaStart : lo;
+    h->play_valid_from.store(EA_PLAY_WINDOW_CLOSED, std::memory_order_release);
 }
 
-/// Playback (SPEC 3.1): writes `frames` frames for media time mediaStart into
-/// the play ring of the region at `base`, zeroes the frames of the engine's
-/// send window this timeline never wrote (see PlaybackZeroRange), then
-/// publishes play_written_until = max(play_written_until, mediaStart + frames)
-/// with release ordering, so the engine never sees the new value with stale
-/// frames below it.
+/// Begins a play timeline at media time `start` on clock epoch `epoch`
+/// (SPEC 3.1, before its first frames are written). The order matters: the
+/// window is closed first, so an engine that reads the new start can never
+/// pair it with the old epoch or the old play_written_until, and the release
+/// fence orders these stores before the ring writes that follow, so an
+/// engine that copied any of the new frames sees the new start when it
+/// re-checks play_valid_from. RT-safe.
+inline void BeginPlayTimeline(ea_shm_header_t* h, uint64_t start, uint32_t epoch) noexcept
+{
+    h->play_valid_from.store(EA_PLAY_WINDOW_CLOSED, std::memory_order_relaxed);
+    h->play_epoch.store(epoch, std::memory_order_release);
+    h->play_written_until.store(start, std::memory_order_release);
+    h->play_valid_from.store(start, std::memory_order_release);
+    std::atomic_thread_fence(std::memory_order_release);
+}
+
+/// What one playback write of at most EA_MAX_IO_FRAMES frames does.
+struct PlaybackPlan
+{
+    /// Begin a new play timeline at `writeFrom` before writing.
+    bool newTimeline = false;
+    /// Frames [zeroFrom, writeFrom) are written as silence (a small gap
+    /// left by a skipped HAL cycle; never more frames than the write copies).
+    uint64_t zeroFrom = 0;
+    /// First frame copied from the source; source frames before it are
+    /// dropped (older than the engine's window, so never sent).
+    uint64_t writeFrom = 0;
+    /// One past the last frame written.
+    uint64_t end = 0;
+};
+
+/// Plans a playback write of `frames` (1..EA_MAX_IO_FRAMES) frames at media
+/// time `mediaStart`, given the current play_valid_from and
+/// play_written_until and whether the caller knows this is the first write
+/// of a new device timeline (SPEC 3.1). Pure, RT-safe.
+///
+///   - new timeline requested, or the window is closed: new play timeline.
+///   - contiguous (mediaStart == p): plain write.
+///   - gap g = mediaStart - p > 0: if g <= frames and g + frames <=
+///     EA_MAX_IO_FRAMES the gap is zeroed as part of this write (so a single
+///     skipped HAL cycle costs no more than the copy); otherwise a new play
+///     timeline starts at mediaStart (the frames of the old one that are not
+///     sent yet become silence, never stale audio).
+///   - overlap (mediaStart < p): rewrite on the same timeline; frames older
+///     than p - EA_PLAY_VALID_FRAMES are dropped, because writing them could
+///     alias ring slots the engine is reading.
+inline PlaybackPlan PlanPlayback(uint64_t validFrom,
+    uint64_t writtenUntil,
+    uint64_t mediaStart,
+    uint32_t frames,
+    bool newTimeline) noexcept
+{
+    PlaybackPlan plan;
+    plan.end = mediaStart + frames;
+    plan.zeroFrom = mediaStart;
+    plan.writeFrom = mediaStart;
+    if (newTimeline || validFrom == EA_PLAY_WINDOW_CLOSED) {
+        plan.newTimeline = true;
+        return plan;
+    }
+    if (mediaStart > writtenUntil) {
+        const uint64_t gap = mediaStart - writtenUntil;
+        if (gap <= frames && gap + frames <= EA_MAX_IO_FRAMES) {
+            plan.zeroFrom = writtenUntil;
+        } else {
+            plan.newTimeline = true;
+        }
+        return plan;
+    }
+    const uint64_t floor =
+        writtenUntil > EA_PLAY_VALID_FRAMES ? writtenUntil - EA_PLAY_VALID_FRAMES : 0;
+    plan.writeFrom = std::min(std::max(mediaStart, floor), plan.end);
+    plan.zeroFrom = plan.writeFrom;
+    return plan;
+}
+
+/// Playback (SPEC 3.1): writes `frames` frames for media time mediaStart on
+/// clock epoch `epoch` into the play ring of the region at `base` and
+/// publishes them (play_written_until = max(...), release).
 ///
 /// `newTimeline` must be true for the first write after the device clock
-/// started a new timeline (StartIO, new origin after a clock step, or engine
-/// change): play_written_until is then stored as is, so a backward clock step
-/// cannot leave it stuck in the "future" of the new timeline (where the engine
-/// would treat every new frame as stale and send silence).
+/// started a new timeline (StartIO, new origin after a clock step, or
+/// engine change): a new play timeline then begins at mediaStart, which
+/// drops every frame written before from the engine's window (StartIO,
+/// clock steps of any size and direction, a new engine region). Writes of
+/// more than EA_MAX_IO_FRAMES frames are split into chunks that are each
+/// published before the next is written.
 ///
-/// RT-safe. Cost: the zeroing is at most ring_frames/2 frames (2 MB memset),
-/// and only on the first write of a timeline or after a gap; contiguous
-/// writes only copy the HAL buffer.
+/// RT-safe. Cost: copying the HAL buffer, plus zeroing a gap of at most as
+/// many frames as are copied. No other ring memory is touched.
 inline void WritePlayback(void* base,
     uint64_t mediaStart,
     const float* src,
     uint32_t frames,
-    bool newTimeline = false) noexcept
+    bool newTimeline,
+    uint32_t epoch) noexcept
 {
-    if (frames == 0) {
-        return;
-    }
     auto* h = static_cast<ea_shm_header_t*>(base);
     float* ring = PlayRing(base);
-    // The driver is the only writer of play_written_until: relaxed is enough.
-    const uint64_t prev = h->play_written_until.load(std::memory_order_relaxed);
-    uint64_t zlo = 0;
-    uint64_t zhi = 0;
-    PlaybackZeroRange(prev, mediaStart, frames, newTimeline, &zlo, &zhi);
-    RingZero(ring, zlo, zhi - zlo);
-    RingWrite(ring, mediaStart, src, frames);
-    if (newTimeline) {
-        h->play_written_until.store(mediaStart + frames, std::memory_order_release);
-    } else {
-        StoreMaxRelease(h->play_written_until, mediaStart + frames);
+    while (frames > 0) {
+        const uint32_t n = std::min<uint32_t>(frames, EA_MAX_IO_FRAMES);
+        // The driver is the only writer of these fields: relaxed is enough.
+        const PlaybackPlan plan = PlanPlayback(
+            h->play_valid_from.load(std::memory_order_relaxed),
+            h->play_written_until.load(std::memory_order_relaxed),
+            mediaStart,
+            n,
+            newTimeline);
+        if (plan.newTimeline) {
+            BeginPlayTimeline(h, mediaStart, epoch);
+        }
+        RingZero(ring, plan.zeroFrom, plan.writeFrom - plan.zeroFrom);
+        if (plan.end > plan.writeFrom) {
+            RingWrite(ring,
+                plan.writeFrom,
+                src + size_t(plan.writeFrom - mediaStart) * EA_MAX_CHANNELS,
+                uint32_t(plan.end - plan.writeFrom));
+            StoreMaxRelease(h->play_written_until, plan.end);
+        }
+        mediaStart += n;
+        src += size_t(n) * EA_MAX_CHANNELS;
+        frames -= n;
+        newTimeline = false;
     }
 }
 

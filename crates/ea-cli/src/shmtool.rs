@@ -14,10 +14,11 @@
     allow(dead_code, unused_imports)
 )]
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use ea_core::ring::Ring;
+use ea_core::shm::ShmHeader;
 
 /// Set by SIGINT/SIGTERM.
 static STOP: AtomicBool = AtomicBool::new(false);
@@ -72,21 +73,23 @@ pub struct ToneOpts {
     pub duration: Option<Duration>,
 }
 
-/// Timeline bookkeeping of the fake driver (mirrors the real driver's
-/// `WritePlayback`): where the next write starts, and whether it is the
-/// first write of a new timeline.
+/// Play timeline bookkeeping of the fake driver (SPEC 3.1, like the real
+/// driver's `WritePlayback`): where the next write starts, and whether it
+/// starts a new play timeline. The fake driver never fills gaps: any
+/// discontinuity starts a new timeline.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ToneTimeline {
     written: u64,
     epoch: Option<u32>,
 }
 
-/// One planned write of the fake driver: frames `[from, to)`, and whether
-/// it starts a new timeline.
+/// One planned write of the fake driver: frames `[from, to)` on clock
+/// epoch `epoch`, and whether it starts a new play timeline.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ToneWrite {
     pub from: u64,
     pub to: u64,
+    pub epoch: u32,
     pub new_timeline: bool,
 }
 
@@ -109,20 +112,25 @@ impl ToneTimeline {
         ToneWrite {
             from,
             to,
+            epoch,
             new_timeline,
         }
     }
 }
 
-/// Publishes `play_written_until` after a write (SPEC 3.1): the first
-/// write of a new timeline stores the value directly (it may move
-/// backwards after a clock step); later writes only move it forwards.
-pub fn publish_written_until(pwu: &AtomicU64, w: &ToneWrite) {
+/// Driver side of the play protocol before the frames of `w` are written
+/// (SPEC 3.1): a new timeline is begun at `w.from` on `w.epoch`, which also
+/// makes every frame of an earlier timeline (or IO session) invalid.
+pub fn begin_write(h: &ShmHeader, w: &ToneWrite) {
     if w.new_timeline {
-        pwu.store(w.to, Ordering::Release);
-    } else if w.to > w.from {
-        pwu.fetch_max(w.to, Ordering::Release);
+        h.begin_play_timeline(w.from, w.epoch);
     }
+}
+
+/// Driver side of the play protocol after the frames of `w` were written:
+/// publishes `play_written_until = max(play_written_until, w.to)` (SPEC 3.1).
+pub fn finish_write(h: &ShmHeader, w: &ToneWrite) {
+    h.publish_play_written_until(w.to);
 }
 
 /// Writes the tone for frames `[from, to)` (all 64 channels, silence on
@@ -176,6 +184,9 @@ mod imp {
             "shm tone: {} Hz at {} dBFS on play channel {} of {shm_name} (Ctrl-C to stop)",
             o.freq_hz, o.level_db, o.channel
         );
+        // SPEC 3.1: close the play window before driver_state = 1, so
+        // nothing an earlier session wrote is sent before our first write.
+        h.close_play_window();
         h.driver_state
             .store(DRIVER_STATE_IO_RUNNING, Ordering::Release);
         let mut timeline = ToneTimeline::default();
@@ -190,12 +201,14 @@ mod imp {
             }
             if let Some(a) = h.read_clock_blocking() {
                 let w = timeline.plan(a.media_at_u64(now), a.epoch);
+                begin_write(h, &w);
                 write_tone(&ring, w.from, w.to, ch, freq_mhz, amp);
-                publish_written_until(&h.play_written_until, &w);
+                finish_write(h, &w);
             }
             std::thread::sleep(Duration::from_millis(2));
         };
         h.driver_state.store(DRIVER_STATE_IDLE, Ordering::Release);
+        h.close_play_window();
         if h.engine_instance.load(Ordering::Relaxed) != instance {
             eprintln!("note: the engine instance changed while running");
         }
@@ -274,6 +287,7 @@ pub fn format_meter_line(elapsed_s: f64, peaks: &[f32]) -> String {
 mod tests {
     use super::*;
     use ea_core::ring::OwnedRing;
+    use ea_core::shm::{ShmView, DRIVER_STATE_IO_RUNNING, EA_MAX_IO_FRAMES, EA_SHM_TOTAL_SIZE};
 
     #[test]
     fn sine_is_exact_and_continuous() {
@@ -303,37 +317,83 @@ mod tests {
         assert!(format_meter_line(1.0, &[0.0; 4]).contains("silence"));
     }
 
+    /// A heap region laid out like the engine's shared memory.
+    struct Region(Vec<std::sync::atomic::AtomicU64>);
+    impl Region {
+        fn new() -> Region {
+            let n = EA_SHM_TOTAL_SIZE.div_ceil(8) + 8;
+            Region(
+                (0..n)
+                    .map(|_| std::sync::atomic::AtomicU64::new(0))
+                    .collect(),
+            )
+        }
+        fn view(&self) -> ShmView {
+            let aligned = (self.0.as_ptr() as usize + 63) & !63;
+            // SAFETY: the buffer covers aligned..aligned+TOTAL and outlives
+            // the view in each test.
+            let mut v =
+                unsafe { ShmView::from_raw(aligned as *mut u8, EA_SHM_TOTAL_SIZE) }.unwrap();
+            v.init_header(1);
+            v
+        }
+    }
+
     #[test]
-    fn new_timeline_stores_written_until_directly() {
-        let pwu = AtomicU64::new(0);
+    fn tone_follows_the_play_timeline_protocol() {
+        let r = Region::new();
+        let v = r.view();
+        let h = v.header();
+        let ring = v.play_ring();
+        h.close_play_window();
+        h.driver_state
+            .store(DRIVER_STATE_IO_RUNNING, Ordering::Release);
+        assert!(h.play_window(3).is_empty());
         let mut tl = ToneTimeline::default();
         let w_old = 1_000_000_000u64;
+        let write = |w: ToneWrite| {
+            begin_write(h, &w);
+            write_tone(&ring, w.from, w.to, 0, 1_000_000, 0.5);
+            finish_write(h, &w);
+        };
         let w = tl.plan(w_old - TONE_AHEAD_FRAMES, 3);
         assert!(w.new_timeline);
-        publish_written_until(&pwu, &w);
-        assert_eq!(pwu.load(Ordering::Acquire), w_old);
-        // Steady state: forward only.
+        write(w);
+        let win = h.play_window(3);
+        assert_eq!((win.lo, win.hi), (w_old - TONE_AHEAD_FRAMES, w_old));
+        // Steady state: forward only, same timeline.
         let w = tl.plan(w_old - TONE_AHEAD_FRAMES + 96, 3);
         assert!(!w.new_timeline);
         assert_eq!(w.from, w_old);
-        publish_written_until(&pwu, &w);
-        assert_eq!(pwu.load(Ordering::Acquire), w_old + 96);
-        // Backward clock step of 10 s on a new epoch: the value must move
-        // backwards, or the engine would send silence for ~10 s.
+        write(w);
+        assert_eq!(h.play_window(3).hi, w_old + 96);
+        // Backward clock step of 10 s on a new epoch: a new timeline whose
+        // window ends at its own first write, so the engine neither sends
+        // silence for ~10 s nor the frames of the old timeline.
         let m_new = w_old - 480_000;
         let w = tl.plan(m_new, 4);
         assert!(w.new_timeline);
         assert_eq!(w.from, m_new);
-        publish_written_until(&pwu, &w);
-        assert_eq!(pwu.load(Ordering::Acquire), m_new + TONE_AHEAD_FRAMES);
-        // Backward step without an epoch change is also a new timeline.
+        write(w);
+        assert!(h.play_window(3).is_empty(), "old epoch");
+        let win = h.play_window(4);
+        assert_eq!((win.lo, win.hi), (m_new, m_new + TONE_AHEAD_FRAMES));
+        // A stall (gap) or a backward step without an epoch change is also
+        // a new timeline.
+        let w = tl.plan(m_new + 5_000, 4);
+        assert!(w.new_timeline);
+        write(w);
+        assert_eq!(h.play_window(4).lo, m_new + 5_000);
         let w = tl.plan(m_new - 48_000, 4);
         assert!(w.new_timeline);
-        publish_written_until(&pwu, &w);
+        write(w);
+        let win = h.play_window(4);
         assert_eq!(
-            pwu.load(Ordering::Acquire),
-            m_new - 48_000 + TONE_AHEAD_FRAMES
+            (win.lo, win.hi),
+            (m_new - 48_000, m_new - 48_000 + TONE_AHEAD_FRAMES)
         );
+        // A single write never exceeds the SPEC 3.1 limit.
+        assert!(TONE_AHEAD_FRAMES * 4 <= u64::from(EA_MAX_IO_FRAMES));
     }
 
     #[test]

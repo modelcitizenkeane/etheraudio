@@ -27,7 +27,10 @@
  *    (`ns_per_sample_bits`); convert with memcpy.
  *  - The rings are plain float32 arrays shared across processes; each side
  *    only reads frames the other side has published through the
- *    *_written_until / rec_zeroed_until counters (release/acquire).
+ *    *_written_until / rec_zeroed_until counters (release/acquire). The play
+ *    ring has a single writer (the driver); the engine never writes it. The
+ *    engine's play window is play_valid_from / play_epoch /
+ *    play_written_until, read as described in SPEC §3.1.
  */
 
 #ifndef ETHERAUDIO_SHM_H
@@ -60,6 +63,14 @@
 #define EA_RING_FRAMES 16384u
 /** HAL zero time stamp period in frames. */
 #define EA_ZERO_TS_PERIOD 16384u
+/** Most frames the driver writes into the play ring between two publications
+ *  of play_written_until (SPEC 3.1); larger HAL buffers are written in chunks. */
+#define EA_MAX_IO_FRAMES 6144u
+/** The engine reads play frame S only if S >= play_written_until minus this
+ *  (SPEC 3.1): EA_RING_FRAMES - EA_MAX_IO_FRAMES = 10240. */
+#define EA_PLAY_VALID_FRAMES (EA_RING_FRAMES - EA_MAX_IO_FRAMES)
+/** play_valid_from value meaning "no play frame is valid" (SPEC 3.1). */
+#define EA_PLAY_WINDOW_CLOSED UINT64_MAX
 
 /** Bytes of one interleaved float32 ring: frames x channels x 4. */
 #define EA_RING_BYTES ((uint64_t)EA_RING_FRAMES * EA_MAX_CHANNELS * 4u)
@@ -106,7 +117,7 @@ typedef struct ea_shm_header {
     EA_ATOMIC(uint32_t) engine_state;   /*  64 engine: EA_ENGINE_STATE_* */
     EA_ATOMIC(uint32_t) driver_state;   /*  68 driver: EA_DRIVER_STATE_* */
     EA_ATOMIC(uint64_t) engine_heartbeat_ns; /* 72 engine: host ns, >= every 100 ms */
-    EA_ATOMIC(uint64_t) driver_heartbeat_ns; /* 80 driver: host ns, each IO cycle */
+    EA_ATOMIC(uint64_t) driver_heartbeat_ns; /* 80 driver: host ns, <= 1 s while mapped, each IO cycle */
     uint8_t _pad0[40];                  /*  88..127 */
     EA_ATOMIC(uint32_t) clock_seq;      /* 128 engine: seqlock, odd while writing */
     EA_ATOMIC(uint32_t) clock_epoch;    /* 132 engine: ++ on clock step (seqlock) */
@@ -114,10 +125,12 @@ typedef struct ea_shm_header {
     EA_ATOMIC(uint64_t) anchor_sample;  /* 144 engine: media sample at anchor (seqlock) */
     EA_ATOMIC(uint64_t) ns_per_sample_bits; /* 152 engine: f64 bits (seqlock) */
     uint8_t _pad1[32];                  /* 160..191 */
-    EA_ATOMIC(uint64_t) play_written_until; /* 192 driver: one past highest written (release, max) */
+    EA_ATOMIC(uint64_t) play_written_until; /* 192 driver: one past highest written (release, SPEC §3.1) */
     EA_ATOMIC(uint64_t) rec_written_until;  /* 200 engine: one past highest written (release) */
     EA_ATOMIC(uint64_t) rec_zeroed_until;   /* 208 engine: see SPEC §3 (release) */
-    uint8_t _reserved[EA_SHM_HEADER_SIZE - 216]; /* 216..4095: zero */
+    EA_ATOMIC(uint64_t) play_valid_from;    /* 216 driver: start of the play timeline (SPEC §3.1) */
+    EA_ATOMIC(uint32_t) play_epoch;         /* 224 driver: clock_epoch of the play timeline */
+    uint8_t _reserved[EA_SHM_HEADER_SIZE - 228]; /* 228..4095: zero */
 } ea_shm_header_t;
 
 /* ---- Layout assertions -------------------------------------------------- */
@@ -166,6 +179,8 @@ EA_STATIC_ASSERT(offsetof(ea_shm_header_t, ns_per_sample_bits) == 152, "ns_per_s
 EA_STATIC_ASSERT(offsetof(ea_shm_header_t, play_written_until) == 192, "play_written_until");
 EA_STATIC_ASSERT(offsetof(ea_shm_header_t, rec_written_until) == 200, "rec_written_until");
 EA_STATIC_ASSERT(offsetof(ea_shm_header_t, rec_zeroed_until) == 208, "rec_zeroed_until");
+EA_STATIC_ASSERT(offsetof(ea_shm_header_t, play_valid_from) == 216, "play_valid_from");
+EA_STATIC_ASSERT(offsetof(ea_shm_header_t, play_epoch) == 224, "play_epoch");
 EA_STATIC_ASSERT(sizeof(ea_shm_header_t) == EA_SHM_HEADER_SIZE, "header size");
 
 EA_STATIC_ASSERT((EA_RING_FRAMES & (EA_RING_FRAMES - 1u)) == 0, "ring_frames power of two");
@@ -174,5 +189,7 @@ EA_STATIC_ASSERT(EA_PLAY_RING_OFFSET == 4096u, "play ring offset");
 EA_STATIC_ASSERT(EA_REC_RING_OFFSET == 4198400u, "rec ring offset");
 EA_STATIC_ASSERT((EA_REC_RING_OFFSET & 63u) == 0, "rec ring 64-byte aligned");
 EA_STATIC_ASSERT(EA_SHM_TOTAL_SIZE == 8392704u, "total size");
+EA_STATIC_ASSERT(EA_PLAY_VALID_FRAMES == 10240u, "play valid frames");
+EA_STATIC_ASSERT(EA_MAX_IO_FRAMES + EA_PLAY_VALID_FRAMES == EA_RING_FRAMES, "play window");
 
 #endif /* ETHERAUDIO_SHM_H */

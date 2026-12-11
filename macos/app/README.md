@@ -21,11 +21,12 @@ is closed.
 
 - Adds a status item with the `waveform` SF Symbol (template image, so it
   follows light/dark menu bars). The icon changes to
-  `exclamationmark.triangle` when the engine is unreachable or stopped. A
-  driver without IO is not a warning: the driver only refreshes its
-  heartbeat while an app plays or records through the EtherAudio device, so
-  the status API reports `driver.connected = false` whenever no app uses it,
-  which is the normal idle state. The menu then shows "Driver: not in use".
+  `exclamationmark.triangle` when the engine is unreachable or stopped. The
+  driver state alone never shows a warning. The driver refreshes its
+  heartbeat at least once a second while it is connected to the engine, and
+  on every IO cycle while an app plays or records. The menu shows
+  "Driver: running" during IO, "Driver: idle" when connected with no app
+  using it, and "Driver: not loaded" when the engine has no live driver.
 - Polls `GET http://127.0.0.1:47800/api/v1/status` every 2 s (and again when
   the menu opens). Requests run on a background URLSession queue; the menu is
   updated on the main thread with the finished result, so it never blocks.
