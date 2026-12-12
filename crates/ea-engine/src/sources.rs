@@ -1642,7 +1642,11 @@ pub(crate) mod tests {
             !apply_deletions(&mut c, std::slice::from_ref(&p1.stream), &[]),
             "routed"
         );
-        assert!(apply_deletions(&mut c, std::slice::from_ref(&p2.stream), &[]));
+        assert!(apply_deletions(
+            &mut c,
+            std::slice::from_ref(&p2.stream),
+            &[]
+        ));
         assert_eq!(c.sources[0].channels, 8);
     }
 
@@ -1653,8 +1657,28 @@ pub(crate) mod tests {
     fn changed_reannouncement_keeps_stored_part() {
         use crate::sap::{Announcer, Discovery, LocalAnnouncement};
         let origin = Ipv4Addr::new(10, 0, 0, 31);
-        let p1 = ea_part(NODE, "m", "s", "Band", 1, 8, [10, 0, 0, 31], [239, 69, 31, 1]).stream;
-        let p2 = ea_part(NODE, "m", "s", "Band", 2, 8, [10, 0, 0, 31], [239, 69, 31, 2]).stream;
+        let p1 = ea_part(
+            NODE,
+            "m",
+            "s",
+            "Band",
+            1,
+            8,
+            [10, 0, 0, 31],
+            [239, 69, 31, 1],
+        )
+        .stream;
+        let p2 = ea_part(
+            NODE,
+            "m",
+            "s",
+            "Band",
+            2,
+            8,
+            [10, 0, 0, 31],
+            [239, 69, 31, 2],
+        )
+        .stream;
         let sender = Discovery::default();
         let mut ann = Announcer::new(origin);
         let la = |id: &str, s: &SdpStream| LocalAnnouncement {
@@ -1674,7 +1698,13 @@ pub(crate) mod tests {
         let mut wp = HashSet::new();
         reconcile(&mut c, &[], &rx.list(), 2, &mut wp);
         let _ = rx.take_deleted();
-        let parts = |c: &Config| c.sources[0].streams.iter().map(|p| p.part).collect::<Vec<_>>();
+        let parts = |c: &Config| {
+            c.sources[0]
+                .streams
+                .iter()
+                .map(|p| p.part)
+                .collect::<Vec<_>>()
+        };
         assert_eq!(parts(&c), [1, 2]);
         // The sender renames a label in part 2.
         let mut p2b = p2.clone();
@@ -1682,7 +1712,10 @@ pub(crate) mod tests {
         p2b.ea.as_mut().unwrap().labels[3] = "Renamed".into();
         p2b.raw = p2b.generate();
         let out = ann.poll(&[la("s.1", &p1), la("s.2", &p2b)], 2 * ns, &sender);
-        assert!(out.iter().any(|o| o.deletion), "the sender deletes the old text");
+        assert!(
+            out.iter().any(|o| o.deletion),
+            "the sender deletes the old text"
+        );
         for pkt in out {
             assert!(rx.handle_datagram(&pkt.bytes, 2 * ns));
         }

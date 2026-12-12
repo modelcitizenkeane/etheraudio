@@ -37,6 +37,9 @@ commands:
   send rename ID NAME
   send enable|disable ID
   send compact ID [--yes]                    tidy up: remove the silent places
+  send per-stream ID K [--yes]               channels per network stream (1 to 8)
+  send stream ID PART [--dest IP] [--port P] [--name TEXT | --auto-name]
+                                             set one network stream's address, port or name
   send rm ID [--yes]
   sources                                    network sources (key, device, name, channels,
                                              state, clock)
@@ -50,6 +53,7 @@ commands:
   route map SOURCE[:FIRST] INPUT [--count N] route 1:1 starting at INPUT
   route map-host HOST INPUT                  route all sources of a device, in order
   route clear INPUT[-LAST]
+  route clear-source SOURCE                  remove every route from one source
   route clear-all --yes
   presets
   preset save NAME [--replace]
@@ -259,6 +263,41 @@ fn call_confirmed(
         }
         r => Ok(r?),
     }
+}
+
+/// What `send per-stream` prints before it asks (the UI's warning).
+fn per_stream_warning(send: &Value) -> String {
+    format!(
+        "Channels move to other network streams. Devices receiving {} may need to be routed again.",
+        s(&send["name"])
+    )
+}
+
+/// The body of PATCH sends/{id}/streams/{part} from `send stream` options.
+fn stream_patch_body(o: &Opts) -> Result<Value, String> {
+    let mut body = json!({});
+    if let Some(d) = o.get("dest") {
+        let d = d.trim();
+        if d.parse::<std::net::Ipv4Addr>().is_err() {
+            return Err(format!(
+                "--dest: {d:?} is not an IPv4 address (like 239.69.20.9)"
+            ));
+        }
+        body["dest"] = json!(d);
+    }
+    if let Some(p) = o.num::<u16>("port")? {
+        body["port"] = json!(p);
+    }
+    match (o.get("name"), o.flag("auto-name")) {
+        (Some(_), true) => return Err("use either --name or --auto-name, not both".into()),
+        (Some(n), false) => body["name"] = json!(n),
+        (None, true) => body["name"] = Value::Null,
+        (None, false) => {}
+    }
+    if body.as_object().is_some_and(|m| m.is_empty()) {
+        return Err("nothing to change: give --dest, --port, --name or --auto-name".into());
+    }
+    Ok(body)
 }
 
 fn pretty(v: &Value) -> String {
@@ -603,6 +642,45 @@ fn run(g: &Global) -> Result<(), Fail> {
             show(&v, format_send(&v));
             Ok(())
         }
+        ["send", "per-stream", ..] => {
+            let o = Opts::parse(&g.rest[2..], &[], &["yes"])?;
+            let [id, k] = o.positional.as_slice() else {
+                return Err(usage_err("send per-stream ID K"));
+            };
+            let k = parse_u32(k, "K")?;
+            let c = client();
+            let send = c.get(&format!("sends/{}", encode_id(id)))?;
+            println!("{}", per_stream_warning(&send));
+            if !o.flag("yes") && !ask("Continue?") {
+                return Err("cancelled".into());
+            }
+            let v = call_confirmed(
+                &c,
+                "PATCH",
+                &format!("sends/{}", encode_id(id)),
+                json!({ "channels_per_stream": k }),
+                o.flag("yes"),
+            )?;
+            show(&v, format_send(&v));
+            Ok(())
+        }
+        ["send", "stream", ..] => {
+            let o = Opts::parse(&g.rest[2..], &["dest", "port", "name"], &["auto-name"])?;
+            let [id, part] = o.positional.as_slice() else {
+                return Err(usage_err(
+                    "send stream ID PART [--dest IP] [--port P] [--name TEXT | --auto-name]",
+                ));
+            };
+            let part = parse_u32(part, "PART")?;
+            let body = stream_patch_body(&o)?;
+            let v = client().call(
+                "PATCH",
+                &format!("sends/{}/streams/{part}", encode_id(id)),
+                Some(&body),
+            )?;
+            show(&v, format_send(&v));
+            Ok(())
+        }
         ["send", "rm", ..] => {
             let o = Opts::parse(&g.rest[2..], &[], &["yes"])?;
             let [id] = o.positional.as_slice() else {
@@ -782,6 +860,14 @@ fn run(g: &Global) -> Result<(), Fail> {
             }
             let op = json!({ "op": "clear", "input": a, "count": b - a + 1 });
             let v = client().call("POST", "routes/batch", Some(&json!({ "ops": [op] })))?;
+            show(&v, format_batch(&v));
+            Ok(())
+        }
+        ["route", "clear-source", src] => {
+            let c = client();
+            let key = resolve_source(&c.get("sources")?, src)?;
+            let op = json!({ "op": "clear_source", "source": key });
+            let v = c.call("POST", "routes/batch", Some(&json!({ "ops": [op] })))?;
             show(&v, format_batch(&v));
             Ok(())
         }
@@ -1108,6 +1194,9 @@ fn format_status(v: &Value) -> String {
                         out += &format!("      {key}: {}\n", printable(m));
                     }
                 }
+                if t["warning"].is_string() {
+                    out += &dest_hint(&s(&t["send"]), &s(&t["part"]));
+                }
             }
         }
         _ => out += "  (none)\n",
@@ -1290,8 +1379,16 @@ fn format_send(v: &Value) -> String {
                 out += &format!("      {key}: {}\n", printable(m));
             }
         }
+        if st["warning"].is_string() {
+            out += &dest_hint(&s(&v["id"]), &s(&st["part"]));
+        }
     }
     out
+}
+
+/// How to move a stream to another address from the command line.
+fn dest_hint(send: &str, part: &str) -> String {
+    format!("      to move it: etheraudio send stream {send} {part} --dest ADDRESS\n")
 }
 
 fn format_sends(v: &Value) -> String {
@@ -1742,5 +1839,176 @@ mod tests {
             "routes": {}, "tx": [], "rx": [{"name": evil, "origin_ip": evil, "error": evil}],
             "interface_error": evil });
         assert!(!has_controls(&format_status(&st)));
+    }
+
+    /// A fake engine API: answers every request with canned JSON and
+    /// records (method, path, body).
+    fn fake_api(
+        n: usize,
+    ) -> (
+        String,
+        std::thread::JoinHandle<Vec<(String, String, Value)>>,
+    ) {
+        use std::io::Read;
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", l.local_addr().unwrap());
+        let h = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for _ in 0..n {
+                let (mut c, _) = l.accept().unwrap();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let (head, body_start) = loop {
+                    let k = c.read(&mut tmp).unwrap();
+                    buf.extend_from_slice(&tmp[..k]);
+                    if let Some(p) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                        break (String::from_utf8_lossy(&buf[..p]).to_string(), p + 4);
+                    }
+                };
+                let len: usize = head
+                    .lines()
+                    .find_map(|l| {
+                        let (k, v) = l.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse().ok())?
+                    })
+                    .unwrap_or(0);
+                while buf.len() < body_start + len {
+                    let k = c.read(&mut tmp).unwrap();
+                    buf.extend_from_slice(&tmp[..k]);
+                }
+                let body: Value = serde_json::from_slice(&buf[body_start..body_start + len])
+                    .unwrap_or(Value::Null);
+                let mut first = head.lines().next().unwrap().split(' ');
+                let method = first.next().unwrap().to_owned();
+                let path = first
+                    .next()
+                    .unwrap()
+                    .trim_start_matches("/api/v1/")
+                    .to_owned();
+                let reply = match (method.as_str(), path.as_str()) {
+                    ("GET", "sources") => json!([{ "key": "aes67-0123456789abcdef",
+                        "display_name": "Band", "name": "Band", "host": "10.0.0.31" }]),
+                    ("POST", "routes/batch") => json!({ "applied": true }),
+                    _ => json!({ "id": "send-1", "name": "Main", "streams": [] }),
+                };
+                let text = reply.to_string();
+                let _ = c.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\
+                         Content-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                        text.len()
+                    )
+                    .as_bytes(),
+                );
+                seen.push((method, path, body));
+            }
+            seen
+        });
+        (url, h)
+    }
+
+    fn run_with(api: &str, args: &[&str]) -> Result<(), Fail> {
+        let mut a = words(&["--api", api, "--json"]);
+        a.extend(words(args));
+        run(&parse_global(a).unwrap())
+    }
+
+    /// R5: channels per stream, one stream's address/port/name and
+    /// clearing one source's routes from the command line.
+    #[test]
+    fn per_stream_stream_and_clear_source_commands() {
+        let (api, h) = fake_api(2);
+        run_with(&api, &["send", "per-stream", "send-1", "4", "--yes"]).unwrap();
+        let seen = h.join().unwrap();
+        assert_eq!(seen[0].0, "GET");
+        assert_eq!(
+            (seen[1].0.as_str(), seen[1].1.as_str(), &seen[1].2),
+            (
+                "PATCH",
+                "sends/send-1",
+                &json!({ "channels_per_stream": 4 })
+            )
+        );
+
+        let (api, h) = fake_api(1);
+        run_with(
+            &api,
+            &[
+                "send",
+                "stream",
+                "send-1",
+                "2",
+                "--dest",
+                "239.69.20.9",
+                "--port",
+                "5006",
+                "--name",
+                "Front",
+            ],
+        )
+        .unwrap();
+        let seen = h.join().unwrap();
+        assert_eq!(
+            (seen[0].0.as_str(), seen[0].1.as_str(), &seen[0].2),
+            (
+                "PATCH",
+                "sends/send-1/streams/2",
+                &json!({ "dest": "239.69.20.9", "port": 5006, "name": "Front" })
+            )
+        );
+
+        let (api, h) = fake_api(1);
+        run_with(&api, &["send", "stream", "send-1", "1", "--auto-name"]).unwrap();
+        assert_eq!(h.join().unwrap()[0].2, json!({ "name": null }));
+
+        let (api, h) = fake_api(2);
+        run_with(&api, &["route", "clear-source", "band"]).unwrap();
+        let seen = h.join().unwrap();
+        assert_eq!(
+            (seen[1].0.as_str(), seen[1].1.as_str(), &seen[1].2),
+            (
+                "POST",
+                "routes/batch",
+                &json!({ "ops": [{ "op": "clear_source", "source": "aes67-0123456789abcdef" }] })
+            )
+        );
+    }
+
+    #[test]
+    fn stream_options_are_checked() {
+        let o =
+            |a: &[&str]| Opts::parse(&words(a), &["dest", "port", "name"], &["auto-name"]).unwrap();
+        assert!(stream_patch_body(&o(&[]))
+            .unwrap_err()
+            .contains("nothing to change"));
+        assert!(stream_patch_body(&o(&["--dest", "auto"]))
+            .unwrap_err()
+            .contains("not an IPv4 address"));
+        assert!(stream_patch_body(&o(&["--name", "x", "--auto-name"]))
+            .unwrap_err()
+            .contains("either"));
+        assert!(stream_patch_body(&o(&["--port", "x"])).is_err());
+        assert_eq!(
+            per_stream_warning(&json!({ "name": "Stage Mix" })),
+            "Channels move to other network streams. Devices receiving Stage Mix may need to be routed again."
+        );
+        // A shared-group warning tells how to move the stream.
+        let send = json!({ "id": "send-2", "name": "Main", "enabled": true, "outputs": "1-8",
+            "channel_count": 8, "bandwidth_mbps": 9.6, "empty_places": [],
+            "streams": [{ "part": 1, "name": "Main 1-8", "outputs_text": "1-8", "dest": "239.69.20.1",
+                "port": 5004, "warning": "10.0.0.9 also sends \"X\" to 239.69.20.1:5004" }] });
+        assert!(format_send(&send)
+            .contains("to move it: etheraudio send stream send-2 1 --dest ADDRESS"));
+        let st = json!({ "interface": "en0", "ip": "10.0.0.2", "clock": {}, "driver": {},
+            "routes": {}, "rx": [], "tx": [{ "send": "send-2", "part": 1, "name": "Main 1-8",
+            "channels": 8, "dest": "239.69.20.1", "port": 5004, "enabled": true,
+            "warning": "shared" }] });
+        assert!(format_status(&st)
+            .contains("to move it: etheraudio send stream send-2 1 --dest ADDRESS"));
+        let (api, h) = fake_api(0);
+        let e = run_with(&api, &["send", "per-stream", "send-1"]).unwrap_err();
+        assert_eq!(e.code, 2);
+        drop(h);
     }
 }

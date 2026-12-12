@@ -1267,7 +1267,11 @@ mod tests {
         let want = "foh 1-8 goes to one device (10.0.0.50), so this Mac cannot hear it. \
                     Use an automatic (multicast) address to monitor it here.";
         assert_eq!(src.warning.as_deref(), Some(want));
-        assert_eq!(cat.host("local").unwrap().warning, None, "not a device warning");
+        assert_eq!(
+            cat.host("local").unwrap().warning,
+            None,
+            "not a device warning"
+        );
         apply_ops(
             &mut c,
             &[Op::Map {

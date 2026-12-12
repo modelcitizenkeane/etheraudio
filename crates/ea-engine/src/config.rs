@@ -1494,14 +1494,23 @@ mod tests {
              Rename one of the sends or streams."
         );
         let Loaded::V2 {
-            cfg, warnings, changed, ..
+            cfg,
+            warnings,
+            changed,
+            ..
         } = load_text(&c.to_json_pretty(), "studio").unwrap()
         else {
             panic!("not v2")
         };
         assert!(changed);
-        assert_eq!(cfg.sends[i].streams[0].name.as_deref(), Some("STUDIO 1-8 (2)"));
-        assert!(warnings.iter().any(|w| w.contains("STUDIO 1-8 (2)")), "{warnings:?}");
+        assert_eq!(
+            cfg.sends[i].streams[0].name.as_deref(),
+            Some("STUDIO 1-8 (2)")
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("STUDIO 1-8 (2)")),
+            "{warnings:?}"
+        );
         cfg.validate().unwrap();
     }
 

@@ -101,7 +101,7 @@
   <div class="lockbar" id="mx-lockbar" hidden><svg class="ic" aria-hidden="true"><use href="#i-lock"/></svg> Routing is locked. <button class="btn small" type="button" data-unlock>Unlock</button></div>
   <div class="updbar" id="mx-update" hidden>New sources available. <button class="btn small" type="button" id="mx-update-btn">Update</button></div>
   <div class="mx-line">
-    <p class="hint mx-hint" id="mx-hint">Click a square to route a source channel to an input. Shift+click routes 1:1 from there. Drag down and right for 1:1, straight down to send one channel to several inputs.</p>
+    <p class="hint mx-hint" id="mx-hint">Click a square to route a source channel to an input. Shift+click routes 1:1 from there. Drag down and right for 1:1, straight down to send one channel to several inputs. Press G to jump into the grid.</p>
     <p class="dragline" id="mx-drag" hidden></p>
   </div>
   <div class="empty" id="mx-empty" hidden>
@@ -109,8 +109,9 @@
     <p><button class="link" type="button" data-add-sdp>Add a source from an SDP file</button></p>
   </div>
   <p class="empty" id="mx-nomatch" hidden>No matches.</p>
+  <button class="skip skip-grid" type="button" id="mx-skip" aria-keyshortcuts="G">Go to the routing grid</button>
   <div class="mx-scroll" id="mx-scroll">
-    <div class="mx-canvas" id="mx-grid" role="grid" aria-label="Routing: network sources across, this Mac's inputs down" aria-rowcount="3" aria-colcount="1" aria-describedby="mx-hint">
+    <div class="mx-canvas" id="mx-grid" role="grid" aria-label="Routing: network sources across, this Mac's inputs down" aria-rowcount="3" aria-colcount="1" aria-describedby="mx-hint" aria-keyshortcuts="G">
       <div class="mx-head" id="mx-head" role="rowgroup"></div>
       <div class="mx-body" id="mx-body" role="rowgroup"></div>
     </div>

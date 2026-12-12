@@ -391,6 +391,93 @@ function renderHead(v) {
     if (e.parentNode !== r3) r3.append(e);
   }
   for (const [k, e] of M.headEls) if (!e.dataset.keep) { e.remove(); M.headEls.delete(k); }
+  headTabStop();
+}
+
+// ------------------------------------------------------------ header keyboard (one tab stop)
+// The header buttons (collapse, rename, menu, channel names) are one Tab
+// stop with a roving tabindex, like the grid body: arrows move between
+// them, Down from a channel header goes into the grid below it.
+
+function headKey(b) {
+  const d = b.dataset;
+  return d.collapse ? 'C|' + d.collapse : d.hostRename ? 'R|' + d.hostRename : d.srcMenu ? 'M|' + d.srcMenu : d.chRename ? 'N|' + d.chRename : '';
+}
+
+function headTabStop() {
+  const bs = $('mx-head').querySelectorAll('button');
+  let target = null;
+  if (M.headActive) for (const b of bs) if (headKey(b) === M.headActive) { target = b; break; }
+  if (!target) target = $('mx-hr1') && $('mx-hr1').querySelector('button') || bs[0] || null;
+  for (const b of bs) { const t = b === target ? 0 : -1; if (b.tabIndex !== t) b.tabIndex = t; }
+}
+
+function headRowButtons(n) {
+  const r = $('mx-hr' + n);
+  if (!r) return [];
+  return [...r.querySelectorAll('button')].map((b) => ({ b, x: b.getBoundingClientRect().left + b.offsetWidth / 2 })).sort((p, q) => p.x - q.x);
+}
+
+function focusHead(b) {
+  M.headActive = headKey(b);
+  headTabStop();
+  b.focus();
+}
+
+function onHeadKey(e) {
+  const b = e.target.closest && e.target.closest('#mx-head button');
+  if (!b) return;
+  const hr = b.closest('[role="row"]');
+  const row = hr ? +hr.getAttribute('aria-rowindex') : 0;
+  if (!row) return;
+  const list = headRowButtons(row);
+  const k = list.findIndex((p) => p.b === b);
+  const x = list[k] ? list[k].x : 0;
+  const nearest = (n) => {
+    const l = headRowButtons(n);
+    let best = null;
+    for (const p of l) if (!best || Math.abs(p.x - x) < Math.abs(best.x - x)) best = p;
+    return best && best.b;
+  };
+  let to = null;
+  switch (e.key) {
+    case 'ArrowRight': to = list[k + 1] && list[k + 1].b; break;
+    case 'ArrowLeft': to = list[k - 1] && list[k - 1].b; break;
+    case 'Home': to = list[0] && list[0].b; break;
+    case 'End': to = list[list.length - 1] && list[list.length - 1].b; break;
+    case 'ArrowUp': for (let n = row - 1; n >= 1 && !to; n--) to = nearest(n); break;
+    case 'ArrowDown': {
+      for (let n = row + 1; n <= 3 && !to; n++) to = nearest(n);
+      if (!to) {
+        // Into the grid, the column under this header.
+        e.preventDefault();
+        const h = b.closest('[role="columnheader"]');
+        const ci = h ? +h.getAttribute('aria-colindex') - 2 : 0;
+        focusGrid(Math.max(0, ci));
+        return;
+      }
+      break;
+    }
+    default: return;
+  }
+  e.preventDefault();
+  if (to) focusHead(to);
+}
+
+/** Moves keyboard focus into the grid: the cell that has the tab stop, or
+ *  the first visible row in column `ci`. */
+function focusGrid(ci) {
+  if (!M.rows.length || !M.cols.length) return;
+  const sc = $('mx-scroll');
+  const ri = Math.min(M.rows.length - 1, Math.floor(sc.scrollTop / CELL));
+  if (ci == null) {
+    if (M.active && M.rowIdx.has(M.active.input) && (M.active.col === '#pick' || M.active.col === '#pen' || M.colIdx.has(M.active.col))) {
+      focusCell(M.rowIdx.get(M.active.input), M.active.col);
+      return;
+    }
+    ci = Math.min(M.cols.length - 1, Math.floor(sc.scrollLeft / CELL));
+  }
+  focusCell(ri, ci);
 }
 
 function rowEl(input) {
@@ -1443,6 +1530,9 @@ function init() {
     ensureTabStop();
   });
   $('mx-head').addEventListener('click', onHeadClick);
+  $('mx-head').addEventListener('keydown', onHeadKey);
+  $('mx-head').addEventListener('focusin', (e) => { const b = e.target.closest && e.target.closest('button'); if (b && headKey(b) !== M.headActive) { M.headActive = headKey(b); headTabStop(); } });
+  $('mx-skip').addEventListener('click', () => focusGrid());
   const sc = $('mx-scroll');
   sc.addEventListener('scroll', schedule, { passive: true });
   sc.addEventListener('pointerenter', () => { M.over = true; });
@@ -1456,6 +1546,7 @@ function init() {
       e.preventDefault(); undo(); return;
     }
     if (e.key === '/' && EA.state.tab === 'receive') { e.preventDefault(); $('mx-search').focus(); }
+    if ((e.key === 'g' || e.key === 'G') && !e.ctrlKey && !e.metaKey && !e.altKey && EA.state.tab === 'receive' && !$('mx-scroll').hidden) { e.preventDefault(); focusGrid(); }
   });
   $('mx-search').addEventListener('input', () => { M.filter.q = $('mx-search').value; relayout(); });
   $('mx-search').addEventListener('keydown', (e) => { if (e.key === 'Escape' && $('mx-search').value) { e.preventDefault(); $('mx-search').value = ''; M.filter.q = ''; relayout(); } });

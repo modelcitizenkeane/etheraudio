@@ -666,19 +666,21 @@ mod tests {
     #[test]
     fn edit_remove_trailing_and_add_keeps_vacated_places_empty() {
         let mut c = cfg();
-        let id = create(&mut c, "Monitor", &(1..=8).collect::<Vec<_>>(), 8, 5004, true, 1).unwrap();
+        let id = create(
+            &mut c,
+            "Monitor",
+            &(1..=8).collect::<Vec<_>>(),
+            8,
+            5004,
+            true,
+            1,
+        )
+        .unwrap();
         apply(&mut c);
         let i = find(&c, &id).unwrap();
         let part1 = c.sends[i].streams[0].clone();
         let t0 = texts(&c, &id);
-        edit_outputs(
-            &mut c,
-            i,
-            Some(&[9, 10, 11, 12]),
-            Some(&[5, 6, 7, 8]),
-            2,
-        )
-        .unwrap();
+        edit_outputs(&mut c, i, Some(&[9, 10, 11, 12]), Some(&[5, 6, 7, 8]), 2).unwrap();
         apply(&mut c);
         let s = &c.sends[i];
         let want: Vec<Option<u32>> = [1, 2, 3, 4]
