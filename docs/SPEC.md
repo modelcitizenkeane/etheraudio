@@ -12,13 +12,14 @@ Text rule: no em dash (U+2014) in any user-facing text: web UI strings, CLI outp
 
 0.0.2 turns the routing into a Dante Controller style channel matrix that does more than Dante Virtual Soundcard plus Dante Controller, and makes the device size and latency settings real:
 
-1. Channel-level routing (section 7.2 to 7.6, 12). Send any set of device outputs under one name; the engine packs them into AES67 streams of at most 8 channels and keeps each channel in its stream when the selection changes. Receive through a crosspoint matrix: any network source channel to any device input, fan-out allowed, one source per input, routes remembered by stable source identity and restored automatically when the source comes back. This Mac's own sends are sources too (local loopback).
-2. Selectable channel counts (section 3.3, 9): outputs and inputs set separately, 1..256 each, default 64 x 64, end to end (config, API, web UI, CLI, menu bar app, engine, shared memory, Core Audio device). No reinstall and no Core Audio restart in the normal path: the engine restarts itself (a few seconds) and the driver reconfigures the device through the HAL configuration-change mechanism.
-3. Reported latency (section 3.4, 9): the device reports its real input and output delay to Core Audio and updates it when the receive buffer changes.
-4. Receive buffer setting (`rx_latency_ms`, 0.25..100 ms) in the web UI, CLI and menu bar app.
-5. Underrun counter split: silence at the start of a play timeline is counted as `start_silence`, not as an underrun (section 7.7).
-6. Build cleanup: no third-party warnings in the driver build (section 9.6).
-7. A routing UI a church volunteer can use (section 12), plus docs/ROUTING.md.
+1. Channel-level routing (section 7.2 to 7.6, 12). Send any set of device outputs under one name; the engine packs them into AES67 streams of at most 8 channels and never moves a channel to another stream or position when the selection changes. Receive through a crosspoint matrix: any network source channel to any device input, fan-out allowed, one source per input, routes remembered by stable source identity and restored automatically when the source comes back. This Mac's own sends are sources too (local loopback). Whole devices (for example a 32-channel Dante console announced as four 8-channel flows) route 1:1 in one action.
+2. Things Dante Controller has that a church relies on, done at least as well: device names and channel labels for every source (Dante sources included), per-device clock status, named routing presets, a routing lock, and an undo that never overwrites someone else's change (7.5, 7.8, 12).
+3. Selectable channel counts (section 3.3, 9): outputs and inputs set separately, 1..256 each, default 64 x 64, end to end (config, API, web UI, CLI, menu bar app, engine, shared memory, Core Audio device). No reinstall and no Core Audio restart in the normal path: the engine restarts itself (a few seconds) and the driver reconfigures the device through the HAL configuration-change mechanism.
+4. Reported latency (section 3.4, 9): the device reports its real input and output delay to Core Audio and updates it when the settings change.
+5. Receive buffer setting (`rx_latency_ms`) in the web UI, CLI and menu bar app, with the physical minimum explained and diagnosed (3.4, 7.6).
+6. Underrun counter split: silence at the start of a play timeline is counted as `start_silence`, not as an underrun (section 7.7).
+7. Build cleanup: no third-party warnings in the driver build (section 9.6).
+8. A routing UI a church volunteer can use (section 12), docs/ROUTING.md, and the EtherAudio brand kit applied to the web UI, the menu bar app, the app icon and the audio device icon (12.9).
 
 Everything from 0.0.1 keeps working: Mach IPC, the play ring protocol (3.1), PTP, SAP, the API security checks (Host, Origin, Content-Type), interface selection and fallbacks, socket-failure handling.
 
@@ -36,42 +37,50 @@ Channel and rate policy: 64 x 64 is the default, not a ceiling. The church's pro
 
 Priority order for 0.0.x: functional cohesion on macOS first. The device must always be present, survive sleep, wake, reboot, cable and network changes, coreaudiod restarts and engine restarts, and work cleanly with the church's own production app (which replaces ProPresenter, OBS and livestream audio). Interoperability with Dante and other AES67 gear stays in the protocol design and is tested after macOS cohesion.
 
-Out of scope for 0.0.2: Windows, WAN profile, Opus, NMOS, redundancy, encryption, sample rates other than 48 kHz, adaptive resampling, remote API access, summing several sources into one input, live channel-count change without an engine restart (the design allows it later, 3.3).
+Out of scope for 0.0.2: Windows, WAN profile, Opus, NMOS, redundancy, encryption, sample rates other than 48 kHz, adaptive resampling, remote API access (and therefore remote control of other Macs' routing; each Mac routes its own inputs), summing several sources into one input, per-subscription receive latency, live channel-count change without an engine restart (the design allows it later, 3.3).
 
 ### 1.2 Key decisions (and why)
 
 | Decision | Why |
 | --- | --- |
-| A send is an ordered list of *slots*; stream k carries slots 8(k-1)+1..8k. Removing a channel leaves a silent slot, adding fills the lowest silent slot first, then appends. | Receivers (Dante included) subscribe by stream and channel position. Slots never move, so existing subscriptions never move. Stream names use the full slot range ("Stage Mix 9-16") so a growing last stream is never renamed. |
-| Stream addresses, ports and session ids are stored per stream (part) and never recomputed. | SPEC 7 address-stability rule; Dante subscribes by address and session. |
-| Routes are stored per input as (source key, source channel). Source keys are stable identities: `ea-<node_id>-<send id>` for EtherAudio Macs, an SDP-origin based key for other gear, with a name-based re-match after an IP change. | Survives reboots, DHCP changes and restarts. The node id is random per Mac and saved, so a Mac's sends keep their identity whatever its address. |
-| The engine subscribes using the last-known SDP even while the source is not announced. | Audio resumes the moment packets arrive, without waiting up to 30 s for the next SAP announcement. Joining an idle group costs nothing. |
+| A send is an ordered list of *places* (`slots`); stream k carries places 8(k-1)+1..8k. Removing a channel leaves a silent place; adding a channel always appends. An empty place is filled only when the user explicitly chooses to fill it (7.3). | Receivers (Dante included) subscribe by stream and channel position. Places never move and never silently change content, so a far-end console channel that was deliberately left patched never starts carrying a new signal by itself. Stream names use the full place range ("Stage Mix 9-16") so a growing last stream is never renamed. |
+| Each part's SDP depends only on that part (its own places, labels and silent places) plus the send name and the Mac's network name (5.1). | Adding or removing channels at the end, or renaming one output, re-announces only the parts whose audio or labels changed. Dante subscriptions to untouched parts see byte-identical announcements. |
+| Stream addresses, ports and session ids are stored per stream (part) and never recomputed. Send ids are never reused (a persistent counter), and the addresses of deleted streams are retired, not handed to the next new stream (7.1, 7.3). | SPEC 7 address-stability rule; Dante subscribes by address and session. A receiver still subscribed to a deleted send must hear silence, never a different send. |
+| Routes are stored per input as (source key, source channel). Source keys are stable identities: `ea-<node_id>-<send id>` for EtherAudio Macs, an SDP-origin based key for other gear, with a name-based re-match after an IP change and an automatic re-key when a 0.0.1 sender upgrades. | Survives reboots, DHCP changes, restarts and the 0.0.1 to 0.0.2 upgrade. The node id is random per Mac and saved; duplicates from cloned disks are detected and reported (7.4). |
+| The engine subscribes using the last-known SDP even while the source is not announced, but such a *stale* subscription only accepts packets from the remembered sender address, with the announced packet size, from one SSRC, and is not made at all while another sender announces the same address (7.6). | Audio resumes the moment packets arrive, without waiting up to 30 s for the next SAP announcement, and a reused multicast address can never put another device's audio (or misdecoded noise) on an input. |
+| A route shows "Receiving" only when audio was actually written to the input in the last second. Packets that arrive but are thrown away as late or early show "Out of time" with the cause (buffer too small, different clock leader). Each device shows whether it follows the same PTP clock as this Mac. | The most common AES67/Dante failure is a clock problem; the matrix must never say "fine" while the input is silent. |
 | Shared memory: one region per engine run, rings sized by the counts (stride = channel count), counts fixed for the region's life. A count change restarts the engine, which creates a new region; the driver remaps and reconfigures the Core Audio streams through `RequestDeviceConfigurationChange`. | No cross-process stride change while audio runs (the race-free choice). Memory scales with the counts (8 MiB at 64 x 64, 32 MiB at 256 x 256). The engine-restart and remap paths already exist and are tested. A later live change only has to create a new region in-process (3.3). |
-| Latency: device latency 0, device safety offset 48 frames, input stream latency = receive buffer, output stream latency 96 frames, all set through libASPL `SetLatencyAsync`/`SetSafetyOffsetAsync` inside one HAL configuration change. | libASPL 3.1.2 has one device latency and one safety offset for both scopes (`Device::GetLatency()`, `GetSafetyOffset()` take no scope) but per-stream latency (`Stream::SetLatencyAsync`), which is direction specific. Apple requires latency and format changes to go through the configuration-change mechanism. |
-| The driver remembers its last applied counts and latency in the HAL plug-in storage (`aspl::Storage`) and creates the device in `OnInitialize` with them. | The device appears with the right size at boot even before the engine runs, and no format change happens at start-up. |
+| Latency: device latency 0, device safety offset 48 frames, input stream latency = receive buffer, output stream latency = the playout delay of the receiving device (setting, default 5 ms), all set through libASPL inside one HAL configuration change. Preferred channel layout and stereo pair are answered per direction by the device (9.3). | libASPL 3.1.2 has one device latency, one safety offset and one preferred layout for both scopes, but per-stream latency. AES67 receivers play a frame at its RTP timestamp plus their own latency, so the far end's latency is the real output delay; the time this Mac needs to put a packet on the wire is used up inside that budget, not added to it. |
+| The driver remembers its last applied counts and latencies in the HAL plug-in storage (`aspl::Storage`), creates the device in `OnInitialize` with them, and writes what it currently applies into every region it maps (9.3). | The device appears with the right size at boot even before the engine runs, no format change happens at start-up, and the engine always knows whether Core Audio is in step. |
 | Local loopback routing uses the normal receive path on our own multicast streams. | One code path; 0.0.1 verified 0 lost / 0 late on this loop. |
-| Legacy `/api/v1/tx` and `/api/v1/rx` are removed (410 Gone); 0.0.1 configs migrate automatically. | One routing model; no two ways to do the same thing. |
+| Legacy `/api/v1/tx` and `/api/v1/rx` are removed (410 Gone); 0.0.1 configs migrate automatically, including receive routes from 0.0.1 senders and this Mac's own loop. | One routing model; no two ways to do the same thing; an upgrade never silences an input. |
+| On the wire a send stays at most 8 channels per stream, whatever the send size; bandwidth is shown everywhere and large totals or large sends on Wi-Fi need a confirmation (7.3). | Dante interoperability and the 1500-byte MTU. Without IGMP snooping, multicast reaches every switch port; a one-click 256-channel send (about 310 Mbit/s) must never happen by accident. |
 
 ## 2. Repository layout and ownership
 
 ```
-Cargo.toml                 workspace
-crates/ea-core/            library: shm layout, clock math, rings, RTP, L24/L16, SDP (+ EtherAudio metadata), SAP, PTP, mach IPC (macOS)
+Cargo.toml                 workspace (version 0.0.2)
+EtherAudio-Brand-Kit/      brand kit as delivered (on main since commit 7156ad6; read-only, never edited): brand-guide.md, braided-signal.png, wordmark.svg, horizontal-lockup.svg
+crates/ea-core/            library: shm layout, clock math, rings, RTP, L24/L16, SDP (+ EtherAudio metadata, Dante i= labels), SAP, PTP, mach IPC (macOS)
 crates/ea-engine/          binary `etheraudiod`, plus ui/ (web UI, embedded with include_str!/include_bytes!)
   src/config.rs            config v2 model, defaults, validation, save
   src/migrate.rs           config v1 -> v2 (new)
-  src/sends.rs             send slots, packing into streams, part names, channel list parsing (new, pure)
-  src/sources.rs           source aggregation, identity, matching, remembered sources (new, pure)
-  src/routing.rs           route operations, receive plan, route states (new, pure)
-  ui/index.html, ui/app.js, ui/matrix.js, ui/style.css, ui/brand/   web UI (section 12)
+  src/sends.rs             send places, packing into streams, part names, channel list parsing, bandwidth (new, pure)
+  src/sources.rs           source aggregation, identity, matching, re-keying, host grouping, ordering (new, pure)
+  src/routing.rs           route operations, presets, receive plan, route states (new, pure)
+  src/natsort.rs           natural sort used for every ordered list the API returns (new, pure)
+  ui/index.html, ui/app.js, ui/matrix.js, ui/style.css      web UI (section 12)
+  ui/brand/                brand.css, wordmark.svg, symbol-32.png, symbol-64.png, symbol-128.png, make-brand.py (12.9)
+  ui/test/                 Node + Playwright tests (13.8)
 crates/ea-cli/             binary `etheraudio` (API client + shm test tools)
 macos/driver/              AudioServerPlugIn (C++17, libASPL), CMake
-macos/app/                 menu bar app (Swift, built with swiftc by script); Resources/ for icons
+macos/app/                 menu bar app (Swift, built with swiftc by script); Resources/ for icons and make-icons.py (12.9)
 macos/packaging/           launchd plist, pkg scripts, build.sh, install-dev.sh, uninstall.sh
-assets/brand/              brand kit as delivered (EtherAudio-brand-kit), source of the UI and app brand files (12.8)
 docs/                      SPEC.md (this), ROUTING.md (volunteer guide), BUILDING-macOS.md, FIRST-MAC-TEST.md
 tests/                     (reserved)
 ```
+
+Who may change which file during the 0.0.2 build is fixed in section 14.
 
 Bundle and service identifiers:
 
@@ -108,8 +117,11 @@ EA_ZERO_TS_PERIOD     = 16384        // HAL zero timestamp period, frames
 EA_MAX_IO_FRAMES      = 6144         // most play ring frames written between two publications of play_written_until
 EA_PLAY_VALID_FRAMES  = EA_RING_FRAMES − EA_MAX_IO_FRAMES = 10240
 EA_PLAY_WINDOW_CLOSED = 2^64 − 1     // play_valid_from value: no play frame is valid
-EA_TX_PATH_FRAMES     = 96           // output stream latency reported to Core Audio (3.4)
+EA_TX_PATH_FRAMES     = 96           // time this Mac needs to put a frame on the wire (one packet + one TX wake); a margin, not reported (3.4)
 EA_IO_SAFETY_FRAMES   = 48           // device safety offset reported to Core Audio (3.4)
+EA_DEFAULT_REC_LATENCY_FRAMES  = 240 // 5 ms
+EA_DEFAULT_PLAY_LATENCY_FRAMES = 240 // 5 ms playout delay at the receiving device (3.4)
+EA_MAX_LATENCY_FRAMES = 4800         // 100 ms
 EA_SHM_MIN_TOTAL_SIZE = 135168       // ea_shm_total_size(1, 1)
 EA_SHM_MAX_TOTAL_SIZE = 33558528     // ea_shm_total_size(256, 256)
 ```
@@ -163,16 +175,19 @@ Header (offsets in bytes; rows marked *new* are added in v2, everything else kee
 | 208 | atomic u64 | rec_zeroed_until | engine | rec ring frames below this sample time (and ≥ it minus ring_frames) are zeroed or valid |
 | 216 | atomic u64 | play_valid_from | driver | see 3.1 |
 | 224 | atomic u32 | play_epoch | driver | see 3.1 |
-| 228 | atomic u32 | rec_latency_frames | engine | *new*: the receive buffer in frames (`round(rx_latency_ms × 48)`, 12..4800). Written at init, rewritten (release) whenever `rx_latency_ms` changes, after the new stream table is published |
-| 232 | atomic u32 | play_latency_frames | engine | *new*: EA_TX_PATH_FRAMES (96). Written at init |
+| 228 | atomic u32 | rec_latency_frames | engine | *new*: the receive buffer in frames (`max(12, round(rx_latency_ms × 48))`, 12..4800). Written before magic at init, rewritten (release) whenever `rx_latency_ms` changes, after the new stream table is published |
+| 232 | atomic u32 | play_latency_frames | engine | *new*: output stream latency to report, `round(playout_latency_ms × 48)`, 0..4800 (3.4). Written before magic at init, rewritten (release) whenever `playout_latency_ms` changes |
 | 236 | atomic u32 | safety_offset_frames | engine | *new*: EA_IO_SAFETY_FRAMES (48). Written at init |
-| 240 | atomic u32 | driver_channels_play | driver | *new*: output channel count the Core Audio device currently has (0 = not reported) |
-| 244 | atomic u32 | driver_channels_rec | driver | *new*: input channel count the Core Audio device currently has (0 = not reported) |
-| 248 | atomic u32 | driver_rec_latency_frames | driver | *new*: input stream latency the Core Audio device currently reports (0 = not reported) |
-| 252 | atomic u32 | driver_flags | driver | *new*: bit 0 = a configuration change is requested and not yet performed; other bits 0 |
-| 256..4095 | | reserved | | zero |
+| 240 | atomic u32 | driver_channels_play | driver | *new*: output channel count the Core Audio device currently has (0 = the driver has not written this region yet) |
+| 244 | atomic u32 | driver_channels_rec | driver | *new*: input channel count the Core Audio device currently has (0 = not written yet) |
+| 248 | atomic u32 | driver_rec_latency_frames | driver | *new*: input stream latency the Core Audio device currently reports (0 = not written yet) |
+| 252 | atomic u32 | driver_flags | driver | *new*: bit 0 = the applied settings differ from the region's settings (a configuration change is wanted or in progress); bit 1 = the driver has written fields 240..256 at least once into this region; other bits 0 |
+| 256 | atomic u32 | driver_play_latency_frames | driver | *new*: output stream latency the Core Audio device currently reports |
+| 260..4095 | | reserved | | zero |
 
-Validation (`ShmHeader::validate` in Rust, `ValidateHeader` in the driver; both sides, same rules): magic (acquire) = EA_SHM_MAGIC, version = 2, header_size = 4096, sample_rate = 48000, 1 ≤ P ≤ 256, 1 ≤ R ≤ 256, ring_frames = 16384, play_ring_offset = 4096, rec_ring_offset = rec_ring_offset(P), total_size = total_size(P, R), engine_instance ≠ 0, mapped length ≥ total_size. `ShmView::from_raw` checks only null, 64-byte alignment and length ≥ EA_SHM_HEADER_SIZE; `validate` checks the rest. `ShmView::init_header(engine_instance, channels_play, channels_rec)` (panics on counts outside 1..256 or a mapping smaller than total_size).
+The driver writes 240..256 (values first, then `driver_flags`, all release) into every region it maps, right after it publishes the mapping, and again on every 500 ms connector tick, whether or not a configuration change was needed (9.3). So a freshly restarted engine with unchanged settings sees the driver's state within about 500 ms.
+
+Validation (`ShmHeader::validate` in Rust, `ValidateHeader` in the driver; both sides, same rules): magic (acquire) = EA_SHM_MAGIC, version = 2, header_size = 4096, sample_rate = 48000, 1 ≤ P ≤ 256, 1 ≤ R ≤ 256, ring_frames = 16384, play_ring_offset = 4096, rec_ring_offset = rec_ring_offset(P), total_size = total_size(P, R), engine_instance ≠ 0, mapped length ≥ total_size. `ShmView::from_raw` checks only null, 64-byte alignment and length ≥ EA_SHM_HEADER_SIZE; `validate` checks the rest. `ShmView::init_header(engine_instance, channels_play, channels_rec, rec_latency_frames, play_latency_frames)` (14.2; panics on counts outside 1..256 or a mapping smaller than total_size).
 
 Seqlock: writer increments clock_seq (becomes odd, release), writes 132..159, increments clock_seq (even, release). Reader loops: s1 = load(acquire); if odd retry; read fields; fence acquire; s2 = load; retry if s1 != s2. Readers on real-time threads retry at most 4 times, then use their last good copy.
 
@@ -200,7 +215,7 @@ A *play timeline* is a run of driver writes that is contiguous in media time on 
 
 Why this holds: every frame in the window was written by the current timeline after it began (on that timeline writes are contiguous from `play_valid_from`, and gaps are either zero-filled or start a new timeline), so the engine never sends audio from an earlier IO session, an earlier ring lap, an earlier engine region, or another clock epoch, whatever the size or direction of a clock step. A same-timeline write stays inside [p − EA_PLAY_VALID_FRAMES, p + EA_MAX_IO_FRAMES), a span of exactly ring_frames that also contains the window before and after the write, so it never overwrites a ring slot holding another frame of the window computed from the current `p`. A reader that stalls after reading its window can see later writes lap it (a few IO cycles of the same timeline change neither `play_valid_from` nor `play_epoch`); the re-check of `play_written_until` catches that: every frame written after the driver published `p` lies below `p + EA_MAX_IO_FRAMES`, so the slot it overwrites held a frame below `p − EA_PLAY_VALID_FRAMES`, and the driver's release fence after publishing paired with the engine's acquire fence after copying guarantees that a reader which copied such a frame reloads a `p'` at or after `p` in `play_written_until`'s modification order. On the same timeline that `p'` is ≥ `p` and rejects the copy. It may instead be a lower value stored by a newer timeline (`BeginPlayTimeline` after a quick IO restart or a backward step); because `p'` is loaded with acquire before `play_valid_from` and `play_epoch`, and `BeginPlayTimeline` stores `play_valid_from = EA_PLAY_WINDOW_CLOSED` and the new `play_epoch` before its `play_written_until`, a reader that sees such a `p'` also sees that timeline's `play_valid_from` (or the closed marker) and `play_epoch`, and rejects the copy by the timeline check. A new timeline's first frames may land on slots of the old window; the close-first order of `BeginPlayTimeline` plus the engine's re-check after copying make the engine drop anything it copied across that switch. The window is wider than ring_frames/2 so HAL IO buffers up to 4096 frames, where `play_written_until` runs about two buffers ahead of the frames being sent, are not partly muted. The cost: frames of the old timeline not yet sent at a switch (at most about two IO buffers) are sent as silence. Pairs (`play_valid_from`, `play_epoch`) never repeat within one region (within an epoch each timeline starts later than the previous one, except that a timeline that has not started playing can be replaced by one starting earlier; its frames all lie after M(now), so the engine has sent none of them), which makes the timeline part of the re-check exact. A writer that never sets `play_valid_from`/`play_epoch` (both 0) behaves like one timeline from media time 0 on epoch 0 (only test stand-ins do this). The heartbeat play meters use the same window and re-check. `etheraudio shm tone` follows the same driver rules (it never zero-fills gaps).
 
-Recording (network → apps): an RTP packet with extended timestamp R is written into the rec ring at media time `R + rec_latency_frames` (default 5 ms = 240), each stream channel into the device input channels the routes give it (7.6). The driver reads input for device sample time T from media time T + origin. The engine keeps the "future" half of the rec ring clean: on every RX thread wake it zeroes all frames in `[rec_zeroed_until, M_now + ring_frames/2)` and advances `rec_zeroed_until` (release). Packets landing at or after `M_now + ring_frames/2` or before `M_now` are counted as late/early and dropped.
+Recording (network → apps): an RTP packet with extended timestamp R is written into the rec ring at media time `R + rec_latency_frames` (default 5 ms = 240), each stream channel into the device input channels the routes give it (7.6). The driver reads input for device sample time T from media time T + origin. The engine keeps the "future" half of the rec ring clean: on every RX thread wake it zeroes all frames in `[rec_zeroed_until, M_now + ring_frames/2)` and advances `rec_zeroed_until` (release). A packet whose first frame lands before `M_now` is *late*; one whose end lands after `M_now + rec_latency_frames + RX_EARLY_SLACK_FRAMES` (engine constant 480, 10 ms) is *early*; both are counted and dropped. (0.0.1 allowed early packets up to half the ring ahead. A sender on the same PTP clock is never ahead of `M_now`, so the tighter bound only rejects senders whose clock is wrong, which the route state reports (7.6), and it bounds how far ahead of `M_now` any input can hold audio, which bounds the released-input clearing in 7.6.)
 
 ### 3.2 Driver clock and HAL zero timestamps
 
@@ -227,15 +242,16 @@ The driver reports (values in frames at 48 kHz):
 | `kAudioDevicePropertyLatency` (both scopes) | 0 | `DeviceParameters::Latency = 0` |
 | `kAudioDevicePropertySafetyOffset` (both scopes) | `safety_offset_frames` = 48 | `Device::SetSafetyOffsetAsync` |
 | `kAudioStreamPropertyLatency`, input stream | `rec_latency_frames` (240 at 5 ms) | `Stream::SetLatencyAsync` on the input stream |
-| `kAudioStreamPropertyLatency`, output stream | `play_latency_frames` = 96 | `Stream::SetLatencyAsync` on the output stream |
+| `kAudioStreamPropertyLatency`, output stream | `play_latency_frames` (240 at the default 5 ms) | `Stream::SetLatencyAsync` on the output stream |
 
 Meaning, so the numbers are honest:
 
 - Input: a sound sampled by the remote sender at media time t (AES67 timestamps mark the sampling instant) appears in our input stream at device time t + rec_latency_frames − origin. The input stream latency is exactly the receive buffer. The safety offset of 48 frames (1 ms) is the engine handoff margin: the RX thread writes a packet when it processes it (it polls every 1 ms), so the HAL must not read input frames newer than 1 ms. Apps add latency + safety offset + their IO buffer, so with the default 5 ms buffer they compensate 6 ms plus their buffer.
-- Output: frames for device time T go out in the packet covering T once the media clock passes the packet end, that is up to one packet (48 frames) plus one TX wake (48 frames) after T, so 96 frames is the delay this Mac adds before the audio is on the wire. The far end plays the audio at its own configured latency after the RTP timestamp; that receiver setting cannot be known here and is not included (docs/ROUTING.md tells A/V operators to add the receiving device's latency).
-- libASPL 3.1.2 has one device latency and one safety offset for both directions, so per-direction values go into the stream latencies. The same 48-frame safety offset on output only makes the HAL write 1 ms earlier, which also gives the TX thread margin.
+- Output: the RTP timestamp of a frame is its device time (plus origin), and every AES67 receiver (Dante included) plays a frame at its timestamp plus the receiver's own latency setting. So the real delay from the app's output to the far end's speaker is the receiver's latency, nothing more: the time this Mac needs to put the frame on the wire (up to one packet plus one TX wake, `EA_TX_PATH_FRAMES` = 96 frames, 2 ms) is used up inside the receiver's budget, not added to it. The output stream latency is therefore the setting `playout_latency_ms` ("Delay at the receiving device", default 5 ms = EtherAudio's default receive buffer; 0..100 ms), which A/V operators set to the latency of the device that plays this Mac's audio. The 48-frame safety offset also applies to output (libASPL has one value for both scopes); there it only makes the HAL write 1 ms earlier, so apps that add it over-compensate output by 1 ms. docs/ROUTING.md states both facts.
+- Receive buffer minimum: a 1 ms packet [S, S+48) leaves the sender at S + 48 at the earliest (the sender cannot send a frame before it exists), plus up to 1 ms TX wake, network transit, and up to 1 ms until our RX thread polls. So a source with packet time p needs `rx_latency_ms ≥ p + 2` (3 ms for every EtherAudio send and every Dante AES67 flow); below that every packet is late and the input is silent. The config and API keep the range 0.25..100 ms (a future faster RX path and 125 µs sources can use smaller values), but the UI and the menu bar app offer 3, 5 (default), 10, 20 and 50 ms, show a warning under 3 ms, and a route whose packets are thrown away because the buffer is below its source's minimum shows "Out of time" with the message "Receive buffer too small for this source (needs at least N ms)" (7.6).
+- libASPL 3.1.2 has one device latency and one safety offset for both directions, so per-direction values go into the stream latencies.
 
-Updates: when `rx_latency_ms` changes the engine stores the new `rec_latency_frames`; the driver's connector thread notices within 500 ms and requests one configuration change (9.3). Core Audio stops IO, applies, restarts IO and notifies listeners of the changed properties: a dropout of well under a second. The UI states this next to the setting.
+Updates: when `rx_latency_ms` or `playout_latency_ms` changes the engine stores the new header value; the driver's connector thread notices within 500 ms and requests one configuration change (9.3). Core Audio stops IO, applies, restarts IO and notifies listeners of the changed properties: a dropout of well under a second. The UI states this next to the setting.
 
 ## 4. Mach IPC (macOS only)
 
@@ -286,10 +302,12 @@ RTP transmit:
 - UDP destination: the stream's saved address and port (default port 5004). Multicast default range 239.69.0.0/16. Multicast TTL 16 (`IP_MULTICAST_TTL`), `IP_MULTICAST_IF` = selected interface address, loopback on (so local monitoring and local routing work). DSCP AF41 → `IP_TOS = 0x88`.
 
 RTP receive:
-- Accept L24 and L16, 48 kHz, 1–8 ms or 125/250/333 µs packet times (frames = payload_len / (channels × bytes_per_sample)), up to 64 channels per stream.
+- Accept L24 and L16, 48 kHz, 1–8 ms or 125/250/333 µs packet times, up to 64 channels per stream. *New in 0.0.2:* a packet is accepted only if its payload is exactly `frames_per_packet × channels × bytes_per_sample` bytes, where `frames_per_packet` comes from the SDP (`a=framecount`, else `round(ptime × 48)`); anything else counts as `malformed`. (0.0.1 accepted any whole number of frames, so a 2-channel packet decoded with an 8-channel SDP became 12 frames of noise.)
+- SSRC lock (*new*): a subscription locks on the SSRC of the first accepted packet. A packet with another SSRC is dropped and counted as `foreign`, unless no packet with the locked SSRC was accepted for 200 ms; then the subscription re-locks on the new SSRC and resets its sequence tracker (a sender that restarted picks a new SSRC). Re-locking is counted (`relocks`).
+- Sender address filter (*new*): every subscription has an optional expected source address, checked in user space on every packet (`foreign` when it differs): the SDP's `a=source-filter` address if any; else, for a *stale* subscription (made from a stored SDP while the source is not announced, 7.6), the SDP `o=` address when it is a unicast, non-zero IPv4 address. Present (announced) subscriptions without a source-filter accept any sender, as in 0.0.1, because some devices announce an `o=` address that differs from the address they send from. The filter is kept in an atomic of the runtime (`RxRuntime::origin_filter`, 0 = none), not in `RxParams`, so a stale subscription that becomes present keeps its socket and counters and only drops the filter.
 - Extend the 32-bit timestamp to 64 bits as the value congruent mod 2^32 closest to `M_now`.
 - Join the multicast group on the selected interface (`IP_ADD_MEMBERSHIP`; `IP_ADD_SOURCE_MEMBERSHIP` when the SDP has a source-filter). Multicast streams bind `group:port`, unicast streams bind `0.0.0.0:port`, all with `SO_REUSEADDR` and `SO_REUSEPORT`, and packets are filtered by destination via `IP_PKTINFO` (Linux) / `IP_RECVDSTADDR` (macOS) when several groups share a port. (Unicast datagrams go to only one socket of a reuse group, so a multicast stream's socket must never be bound to the wildcard address.)
-- Counters per stream: packets, bytes, lost (sequence gaps), late, early, malformed.
+- Counters per stream: packets (accepted by the checks above), bytes, lost (sequence gaps), late, early, malformed, foreign, relocks, `written` (packets written into the rec ring), and the host times `last_rx_host_ns` (last accepted packet) and `last_written_host_ns` (last packet written into the rec ring, set only on `PacketOutcome::Written`).
 
 SDP generated for each transmit stream (CRLF line endings). The first block is byte-for-byte the 0.0.1 template; the EtherAudio lines (5.1) follow it:
 
@@ -323,42 +341,60 @@ The announced grandmaster follows the PTP role: the followed grandmaster while f
 
 SDP parser accepts the above plus common Dante/RAVENNA variants: session-level or media-level `c=`, `a=rtpmap` L16/L24, `a=ptime` float, `a=framecount`, `a=ts-refclk`, `a=mediaclk` with offset, `a=source-filter`, `i=`, extra unknown attributes ignored, LF or CRLF. Each `m=` section is evaluated on its own (session-level `c=` and attributes as defaults); the first `m=audio` section with an L16/L24 payload type is used, whatever sections come before it.
 
+`SdpStream` fields the 0.0.2 receive path relies on (existing ones keep their names; A adds only what is missing):
+
+- `frames_per_packet()` (existing method): `framecount` if present, else `round(ptime_ms × 48)`; the receive checks above use it (stored in `RxParams`).
+- `ts_refclk_gm: Option<[u8; 8]>` and `ts_refclk_domain: Option<u8>` (existing): the grandmaster of `a=ts-refclk:ptp=IEEE1588-2008:{id}[:{domain}]`; None for other forms (`localmac=`, `ptp=traceable`, missing). The API shows it with `format_gm_identity` (uppercase `XX-XX-…`).
+- `origin_username`, `origin_session`, `origin_ip` (existing) and `session_identity()` (existing): the `o=` identity used for keys, matching and re-keying (7.4).
+- `info: Option<String>` (existing, `i=`, media level preferred).
+- *New* `pub channel_labels: Vec<String>`: parsed from `info` when it has the Dante form `{n} channel: {name}` or `{n} channels: {name}, {name}, ...` where n equals the stream's channel count and exactly n comma-separated names follow (each trimmed, empty allowed, cut to 32 characters, control characters removed). Any other `i=` text gives an empty list. Example (Dante style, to be confirmed with a capture on the Mac, 13.9): `i=2 channels: TxChan 0, TxChan 1`.
+
 ### 5.1 EtherAudio SDP metadata
 
 Media-level attributes appended after the last standard line of the generated SDP, in this order. Unknown `a=` attributes are ignored by RFC 4566 conforming receivers (section 5.13 of the RFC), so Dante and other AES67 gear see a plain AES67 stream; the Mac test confirms Dante Controller still lists and subscribes to the streams (13.9).
 
 ```
-a=x-etheraudio-node:{node_id} {host}
-a=x-etheraudio-group:{send_id} {part}/{parts} {first} {total}
+a=x-etheraudio-node:{node_id} {network_name}
+a=x-etheraudio-group:{send_id} {part} {first}
 a=x-etheraudio-group-name:{send_name}
 a=x-etheraudio-labels:{label_1}|{label_2}|...|{label_n}
 a=x-etheraudio-unused:{i},{j},...
 ```
 
-- `node_id`: the sender's `node_id` (16 lowercase hex digits, 7.1). `host`: the sender's short hostname, control characters replaced by spaces, trimmed, at most 64 characters, may contain spaces (rest of line).
-- `send_id`: the send's id (charset `A-Z a-z 0-9 - _ .`). `part`/`parts`: this stream's 1-based part number and the send's part count. `first`: the send position (1-based slot index) of this stream's channel 1 = (part − 1) × channels_per_stream + 1. `total`: the send's slot count (1..256).
+Every value depends only on this part, the send's name and the Mac's network name. In particular no line contains the send's part count or total channel count, so adding or removing channels at the end of a send leaves the SDP text, `session_version` and SAP message hash of every untouched part byte-identical (tested, 13.3). What re-announces which part:
+
+| Change | Parts re-announced |
+| --- | --- |
+| add outputs (appended) | the last part if it grows, plus new parts |
+| remove outputs | the parts that held them (their place becomes silent: `unused` changes) |
+| fill an empty place (7.3) | that part |
+| rename an output (`channel_names.outputs`) | the parts that carry that output (labels change) |
+| rename the send | every part (computed part names `s=` and `group-name` change) |
+| change the Mac's network name (`device_name`) | every part of every send |
+| change channels per stream, Tidy up | every part (boundaries move; the UI warns) |
+
+- `node_id`: the sender's `node_id` (16 lowercase hex digits, 7.1). `network_name`: the sender's `device_name` (7.1, "Name of this Mac on the network"), control characters replaced by spaces, trimmed, at most 64 characters, may contain spaces (rest of line).
+- `send_id`: the send's id (charset `A-Z a-z 0-9 - _ .`). `part`: this stream's 1-based part number. `first`: the send position (1-based place index) of this stream's channel 1 = (part − 1) × channels_per_stream + 1.
 - `send_name`: the send's name, rest of line, control characters replaced by spaces.
-- `labels`: exactly n = this stream's channel count entries; entry i is the output channel name (7.1 `channel_names.outputs`) of the device output in that slot, or empty for an empty slot or an unnamed output. Each entry is at most 32 characters and is percent-encoded: `%` (0x25), `|` (0x7C), every byte below 0x20 and 0x7F become `%XX` (uppercase hex); other UTF-8 is literal. The line is omitted when every entry is empty.
-- `unused`: comma-separated, ascending 1-based stream channel indexes whose slot is empty (sent silent). Omitted when there is none.
+- `labels`: exactly n = this stream's channel count entries; entry i is the output channel name (7.1 `channel_names.outputs`) of the device output in that place, or empty for an empty place or an unnamed output. Each entry is at most 32 characters and is percent-encoded: `%` (0x25), `|` (0x7C), every byte below 0x20 and 0x7F become `%XX` (uppercase hex); other UTF-8 is literal. The line is omitted when every entry is empty.
+- `unused`: comma-separated, ascending 1-based stream channel indexes whose place is empty (sent silent). Omitted when there is none.
 
 Parsing (`ea_core::sdp`): these attributes are read at media level, falling back to session level. `SdpStream` gains `pub ea: Option<EaMeta>`:
 
 ```rust
 pub struct EaMeta {
     pub node_id: String,        // 16 lowercase hex
-    pub host: String,
+    pub host: String,           // the sender's network name
     pub send_id: String,
-    pub part: u16,              // 1..=parts
-    pub parts: u16,             // 1..=256
-    pub first: u16,             // 1-based send position of stream channel 1
-    pub total: u16,             // 1..=256
+    pub part: u16,              // 1..=256
+    pub first: u16,             // 1-based send position of stream channel 1, 1..=256
     pub send_name: String,
     pub labels: Vec<String>,    // empty, or exactly `channels` entries (decoded)
     pub unused: Vec<u16>,       // 1-based stream channel indexes, ascending
 }
 ```
 
-`ea` is Some only if `x-etheraudio-node` and `x-etheraudio-group` are both present and valid: node id 16 lowercase hex; send id valid; 1 ≤ part ≤ parts ≤ 256; first ≥ 1; first + channels − 1 ≤ total ≤ 256. A group-name line missing → `send_name` = send id. A labels line with a different entry count or a bad escape → `labels` empty. An unused line with an index outside 1..channels → `unused` empty. Malformed EtherAudio lines never make the SDP itself fail to parse. `generate()` writes the lines from `ea` when it is Some. Names and labels are cleaned again when shown (`name_from_sdp` rules).
+`ea` is Some only if `x-etheraudio-node` and `x-etheraudio-group` are both present and valid: node id 16 lowercase hex; send id valid; 1 ≤ part ≤ 256; 1 ≤ first and first + channels − 1 ≤ 256. A group-name line missing → `send_name` = send id. A labels line with a different entry count or a bad escape → `labels` empty. An unused line with an index outside 1..channels → `unused` empty. Malformed EtherAudio lines never make the SDP itself fail to parse. `generate()` writes the lines from `ea` when it is Some. Names and labels are cleaned again when shown (`name_from_sdp` rules). Receivers derive a send's channel count from the parts they know (7.4); no released version used another format, so there is no compatibility path.
 
 ### 5.2 SAP
 
@@ -368,7 +404,8 @@ SAP (RFC 2974), unchanged rules:
 - Listen on the same group/port; keep a table of discovered streams keyed by (origin ip, msg id hash); when an announcement arrives whose SDP `o=` username, session id and origin address match an existing entry, it replaces that entry (a new session_version changes the hash, so the old entry must not linger); expire entries after 120 s without an announcement; delete on deletion message. A deletion whose payload has a usable `o=` line (a full SDP or the `o=` line alone) removes only the entry with the same `o=` identity, and only if the deletion's session_version is ≥ the entry's (deleting an older version never removes its replacement). The 16-bit msg id hash is not unique (some senders reuse one value, or 0, for all their sessions), so only a deletion without a usable `o=` line removes by (SAP origin, msg id hash), and never for hash 0. Our own announcements are listed too, flagged `local: true`; received packets never replace or remove those entries (only our announcer does).
 - Discovered ids are `{origin_ip}-{sess-id}` for `o=- <digits>`, else `{origin_ip}-h{16 hex digits}` (hash of username and session id), so every `o=` identity gets its own URL-safe id.
 - Flood limits: at most 512 remote entries (new sessions beyond that are dropped and counted until entries expire), SDPs up to 4096 bytes, and at most 64 datagrams read per loop iteration so our announcements, expiry and shutdown are never starved.
-- New: every change of the discovery table (insert, replace, expire, delete) sets `Engine::routing_dirty` (7.6).
+- New: every change of the discovery table (insert, replace, expire, delete) sets `Engine::routing_dirty` (7.6). Each entry records `last_announce_unix_ms` (wall clock of the last announcement).
+- New: a remote announcement whose `x-etheraudio-node` carries our own `node_id` means a cloned disk (Migration Assistant, disk image). The engine sets `status.node_id_conflict = { "other_ip": "…", "other_name": "…" }` (cleared 120 s after the last such announcement) and logs it once per hour; it never changes its node id by itself (receivers have routes to it). The fix is `etheraudio node-id reset` (8) or the Settings button on one of the two Macs (7.8 `POST /api/v1/node-id/regenerate`).
 
 ## 6. PTP (ea_core::ptp)
 
@@ -404,25 +441,28 @@ Real-time rules (tx, rx): no allocation, no locks, no logging, no syscalls other
 
 ### 7.1 Config file, version 2
 
-JSON, created with defaults if missing, written atomically via temp file + rename (fsync). Example (a migrated 0.0.1 file plus a 32-channel send and some routes):
+JSON, created with defaults if missing, written atomically via temp file + rename (fsync). Example (a migrated 0.0.1 file plus a 20-channel send, some routes and a preset):
 
 ```json
 {
   "version": 2,
   "node_id": "3f9c2a1b7d4e6f80",
-  "device_name": "EtherAudio",
+  "device_name": "foh-mac",
   "channels": { "outputs": 64, "inputs": 64 },
   "interface": "",
   "rx_latency_ms": 5.0,
+  "playout_latency_ms": 5.0,
   "ptp": { "mode": "auto", "domain": 0, "priority1": 250, "priority2": 250 },
   "api": { "bind": "127.0.0.1:47800" },
+  "routing_locked": false,
+  "next_send_seq": 3,
   "channel_names": {
     "outputs": { "1": "Kick", "2": "Snare" },
     "inputs": { "17": "Stage L", "18": "Stage R" }
   },
   "sends": [
     {
-      "id": "tx-1", "name": "foh-mac 1-8", "enabled": true,
+      "id": "tx-1", "name": "foh-mac", "enabled": true,
       "channels_per_stream": 8, "port": 5004,
       "slots": [1, 2, 3, 4, 5, 6, 7, 8],
       "streams": [
@@ -440,23 +480,31 @@ JSON, created with defaults if missing, written atomically via temp file + renam
       ]
     }
   ],
+  "retired_streams": [
+    { "id": "send-1.1", "dest": "239.69.20.5", "port": 5004, "retired_unix_ms": 1765500000000 }
+  ],
   "sources": [
     {
       "key": "ea-9b0e4d2c1a7f3e65-send-1", "kind": "etheraudio",
       "name": "Band", "label": null, "host": "stage-mac",
       "node_id": "9b0e4d2c1a7f3e65", "send_id": "send-1",
       "origin_ip": "192.168.1.31", "session": null,
-      "channels": 16, "labels": ["Kick", "Snare"], "unused": [],
-      "manual": false,
+      "channels": 16, "labels": ["Kick", "Snare"], "channel_labels": { "16": "Click" },
+      "unused": [], "manual": false, "last_seen_unix_ms": 1765500000000,
       "streams": [
         { "part": 1, "sdp": "v=0\r\n..." },
         { "part": 2, "sdp": "v=0\r\n..." }
       ]
     }
   ],
+  "host_labels": { "ip-192.168.1.40": "Yamaha CL5 (FOH)" },
   "routes": [
     { "input": 1, "source": "ea-9b0e4d2c1a7f3e65-send-1", "channel": 1 },
     { "input": 2, "source": "ea-9b0e4d2c1a7f3e65-send-1", "channel": 2 }
+  ],
+  "presets": [
+    { "name": "Sunday", "saved_unix_ms": 1765500000000,
+      "routes": [ { "input": 1, "source": "ea-9b0e4d2c1a7f3e65-send-1", "channel": 1 } ] }
   ]
 }
 ```
@@ -466,38 +514,44 @@ Fields (missing fields take defaults; unknown fields are rejected by `PUT /api/v
 | Field | Type | Default | Rules |
 | --- | --- | --- | --- |
 | `version` | int | 2 | 2. A file or PUT body with `version` 1 (or no `version` and a `tx_streams`/`rx_streams` key) is migrated (7.2) |
-| `node_id` | string | random | 16 lowercase hex digits from the OS RNG, generated when missing or invalid at load and then saved; never changes afterwards. `PUT /api/v1/config` may not change it (400) |
-| `device_name` | string | `EtherAudio` | 1..64 characters (informational; the Core Audio device name stays `EtherAudio`) |
+| `node_id` | string | random | 16 lowercase hex digits from the OS RNG, generated when missing or invalid at load and then saved. Changes only through `POST /api/v1/node-id/regenerate` (7.8); `PUT /api/v1/config` may not change it (400) |
+| `device_name` | string | short hostname | "Name of this Mac on the network": 1..64 characters, one line, trimmed. Announced in `x-etheraudio-node` (5.1), shown as this Mac's device label on other Macs, used as the default name of the first send. The Core Audio device name stays `EtherAudio`. Default: the short hostname (`gethostname` up to the first `.`, cleaned), else `EtherAudio` |
 | `channels.outputs`, `channels.inputs` | int | 64, 64 | 1..256 each |
 | `interface` | string | `""` | as 0.0.1 |
-| `rx_latency_ms` | number | 5.0 | 0.25..100; `rec_latency_frames = max(1, round(ms × 48))` (12..4800) |
+| `rx_latency_ms` | number | 5.0 | 0.25..100; `rec_latency_frames = max(12, round(ms × 48))`. Values below 3 are accepted with a warning (3.4) |
+| `playout_latency_ms` | number | 5.0 | 0..100; `play_latency_frames = round(ms × 48)` (3.4) |
 | `ptp`, `api` | object | | as 0.0.1 |
+| `routing_locked` | bool | false | 7.8 lock |
+| `next_send_seq` | int | 1 | ≥ 1. Source of new send ids (7.3); only ever increases |
 | `channel_names.outputs`, `channel_names.inputs` | object | `{}` | keys decimal channel numbers `"1"`.. up to the count, no leading zeros; values 1..32 characters, one line, no control characters, trimmed. Empty strings are removed on save |
 | `sends` | array | see initial | ≤ 64 sends, ≤ 256 streams in total across all sends; 7.3 |
+| `retired_streams` | array | `[]` | ≤ 64 entries `{ id, dest, port, retired_unix_ms }`, oldest first; 7.3 |
 | `sources` | array | `[]` | remembered sources, ≤ 512; 7.4 |
+| `host_labels` | object | `{}` | ≤ 512 entries, key = `host_key` (7.4), value 1..64 characters, one line |
 | `routes` | array | `[]` | ≤ `channels.inputs` entries; 7.5 |
+| `presets` | array | `[]` | ≤ 32 presets `{ name, saved_unix_ms, routes }`; name 1..64 characters, one line, unique case-insensitively; `routes` as `routes` (input bounds checked when applied, not when stored); 7.5 |
 
 Send object:
 
 | Field | Type | Rules |
 | --- | --- | --- |
-| `id` | string | 1..64 of `A-Z a-z 0-9 - _ .`, unique among sends (send ids and stream ids are separate namespaces: a migrated send `tx-1` keeps a stream `tx-1`) |
-| `name` | string | 1..100 characters, one line, not blank (files with a blank name from migration are fixed by migration) |
+| `id` | string | 1..64 of `A-Z a-z 0-9 - _ .`, unique among sends (send ids and stream ids are separate namespaces: a migrated send `tx-1` keeps a stream `tx-1`). New sends get `send-{next_send_seq}` (7.3); an id is never reused |
+| `name` | string | 1..100 characters, one line, not blank, unique among this Mac's sends (case-insensitive, after trimming), so no two parts ever announce the same `s=` |
 | `enabled` | bool | default true |
 | `channels_per_stream` | int | 1..8, default 8 |
 | `port` | int | default port for streams created later, 1..65535, not 319/320/9875, default 5004 |
-| `slots` | array of int or null | length 1..256; ints are device outputs 1..`channels.outputs`, no duplicates within the send; the last entry is not null; at least one int |
+| `slots` | array of int or null | the send's places: length 1..256; ints are device outputs 1..`channels.outputs`, no duplicates within the send; the last entry is not null; at least one int |
 | `streams` | array | exactly ceil(len(slots) / channels_per_stream) entries, `part` = 1, 2, … in order |
-| `streams[].id` | string | stream id, same charset, unique among the streams of all sends; session id = `session_id_for(id)` |
+| `streams[].id` | string | stream id, same charset, unique among the streams of all sends and the `retired_streams` ids; session id = `session_id_for(id)` |
 | `streams[].name` | string or null | null = computed name (7.3); else 1..128 characters, one line |
 | `streams[].dest` | string | IPv4; `""` only until the automatic address is assigned (SPEC 0.0.1 dest rule below) |
 | `streams[].port` | int | 1..65535, not 319/320/9875 |
 
 No two streams (of any sends) may use the same (dest, port). Stream addresses follow the 0.0.1 rules for unicast/multicast and reserved groups.
 
-`dest` empty at creation = auto `239.69.{ip_octet4}.{n}`, where n is the lowest value 1..254 not used by another send stream's resolved destination and, when the address is saved, not announced (SAP, any port) as the destination of a discovered stream of another sender (if only such groups are left, the lowest of them is used). The engine resolves it once, when the stream is created (or when the config is first loaded), and saves the concrete address in the config, so deleting other streams never moves a stream's address. Dante receivers subscribe by address, so it must stay stable. Exception: while the engine runs on an automatically chosen interface that is only a fallback (loopback, or any interface used because the configured one was not usable), empty destinations are resolved in memory and not saved. Whether that is the case is decided on every config change from the configured name in effect for the new config, so pinning the interface in use or clearing the setting while running on a non-loopback interface ends the exception, and that same change saves the destinations: the addresses the streams use at that moment, not re-resolved (a stream that already sits on an announced group keeps its address and the status warns about it); only streams added in the same change skip announced groups. Hosts whose addresses share the last octet (common on link-local 169.254/16 networks) can still end up on one group (the SAP table is empty right after start, and announcements arrive every 30 s): the status reports `warning` on an enabled send stream while a discovered stream of another sender announces the same dest and port. The engine never moves a saved address by itself (receivers are subscribed to it); the user sets another `dest`. More than 254 automatic streams on one host is a 400 ("no free automatic multicast address; set an address").
+`dest` empty at creation = auto `239.69.{ip_octet4}.{n}`, where n is the lowest value 1..254 not used by another send stream's resolved destination, not the `dest` of a `retired_streams` entry (a stream re-created with the id of a retired entry takes that entry's dest and port back instead, if no other stream uses them, and the entry is removed), and, when the address is saved, not announced (SAP, any port) as the destination of a discovered stream of another sender (if only such groups are left, the lowest of them is used). The engine resolves it once, when the stream is created (or when the config is first loaded), and saves the concrete address in the config, so deleting other streams never moves a stream's address. Dante receivers subscribe by address, so it must stay stable. Exception: while the engine runs on an automatically chosen interface that is only a fallback (loopback, or any interface used because the configured one was not usable), empty destinations are resolved in memory and not saved. Whether that is the case is decided on every config change from the configured name in effect for the new config, so pinning the interface in use or clearing the setting while running on a non-loopback interface ends the exception, and that same change saves the destinations: the addresses the streams use at that moment, not re-resolved (a stream that already sits on an announced group keeps its address and the status warns about it); only streams added in the same change skip announced groups. Hosts whose addresses share the last octet (common on link-local 169.254/16 networks) can still end up on one group (the SAP table is empty right after start, and announcements arrive every 30 s): the status reports `warning` on an enabled send stream while a discovered stream of another sender announces the same dest and port. The engine never moves a saved address by itself (receivers are subscribed to it); the user sets another `dest`. More than 254 automatic streams on one host is a 400 ("no free automatic multicast address; set an address").
 
-Initial config (no file): defaults, a fresh `node_id`, and one send `{ "id": "send-1", "name": "{hostname}", "slots": [1..8], "streams": [{ "part": 1, "id": "send-1.1", "name": null, "dest": "", "port": 5004 }] }`, announced as `{hostname} 1-8` like 0.0.1.
+Initial config (no file): defaults, a fresh `node_id`, `next_send_seq` 2, and one send `{ "id": "send-1", "name": "{device_name}", "slots": [1..8], "streams": [{ "part": 1, "id": "send-1.1", "name": null, "dest": "", "port": 5004 }] }`, announced as `{device_name} 1-8` like 0.0.1.
 
 `interface` empty = first non-loopback, up, IPv4 interface, ranked: wired-style names (en*/eth*/enp*) with multicast that are not wireless, then wireless ones with such names, then any with multicast, then any. Wireless is taken from the OS interface type, not the name, because on macOS Wi-Fi is `en0` like Ethernet: macOS SystemConfiguration (`SCNetworkInterfaceCopyAll`, type `kSCNetworkInterfaceTypeIEEE80211`), Linux `/sys/class/net/<name>/wireless` or `phy80211`. At start the engine waits up to 30 s for such an interface (launchd starts it before DHCP is done) and only then falls back to loopback, with a warning in the status (`interface_error`). A configured interface (config or `--interface`) is waited for the same way: up to 30 s for it to exist with IPv4 (a link-local-only Dante NIC self-assigns 169.254.x only after the DHCP timeout, often after Wi-Fi has an address), and only then the engine falls back to automatic selection (and, if nothing else is usable either, to loopback), with a warning in the status. While running, the engine checks the interface every 3 s and exits with status 1 (launchd restarts it) when the selected interface vanished or its IPv4 address changed, or, unless the configured name names the selected interface, when a better interface appeared (a real one while on loopback, a wired non-wireless one while on a wireless or non-wired one, or the configured one). The configured interface is read from the current config on every check (unless `--interface` overrides it), so changing `interface` through the API or `etheraudio interface set|auto` restarts the engine when the new setting names another available interface or, when it is cleared to automatic, automatic selection would now pick another interface than the one in use (the "better only" rule above applies only to changes of the network, not of the setting), and setting it to the interface in use pins that interface, however it was chosen at start. `interface_error` is computed on each status request from the configured name in effect now, so clearing or correcting the setting clears a stale warning without a restart.
 
@@ -505,37 +559,47 @@ An existing config file that cannot be parsed or validated (after migration) is 
 
 ### 7.2 Migration from 0.0.1
 
-`migrate::v1_to_v2(v1: &serde_json::Value, hostname: &str) -> Result<(Config, Vec<String> /* notes for the log */), ConfigError>`, used when loading a file and for `PUT /api/v1/config` bodies with version 1. Rules:
+`migrate::v1_to_v2(v1: &serde_json::Value, hostname: &str) -> Result<(Config, Vec<String> /* notes for the log */), ConfigError>`, used when loading a file and for `PUT /api/v1/config` bodies with version 1. `hostname` is the short hostname. Rules:
 
-1. Copy `device_name`, `interface`, `rx_latency_ms`, `ptp`, `api`. `channels` = 64 x 64. Generate `node_id`.
-2. Each `tx_streams[i]` T becomes a send with `id` = T.id, `enabled` = T.enabled, `channels_per_stream` = 8, `port` = T.port, `slots` = [T.first_channel ..= T.first_channel + T.channels − 1], and one stream `{ part: 1, id: T.id, name: N, dest: T.dest, port: T.port }`, where N = T.name if not blank, else `{hostname} {first}-{last}` (the name 0.0.1 announced). The send `name` = N cut to 100 characters. Keeping the stream id keeps the SDP session id; keeping the explicit name keeps the announced `s=`; keeping dest and port keeps the address. Dante subscriptions to 0.0.1 streams therefore survive the upgrade (the SDP gains the 5.1 lines and a new session_version).
-3. Each `rx_streams[i]` S (enabled or not) whose SDP passes `parse_rx_sdp` becomes a remembered source (7.4) with `manual: true`, `label` = S.name if it differs from the cleaned SDP name else null, `streams: [{ part: 1, sdp: S.sdp }]`, key per 7.4 (an EtherAudio SDP gets its `ea-` key; 0.0.1 SDPs have no metadata and get an `aes67-` key). Two rx streams with the same key merge into one source.
-4. For each enabled S, in list order, routes `{ input: S.first_channel + i, source: key, channel: i + 1 }` for i in 0..channels. A later stream that covers an input already routed replaces that route and adds a note ("input 12 was used by two receive streams; the later one wins").
-5. Unparsable rx SDPs are dropped with a note. The result is validated; on failure the whole file goes the `.bad-` way.
-6. Before writing the migrated file, the original is copied to `config.json.v1-backup` (or `config.json.v1-backup-<unix seconds>` if that exists). The notes are logged at info level.
+1. Copy `interface`, `rx_latency_ms`, `ptp`, `api`. `device_name` = the v1 value unless it is blank or `EtherAudio` (the 0.0.1 default), else `hostname`. `channels` = 64 x 64. `playout_latency_ms` = 5. Generate `node_id`.
+2. Each `tx_streams[i]` T becomes a send with `id` = T.id, `enabled` = T.enabled, `channels_per_stream` = 8, `port` = T.port, `slots` = [T.first_channel ..= T.first_channel + T.channels − 1], and one stream `{ part: 1, id: T.id, name: N, dest: T.dest, port: T.port }`, where N = T.name if not blank, else `{hostname} {first}-{last}` (the name 0.0.1 announced). Keeping the stream id keeps the SDP session id; keeping the explicit name N keeps the announced `s=`; keeping dest and port keeps the address. Dante subscriptions to 0.0.1 streams therefore survive the upgrade (the SDP gains the 5.1 lines and a new session_version).
+   The send `name` is N with one trailing ` {a}-{b}` (space, number, hyphen, number) removed, then trimmed and cut to 100 characters; if that leaves nothing, `hostname`. If the name is already used by an earlier migrated send, ` 2`, ` 3`, … is appended (send names are unique). So the default 0.0.1 stream "foh-mac 1-8" becomes send "foh-mac" whose part 1 keeps the explicit name "foh-mac 1-8", and adding outputs 9-16 later creates part 2 named "foh-mac 9-16".
+3. `next_send_seq` = 1 + the largest n of any migrated send id of the form `send-{n}`, at least 1.
+4. Each `rx_streams[i]` S (enabled or not) whose SDP passes `parse_rx_sdp` becomes a route source:
+   a. *This Mac's own loop:* if the SDP's `o=` session id equals `session_id_for(T.id)` of a migrated tx stream T, and the SDP's destination address and port equal T.dest and T.port, the source is the local send: key `ea-{node_id}-{T.id}`, stream channel c = send position c. No remembered source is created (local sends need none, 7.5). This is the owner's verified 0.0.1 loop test (TX outputs 1-8 to RX inputs 9-16): after migration it is a route from "This Mac / foh-mac" and it follows later edits of that send.
+   b. otherwise a remembered source (7.4) with `manual: true`, `label` = S.name if it differs from the cleaned SDP name else null, `streams: [{ part: 1, sdp: S.sdp }]`, key per 7.4 (an EtherAudio SDP gets its `ea-` key; 0.0.1 SDPs have no metadata and get an `aes67-` key). Two rx streams with the same key merge into one source. When the sending Mac upgrades too, the re-key rule of 7.4 turns such an `aes67-` source into the sender's `ea-` source and keeps the routes.
+5. For each enabled S, in list order, routes `{ input: S.first_channel + i, source: key, channel: i + 1 }` for i in 0..channels. A later stream that covers an input already routed replaces that route and adds a note ("input 12 was used by two receive streams; the later one wins").
+6. Unparsable rx SDPs are dropped with a note. The result is validated; on failure the whole file goes the `.bad-` way.
+7. Before writing the migrated file, the original is copied to `config.json.v1-backup` (or `config.json.v1-backup-<unix seconds>` if that exists). The notes are logged at info level.
 
-### 7.3 Sends: slots, streams and packing (`sends.rs`, pure)
+### 7.3 Sends: places, streams and packing (`sends.rs`, pure)
 
-A send S has `slots[0..n)` (each a device output or empty) and `cps = channels_per_stream`. It is announced as `parts = ceil(n / cps)` streams. Stream (part) k, 1-based, carries slots `[(k−1)·cps, min(k·cps, n))`; its channel count is that length (every part but the last has exactly cps channels); stream channel i (1-based) is slot (k−1)·cps + i − 1; an empty slot is sent as silence. The *send position* of a slot is its 1-based index; receivers address send channels by position.
+A send S has `slots[0..n)`, its *places* (each a device output or empty), and `cps = channels_per_stream`. It is announced as `parts = ceil(n / cps)` streams. Stream (part) k, 1-based, carries places `[(k−1)·cps, min(k·cps, n))`; its channel count is that length (every part but the last has exactly cps channels); stream channel i (1-based) is place (k−1)·cps + i; an empty place is sent as silence. The *send position* of a place is its 1-based index; receivers address send channels by position.
 
-Part name: `streams[k].name` if set, else `"{send name} {a}-{b}"` with a = (k−1)·cps + 1 and b = k·cps (the full capacity, so the last part keeps its name while it fills up: "Stage Mix 17-24" even when it carries 4 channels). Names are cut to 128 characters.
+Part name: `streams[k].name` if set, else `"{send name} {a}-{b}"` with a = (k−1)·cps + 1 and b = k·cps (the full capacity, so the last part keeps its name while it fills up: "Stage Mix 17-24" even when it carries 4 channels). The numbers count places in the send, not output numbers; for a send created from outputs 1-32 they are the same, and the Send tab shows the outputs each part carries next to its name (12.3, docs/ROUTING.md). Names are cut to 128 characters.
+
+Send ids: `create` takes no id. The new send gets `send-{next_send_seq}`; if that id is taken (migrated ids), the counter is increased until it is free; then `next_send_seq` = n + 1 and is saved with the send. Ids are never reused, so part ids `{send id}.{k}`, session ids and SAP identities of a deleted send never come back for another send.
 
 Operations (each followed by *reconcile*):
 
-- `create(name, outputs)`: outputs deduplicated keeping the first occurrence, in the given order; slots = outputs.
-- `add(outputs)`: for each output not already in the send, in the given order: put it in the lowest-index empty slot if there is one, else append it.
-- `remove(outputs)`: every slot holding one of them becomes empty; then trailing empty slots are removed. If no output is left the operation fails (400, "A send needs at least one channel. Delete the send instead.").
+- `create(name, outputs)`: outputs deduplicated keeping the first occurrence, in the given order; slots = outputs. `name` must be unique among this Mac's sends (400 "There is already a send called Stage Mix.").
+- `add(outputs)`: every output not already in the send is appended, in the given order. Empty places stay empty. (The first 0.0.2 draft filled the lowest empty place first; that silently put a new signal on a far-end channel that was deliberately left silent, so it is not done.)
+- `place(position, output)`: puts `output` into the empty place `position` (1-based). Fails with 400 if the place is not empty ("Place 5 of Stage Mix already carries output 12."), does not exist, or the output is already in the send. This is the only way an empty place gets content; the UI asks first ("Put Output 40 in empty place 5? Devices receiving Stage Mix 1-8 channel 5 will hear it.").
+- `remove(outputs)`: every place holding one of them becomes empty; then trailing empty places are removed. If no output is left the operation fails (400, "A send needs at least one channel. Delete the send instead.").
 - `set_slots(slots)`: replaces the list (validated as 7.1); used by the API for exact layouts and reordering.
-- `set_channels_per_stream(cps)`: slots unchanged; part boundaries move (receivers of parts after the first may need re-routing; the UI warns).
-- `compact()`: slots = the non-empty slots in order (the UI calls this "Tidy up" and warns that receivers may need re-routing).
+- `set_channels_per_stream(cps)`: places unchanged; part boundaries move (receivers of parts after the first may need re-routing; the UI warns).
+- `compact()`: places = the non-empty places in order (the UI calls this "Tidy up" and warns that receivers may need re-routing).
+- `rename(name)`: unique as in `create`. Re-announces every part (5.1).
 
-Reconcile: needed = ceil(n / cps). Parts 1..min(old, needed) keep their id, name, dest and port. Missing parts are created with id `"{send id}.{k}"` (if another stream has it, `"{send id}.{k}-{m}"` with the smallest free m ≥ 2), name null, dest `""` (resolved by the dest rule on apply), port = the send's `port`. Parts above `needed` are removed (their SAP deletion is sent).
+Reconcile: needed = ceil(n / cps). Parts 1..min(old, needed) keep their id, name, dest and port. Missing parts are created with id `"{send id}.{k}"` (if another stream or a retired entry other than its own has it, `"{send id}.{k}-{m}"` with the smallest free m ≥ 2), name null, dest `""` (resolved by the dest rule on apply, which gives a re-created part its retired address back), port = the send's `port`. Parts above `needed` are removed: their SAP deletion is sent and `{ id, dest, port, retired_unix_ms }` is appended to `retired_streams` (the oldest entries beyond 64 are dropped). Deleting a send retires all its parts the same way, and removes the routes of this Mac that use the send as a local source (the delete response and the UI confirmation give their number).
 
-Stability guarantees (tested, 13.3): an `add` never changes the output carried by any existing slot, never changes the id, dest, port or name of an existing part, and only changes the channel count of the last part (when it appends into it) or adds parts. A `remove` never changes the output carried by any remaining slot; it only shrinks or removes trailing parts.
+Stability guarantees (tested, 13.3): an `add` never changes the content (output or empty) of any existing place, never changes the id, dest, port or name of an existing part, never changes the SDP text of a part other than the last existing one (and only when it grows), and only adds parts. A `remove` never changes the output carried by any remaining place; it only changes the parts that held the removed outputs and shrinks or removes trailing parts. A `place` changes exactly one part.
 
-Channel list text (API, CLI, UI): items separated by commas, each `N` or `A-B` (A ≤ B), spaces ignored, 1-based, at most 256 resulting channels, each within 1..count; duplicates keep the first occurrence. Errors: "'{item}' is not a channel number or range", "channel {n} is outside 1..{count}". `format_channel_list(slots)` prints the non-empty slots' outputs in slot order with ascending runs merged ("1-8, 10, 12-16").
+Channel list text (API, CLI, UI): items separated by commas, each `N` or `A-B` (A ≤ B), spaces ignored, 1-based, at most 256 resulting channels, each within 1..count; duplicates keep the first occurrence. Errors: "'{item}' is not a channel number or range", "channel {n} is outside 1..{count}". `format_channel_list(slots)` prints the non-empty places' outputs in place order with ascending runs merged ("1-8, 10, 12-16").
 
-Bandwidth estimate shown by the UI and API: per stream (54 + 144 × channels) bytes × 1000 packets/s × 8 bit (Ethernet + IP + UDP + RTP headers plus 48 frames × 3 bytes per channel); 8 channels ≈ 9.6 Mbit/s.
+Bandwidth: per stream (54 + 144 × channels) bytes × 1000 packets/s × 8 bit (Ethernet + IP + UDP + RTP headers plus 48 frames × 3 bytes per channel); 8 channels ≈ 9.6 Mbit/s, so 256 channels ≈ 310 Mbit/s. `bandwidth_mbps` is reported per stream, per send and in total (enabled sends only), rounded to 0.1.
+
+Guard rails (API 7.8, UI 12.3, CLI 8): a `POST /api/v1/sends` or `PATCH /api/v1/sends/{id}` that increases the total transmit bandwidth is answered with 409 and `"confirm": "bandwidth"` when the new total exceeds 100 Mbit/s, or with `"confirm": "wireless"` when the selected interface is wireless (7.1 detection) and the changed send would carry more than 16 channels, unless the request carries `"confirm": true`. The message explains the risk in plain words ("This sends about 155 Mbit/s of audio. Without IGMP snooping on the network switches, this reaches every device on the network. Continue?" / "This Mac is on Wi-Fi. Sending more than 16 channels over Wi-Fi will drop out and can disturb the whole wireless network."). Loopback is not gated (nothing leaves the Mac). `PUT /api/v1/config` (expert restore path) is not gated.
 
 Real-time table entry:
 
@@ -555,8 +619,8 @@ pub struct TxEntry {
 A *source* is something the matrix shows as one block of channels: an EtherAudio send (any number of channels, spread over its parts) or one plain AES67 stream (Dante flow, other gear; 1..64 channels). Source channel c is the send position c (EtherAudio) or stream channel c (AES67).
 
 Keys (strings, URL-safe, stable once assigned):
-- EtherAudio: `ea-{node_id}-{send_id}`, from the SDP metadata (5.1). The IP address is not part of it.
-- AES67: `aes67-{h}` where h = 16 lowercase hex digits of FNV-1a 64 over `username \0 session \0 origin_ip` of the SDP `o=` line, computed when the source is first remembered and then kept even if the origin changes (see matching). On a collision with an existing remembered key, append `-2`, `-3`, ….
+- EtherAudio: `ea-{node_id}-{send_id}`, from the SDP metadata (5.1), or from our own config for local sends. The IP address is not part of it.
+- AES67: `aes67-{h}` where h = 16 lowercase hex digits of FNV-1a 64 over `username \0 session \0 origin_ip` of the SDP `o=` line. The same stream always gives the same key, remembered or not. Once remembered, the key is kept even if the origin changes (see matching). If a different remembered source already has the computed key, `-2`, `-3`, … is appended.
 
 Remembered source (config `sources[]`):
 
@@ -565,35 +629,48 @@ Remembered source (config `sources[]`):
 | `key`, `kind` | `etheraudio` or `aes67` |
 | `name` | last seen display name: EtherAudio send name, or the cleaned AES67 `s=` |
 | `label` | user-given name or null; shown instead of `name` when set |
-| `host` | EtherAudio: sender hostname. AES67: host label (below) |
+| `host` | EtherAudio: sender's network name. AES67: automatic host label (below) |
 | `node_id`, `send_id` | EtherAudio only, else null |
 | `origin_ip` | last seen `o=` address |
 | `session` | AES67 only: `"{username} {session id}"` of the `o=` line, else null |
-| `channels` | EtherAudio: last seen `total`; AES67: stream channels |
-| `labels` | EtherAudio: per-position labels (length ≤ channels, `""` for none); AES67: `[]` |
-| `unused` | EtherAudio: positions that are empty slots at the sender; AES67: `[]` |
-| `manual` | true for sources added by SDP (API `POST /api/v1/sources`) or migrated from 0.0.1: kept even without routes |
+| `channels` | last derived channel count (below) |
+| `labels` | channel labels from the sender: EtherAudio per-position labels, AES67 labels parsed from a Dante-style `i=` (5); length ≤ channels, `""` for none |
+| `channel_labels` | user labels `{ "3": "Snare" }` (keys 1..channels, values 1..32 characters). A user label wins over the sender's label |
+| `unused` | EtherAudio: positions that are empty places at the sender; AES67: `[]` |
+| `manual` | true for sources added by SDP (API `POST /api/v1/sources`) or migrated from 0.0.1: never pruned |
+| `last_seen_unix_ms` | wall clock when a part of it was last present; written at most every 10 min while present (no disk churn), and when it goes absent |
 | `streams` | last known SDP text per part: `[{ part, sdp }]`; AES67 has exactly part 1 |
 
-Live source list (`build_sources`), recomputed whenever discovery, config or subscription state changes (cheap; at most a few thousand channels):
+Channel count of an EtherAudio source: the largest `first + channels − 1` over its present parts and (for a remembered source) its stored parts. A SAP deletion of a part removes that stored part unless a route uses one of its channels (then it is kept and those routes show "Waiting for source"). An AES67 source has the stream's channel count.
 
-1. Local sends: every send of our own config becomes an EtherAudio source with key `ea-{our node_id}-{send id}`, `local: true`, present iff the send is enabled, streams from our own generated SDPs (`Engine::tx_sdp`). Local SAP entries (`local: true` in discovery) are ignored here (same data).
-2. Each remote discovered stream with valid `ea` metadata contributes part `ea.part` to the source `ea-{node_id}-{send_id}`; channels = the `total` of the most recently seen part; labels and unused positions are assembled from all present parts (position `first + i − 1`).
-3. Each remote discovered stream without metadata is an AES67 source, matched to a remembered source in this order:
+Live source list (`build_sources`), recomputed whenever discovery, config or subscription state changes (cheap; at most a few thousand channels). Steps in this order:
+
+1. Local sends: every send of our own config becomes an EtherAudio source with key `ea-{our node_id}-{send id}`, `local: true`, present iff the send is enabled, streams from our own generated SDPs (`Engine::tx_sdp`). Local SAP entries (`local: true` in discovery) are ignored (same data). Local sources are never stored in `sources[]`.
+2. Re-key upgraded senders: for every local part and every remote discovered stream with valid `ea` metadata, take its `o=` identity (`"{username} {session id}"`, origin address). If a remembered `aes67` source R has that `session` and `origin_ip`, R was this stream before its sender upgraded from 0.0.1 (stream ids, and therefore session ids, are kept by migration 7.2). R is re-keyed to the stream's `ea-` key K: every route and every preset route `(R, c)` becomes `(K, first + c − 1)` (`first` of that part); R's `label` and `channel_labels` (shifted the same way) move to K's remembered entry, which is created from the present data if K is remote and not yet remembered (`manual` = R.manual); for a local K they are dropped. R is removed, the config saved, and the engine logs "Source {name} on {ip} upgraded to EtherAudio; {n} routes kept". Tested with the 0.0.1 loop config as fixture (13.2, 13.4).
+3. Each remote discovered stream with valid `ea` metadata contributes part `ea.part` to the source `ea-{node_id}-{send_id}`; labels and unused positions are assembled from all present parts (position `first + i − 1`). If two present streams claim the same (node id, send id, part) from different origin addresses (a cloned Mac, 5.2), the one whose origin equals the remembered `origin_ip` wins, else the numerically lowest address; the source and its host get `warning`: "Two Macs announce this source (192.168.1.31 and 192.168.1.32). One of them was probably copied from the other; run 'etheraudio node-id reset' on one of them."
+4. Each remote discovered stream without metadata is an AES67 source, matched to a remembered source in this order:
    a. a remembered AES67 source with the same `session` and `origin_ip`;
    b. otherwise, if exactly one remembered AES67 source with the same cleaned name and the same channel count is not matched by any present stream under rule a: that source (the device got a new address after DHCP or a reboot); its `origin_ip`, `session` and SDP are updated in the config and the engine logs "source {name} moved to {ip}";
-   c. otherwise a new, unremembered source with a fresh key.
-4. Remembered sources not matched by any present stream are listed with `present: false` (state "waiting for source"), using their stored data.
+   c. otherwise an unremembered source with the computed key.
+5. Remembered sources not matched by any present stream are listed with `present: false` (state "waiting for source"), using their stored data.
 
-Host grouping (`host_key`, `host` label): local sources `local` / "This Mac ({hostname})"; EtherAudio sources `ea-{node_id}` / sender hostname; AES67 sources `ip-{origin_ip}` / the longest common prefix of the names of all AES67 sources at that origin with trailing spaces, `:` and `-` removed, if it is at least 3 characters, else the origin IP.
+Host grouping (`host_key`, host label): local sources `local` / "This Mac ({device_name})"; EtherAudio sources `ea-{node_id}` / the sender's network name; AES67 sources `ip-{origin_ip}` / the longest common prefix of the names of all AES67 sources at that origin with trailing spaces, `:` and `-` removed, if it is at least 3 characters, else the origin IP. A `host_labels` entry for the host key replaces the automatic label (except for `local`, whose label always follows `device_name`). An AES67 host key follows the device's address; if a Dante device gets a new address, its user label has to be set again (docs/ROUTING.md says so; a stable Dante device identity needs Dante's own protocols, out of scope).
 
-Updating remembered data: when a present stream matched to a remembered source carries a different SDP for the fields that matter for receiving (address, port, channel count, encoding, payload type, packet time, source filter, timestamp offset) or a different name, labels, unused list or total, the stored copy is updated and the config saved (at most once per 10 s per source; a pending update is saved by the next change or the next 10 s tick). Plain session-version changes do not cause a save.
+Clock comparison (per source, `clock`): our reference grandmaster is the followed grandmaster while PTP is following and locked, our own identity while leading, else none. `same` if the source's `ts_refclk_gm` (5) equals the reference and its `ts_refclk_domain` is absent or equals our domain; `different` if both are known and differ; `unknown` otherwise (no reference, no PTP refclk in the SDP, PTP disabled). Local sources are `same`. A host's `clock` is `different` if any present source of it is different, else `same` if any is same, else `unknown`.
 
-Pruning: on every config apply, remembered sources with no route and `manual: false` are removed. Routing a channel of an unremembered source remembers it (copying its present parts' SDPs).
+Order (one function, used for `GET /api/v1/sources`, the matrix, the CLI and `map_host`; the UI never re-sorts): hosts: `local` first, then by host label with `natsort::cmp`, ties by host key; sources within a host: by display name (label, else name) with `natsort::cmp`, ties by key. Absent remembered sources sort by the same rule, so a source going absent or coming back never moves other columns. `natsort::cmp(a, b)`: split each string into maximal runs of ASCII digits and of other characters; compare run by run: two digit runs by numeric value (leading zeros ignored; then the shorter run first), two other runs by their Unicode lowercase form (Rust `str::to_lowercase`, compared as strings), a digit run before an other run; if all runs are equal, the shorter list first, then byte order of the original strings. So "CL5 : 2" < "CL5 : 10" and "Band" < "band 2".
 
-### 7.5 Routes
+Updating remembered data: when a present stream matched to a remembered source carries a different SDP for the fields that matter for receiving (address, port, channel count, encoding, payload type, packet time, source filter, timestamp offset) or a different name, labels, unused list or channel count, the stored copy is updated and the config saved (at most once per 10 s per source; a pending update is saved by the next change or the next 10 s tick). Plain session-version changes do not cause a save.
 
-`routes[]`: `{ "input": i, "source": key, "channel": c }`, at most one per input (fan-out = several inputs naming the same source channel). Validation: 1 ≤ i ≤ `channels.inputs`; `source` is the key of a remembered source; 1 ≤ c ≤ that source's `channels`. Routes are kept when their source is absent or shrank (they show "waiting for source").
+Remembering and forgetting:
+- Routing a channel of an unremembered present source (set, map, map_host, PUT routes, preset apply), or giving it a label or channel label, remembers it (copying its present parts' SDPs).
+- Pruning (on every config apply and on an hourly tick): a remembered source is removed only if `manual` is false, no route and no preset refers to it, it has no `label` and no `channel_labels`, it is not present, and `last_seen_unix_ms` is more than 24 h ago. So clearing the last route of a waiting source keeps its column (and Undo works).
+- `DELETE /api/v1/sources/{key}` ("Forget") removes it at once with its routes; presets keep their routes to it (shown as missing when applied).
+- Tombstones: the engine keeps the last 32 removed remembered sources (pruned or forgotten) in memory for 10 min. A route operation or preset apply that names a tombstoned key restores the source first.
+
+### 7.5 Routes, presets and the lock
+
+`routes[]`: `{ "input": i, "source": key, "channel": c }`, at most one per input (fan-out = several inputs naming the same source channel). Validation: 1 ≤ i ≤ `channels.inputs`; `source` is the key of a remembered source or of a local send (`ea-{our node_id}-{send id}` of an existing send); 1 ≤ c ≤ that source's channel count. Routes are kept when their source is absent or shrank (they show "waiting for source"). When `node_id` is regenerated, routes and presets naming local keys are rewritten to the new node id.
 
 Route operations (`routing.rs`), applied in order on a copy, all or nothing (`POST /api/v1/routes/batch`):
 
@@ -601,23 +678,35 @@ Route operations (`routing.rs`), applied in order on a copy, all or nothing (`PO
 | --- | --- | --- |
 | set | `{ "op": "set", "input": i, "source": k, "channel": c }` | input i takes source k channel c (replaces what it had) |
 | clear | `{ "op": "clear", "input": i, "count": n }` | inputs i..i+n−1 lose their routes (`count` default 1; unrouted inputs are fine) |
-| map | `{ "op": "map", "source": k, "first_channel": c, "first_input": i, "count": n }` | 1:1: channel c+j → input i+j for j in 0..m, m = min(n, channels − c + 1, inputs − i + 1); `first_channel` default 1, `count` default "as many as fit". Empty slots (unused positions) are routed too (silent), so positions line up |
+| map | `{ "op": "map", "source": k, "first_channel": c, "first_input": i, "count": n }` | 1:1: channel c+j → input i+j for j in 0..m, m = min(n, channels − c + 1, inputs − i + 1); `first_channel` default 1, `count` default "as many as fit". Empty places (unused positions) are routed too (silent), so positions line up |
+| map_host | `{ "op": "map_host", "host": h, "first_input": i, "sources"?: [k, …] }` | the host's sources (present and remembered, in the 7.4 order; or only those listed in `sources`, in the given order) one after the other: each source's channels 1..channels → the next inputs, starting at i, until the inputs run out. Local host: only its enabled (present) sends |
 | clear_source | `{ "op": "clear_source", "source": k }` | removes every route from k |
 | clear_all | `{ "op": "clear_all" }` | removes every route |
 
-`set` and `map` accept the key of a present but unremembered source (it becomes remembered) or of a remembered one; anything else is 400 (`ops[2]: no source "x"`). Channel and input bounds use the source's current `channels` and the configured input count.
+`set`, `map` and `map_host` accept keys of present unremembered sources (they become remembered) and tombstoned keys (restored); anything else is 400 (`ops[2]: no source "x"`). Channel and input bounds use the source's current channel count and the configured input count.
+
+Truncation is reported, never silent: the batch result has `notes`, one per `map`/`map_host` op that did not route everything it was asked for, for example "Routed 32 of 64 channels: this Mac has only 64 inputs." and `"mapped": [ { "source", "first_channel", "first_input", "count" } ]` per op (in op order, one entry per source for `map_host`), so the UI can announce exactly what happened.
+
+Every route mutation (`PUT /api/v1/routes`, batch, preset apply, send delete with local routes, source forget, channel-count prune) returns `before`: for every input whose route changed, `{ "input", "source": key or null, "channel": c or null }` as it was before. The UI undoes by sending the inverse ops (`set` for a non-null entry, `clear` for a null one) built from `before`, never a full snapshot.
+
+Concurrency: the engine keeps `config_revision` = `"{engine_instance as 16 hex}-{n}"`, where n starts at 0 and increments on every applied change that a user could have made or that changes what a route means: routes, sends, channel names, labels, host labels, presets, the lock, device settings, remembering, forgetting, pruning or re-keying a source (from any client or from the engine itself). Background refreshes of stored SDP text, names or `last_seen_unix_ms` of remembered sources do not increment it, so they never cause a 409. Every mutating endpoint accepts an optional `"if_revision"`; when given and not equal to the current value the request is refused with 409 `{ "error": "Routing was changed somewhere else (another window, the menu bar or the command line). The screen has been refreshed; please check and try again.", "config_revision": "…" }` and nothing is applied. The UI sends `if_revision` on every matrix, preset and undo action; the CLI does not.
+
+Presets (`routing.rs`, pure): a preset is a named copy of `routes`. Save: `routes` copied as they are now (sources referenced by a preset are never pruned). Apply: a preview (dry run) and an apply that replace all routes with the preset's, skipping routes whose input is above the current input count or whose source is neither remembered, local nor tombstoned (`missing` in the result). Result: `{ "added", "removed", "replaced", "unchanged", "missing": [ { "input", "source", "channel" } ] }` counts plus `before` (apply only).
+
+Lock: while `routing_locked` is true the engine refuses with 423 `{ "error": "Routing is locked. Unlock it in Settings or from the EtherAudio menu." }` every request that changes audio: `PUT /api/v1/config`, `PUT /api/v1/device/channels`, `PUT /api/v1/device/latency`, every `POST`/`PATCH`/`DELETE` under `/api/v1/sends`, `POST /api/v1/sources`, `DELETE /api/v1/sources/{key}`, `PUT /api/v1/routes`, `POST /api/v1/routes/batch`, `POST /api/v1/presets/{name}/apply`, `POST /api/v1/node-id/regenerate`. Still allowed: every GET, `PUT /api/v1/lock`, channel names, host labels, `PATCH /api/v1/sources/{key}` (labels), saving and deleting presets. The lock prevents accidental clicks during a service; it is not security (anyone at the Mac can unlock it, as in Dante Controller without a device lock PIN).
 
 ### 7.6 Receive plan and real-time receive path
 
-`routing::plan(config, sources) -> Plan` (pure):
+`routing::plan(config, sources, discovery) -> Plan` (pure):
 
 1. For each route (input i, key K, channel c): find the source. Find the part carrying c: AES67 part 1, stream channel c; EtherAudio: the part k whose [first, first + channels − 1] (from the present SDP if present, else the stored SDP) contains c, stream channel c − first + 1; if no SDP of the source covers c, the route is *unplaced* (state waiting).
-2. Group placed routes by (K, k) into subscriptions with id `"{K}#{k}"`, SDP = the present SDP if the part is present, else the stored one. Each subscription has a channel map: for each stream channel j, the inputs it feeds.
-3. At most 256 subscriptions (`MAX_RX_STREAMS`). If more are needed, subscriptions beyond 256 in key order are not created and their routes get state `error` "too many network streams (256)".
-4. An SDP that fails `parse_rx_sdp` (unsupported format) makes the routes of that subscription `error` with the parse message.
+2. Group placed routes by (K, k) into subscriptions with id `"{K}#{k}"`, SDP = the present SDP if the part is present, else the stored one (a *stale* subscription). Each subscription has a channel map: for each stream channel j, the inputs it feeds.
+3. A stale subscription is not created when a present discovered stream from another origin address announces the same destination address and port (another device took over the address, for example a re-created Dante flow). Its routes stay `waiting` with the warning "Another device now uses this source's network address. Waiting for {source} to come back." A stale subscription gets the sender address filter of 5 (`origin_filter` = the SDP's source-filter address, else its `o=` address).
+4. At most 256 subscriptions (`MAX_RX_STREAMS`). If more are needed, subscriptions beyond 256 in key order are not created and their routes get state `error` "too many network streams (256)".
+5. An SDP that fails `parse_rx_sdp` (unsupported format) makes the routes of that subscription `error` with the parse message.
 
 Applying a plan (`Engine::refresh_routing`, on the api thread; called after every config change, and every 500 ms from the api loop when `routing_dirty` is set; route states are computed on request and need no re-plan):
-- A subscription whose `RxParams` equal those of the existing runtime with the same id reuses that runtime (no new socket, counters keep counting, no glitch for the other channels of that stream). Otherwise a new runtime is created (socket, join), its backlog discarded as in 0.0.1. Runtimes no longer planned are dropped after the table that used them is retired (leaving the group).
+- A subscription whose `RxParams` equal those of the existing runtime with the same id reuses that runtime (no new socket, counters keep counting, no glitch for the other channels of that stream); its `origin_filter` atomic is updated (release) to the new plan's value. Otherwise a new runtime is created (socket, join), its backlog discarded as in 0.0.1. Runtimes no longer planned are dropped after the table that used them is retired (leaving the group).
 - Socket failures are recorded per subscription and retried every 5 s, as 0.0.1 streams.
 - The new `StreamTable` is published with `generation` = previous + 1.
 
@@ -641,21 +730,26 @@ pub struct StreamTable {
 }
 ```
 
+`RxRuntime` gains `origin_filter: AtomicU32` (IPv4 in host order, 0 = none), `frames_per_packet: u32` (from the SDP, immutable), the SSRC lock state (owned by the rx thread like the sequence tracker) and the counters of 5.
+
 `ea_core::l24::decode_to_ring_mapped(payload, encoding, channels, ring, at, starts, dsts)` decodes each sample once and stores it into every destination of its channel; channels with no destination are skipped (RT-safe). Inputs that no stream writes stay zero through the rec ring maintenance.
 
-Released inputs: when the rx thread first reads a table whose `generation` differs from the last it saw, it zeroes the channels in `released_inputs` over `[M_now, min(rec_written_until, M_now + ring_frames/2))` before processing packets, so an input whose source changed or was removed does not play up to one receive buffer of the old source (bounded: at most 256 channels × 8192 frames, typically one receive buffer, once per change).
+Released inputs: when the rx thread first reads a table whose `generation` differs from the last it saw, it zeroes the channels in `released_inputs` over `[M_now, min(rec_written_until, M_now + rec_latency_frames + RX_EARLY_SLACK_FRAMES + 48))` before processing packets, so an input whose source changed or was removed does not play up to one receive buffer of the old source. Because early packets are rejected beyond that bound (3.1), no released input holds audio further ahead. Cost: at most channels × (rec_latency_frames + 528) stores once per routing change; at the default 5 ms that is under 200,000 stores for 256 inputs (well under 1 ms), and at the 100 ms maximum it can take about one wake, which the 100 ms buffer absorbs.
 
-Poll array: fixed `[pollfd; 256]`. After `poll` the rx thread re-reads the table; if its `generation` equals the one the pollfds were built from, entry i belongs to pollfd i; otherwise it matches by fd (as 0.0.1).
+Poll array: fixed `[pollfd; 256]`. After `poll` the rx thread re-reads the table; if its `generation` equals the one the pollfds were built from, entry i belongs to pollfd i; otherwise it matches by fd (as 0.0.1). (macOS has no `recvmmsg`; with many subscriptions this is one `recv` per packet. The load test of 13.5 measures the cost; kqueue and batching are later work.)
 
-Route state (per route, computed on request from the plan and the runtime counters; `now` = host ns):
+Route state (per route, computed on request from the plan and the runtime counters; `now` = host ns). The api thread samples every subscription's counters (packets, late, early, written) every 500 ms into a ring of the last 5 samples (non-RT), so ratios cover the last 2 s. Evaluated in this order, the first match wins:
 
-| State | Condition |
-| --- | --- |
-| `receiving` | its subscription received a packet within the last 1 s |
-| `connecting` | subscribed less than 3 s ago, no packet yet |
-| `no_audio` | the stream is announced (present) but no packet within the last 1 s, subscribed for at least 3 s |
-| `waiting` | the source or the part carrying the channel is not present, or the route is unplaced, and no packet within the last 1 s |
-| `error` | the subscription has a socket error, an unsupported SDP, or the 256-stream limit; `error` holds the message |
+| State | Condition | Message (`error` field, else null) |
+| --- | --- | --- |
+| `error` | the subscription has a socket error, an unsupported SDP, or the 256-stream limit | the error |
+| `receiving` | a packet was written into the rec ring within the last 1 s (`last_written_host_ns`), and over the last 2 s at most half the packets were late or early (or fewer than 20 packets arrived) | null |
+| `out_of_time` | a packet was accepted within the last 1 s, but none was written within 1 s, or more than half of at least 20 packets in the last 2 s were late or early | if `rx_latency_ms` < the source's packet time + 2 ms: "Receive buffer too small for this source (needs at least {p + 2} ms)."; else if the source's `clock` is `different`: "This source follows a different clock leader. Put both devices on the same PTP clock (for Dante: AES67 mode on, same clock)."; else "Audio arrives, but too late or too early to play. Check the network clock." |
+| `waiting` | the source or the part carrying the channel is not present, or the route is unplaced, or its stale subscription was not created (step 3) | null (`warning` may be set) |
+| `connecting` | subscribed less than 3 s ago | null |
+| `no_audio` | the stream is announced (present), subscribed for at least 3 s, no packet accepted within the last 1 s | null |
+
+Each route also has `warning` (string or null): step 3's message, the node-id conflict message of 7.4, or "Packets from another sender are being ignored." when `foreign` grew in the last 2 s.
 
 ### 7.7 Transmit counters
 
@@ -669,70 +763,85 @@ So underruns mean real gaps during steady playback; starting and restarting play
 
 ### 7.8 HTTP API
 
-JSON, UTF-8. Errors `{ "error": "message" }` with 4xx/5xx; messages are plain sentences a volunteer can read. Requests other than GET/HEAD are rejected with 403 if they carry an `Origin` that is not `http://` plus an allowed Host, and with 415 if they have a body without `Content-Type: application/json`. Every request must carry `Host: 127.0.0.1:port` or `localhost:port` (403 otherwise). Body limit 1 MiB. Responses carry `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`; UI responses also `Content-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'` (the UI uses no inline scripts or `style=` attributes; JS sets styles through the CSSOM).
+JSON, UTF-8. Errors `{ "error": "message" }` (plus the extra fields named below) with 4xx/5xx; messages are plain sentences a volunteer can read, without em dashes. Requests other than GET/HEAD are rejected with 403 if they carry an `Origin` that is not `http://` plus an allowed Host, and with 415 if they have a body without `Content-Type: application/json`. Every request must carry `Host: 127.0.0.1:port` or `localhost:port` (403 otherwise). Body limit 1 MiB. Responses carry `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`; UI responses also `Content-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'` (the UI uses no inline scripts or `style=` attributes; JS sets styles through the CSSOM).
+
+Common request fields: every mutating body may carry `"if_revision"` (7.5). Status codes used: 400 invalid, 404 unknown send/part/source/host/preset, 405 wrong method, 409 conflict (channel-count conflicts, `if_revision` mismatch, `confirm` needed, duplicate preset), 410 removed endpoint, 415 content type, 423 locked, 403 Host/Origin.
 
 | Method | Path | Body → result |
 | --- | --- | --- |
 | GET | `/api/v1/status` | status (below) |
 | GET | `/api/v1/config` | config v2 JSON |
-| PUT | `/api/v1/config` | full config (v2, or v1 which is migrated) → validated, applied, saved; returns config. A change of `channels` schedules the restart (3.3) |
+| PUT | `/api/v1/config` | full config (v2, or v1 which is migrated) → validated, applied, saved; returns config. A change of `channels` schedules the restart (3.3). 423 while locked |
 | GET | `/api/v1/interfaces` | as 0.0.1 |
-| GET | `/api/v1/discovered` | as 0.0.1, each entry plus `ea` (EaMeta as JSON or null) and `source_key` |
+| GET | `/api/v1/discovered` | as 0.0.1, each entry plus `ea` (EaMeta as JSON or null), `source_key`, `refclk_gm` (formatted string or null), `channel_labels` |
 | GET | `/api/v1/device` | device (below) |
-| PUT | `/api/v1/device/channels` | `{ "outputs": P, "inputs": R, "prune": false }` → 200 device, or 409 conflicts |
-| PUT | `/api/v1/device/latency` | `{ "rx_latency_ms": x }` → 200 device |
+| PUT | `/api/v1/device/channels` | `{ "outputs": P, "inputs": R, "prune"?: false }` → 200 device, or 409 conflicts |
+| PUT | `/api/v1/device/latency` | `{ "rx_latency_ms"?: x, "playout_latency_ms"?: y }` (at least one) → 200 device |
 | GET | `/api/v1/channel-names` | `{ "outputs": {"1": "Kick"}, "inputs": {...} }` |
 | PUT | `/api/v1/channel-names` | `{ "outputs"?: {...}, "inputs"?: {...} }` merged into the stored names (`""` deletes) → the full names |
-| GET | `/api/v1/sends` | `[send]` |
-| POST | `/api/v1/sends` | `{ "name", "outputs": [1,2] or "1-32", "channels_per_stream"?: 8, "port"?: 5004, "enabled"?: true }` → 201 send |
+| GET | `/api/v1/sends` | `{ "sends": [send], "total_bandwidth_mbps": x }` |
+| POST | `/api/v1/sends` | `{ "name", "outputs": [1,2] or "1-32", "channels_per_stream"?: 8, "port"?: 5004, "enabled"?: true, "confirm"?: false }` → 201 send, or 409 with `"confirm": "bandwidth"` or `"wireless"` and `"bandwidth_mbps"` (7.3) |
 | GET | `/api/v1/sends/{id}` | send |
-| PATCH | `/api/v1/sends/{id}` | `{ "name"?, "enabled"?, "add_outputs"?, "remove_outputs"?, "slots"?, "channels_per_stream"?, "port"? }` → send. `slots` may not be combined with add/remove. Applied in the order name, enabled, port, remove, add, slots, channels_per_stream |
-| POST | `/api/v1/sends/{id}/compact` | no body → send |
+| PATCH | `/api/v1/sends/{id}` | `{ "name"?, "enabled"?, "add_outputs"?, "remove_outputs"?, "place"?: [ { "position": 5, "output": 40 } ], "slots"?, "channels_per_stream"?, "port"?, "confirm"? }` → send. `slots` may not be combined with add/remove/place. Applied in the order name, enabled, port, remove, add, place, slots, channels_per_stream |
+| POST | `/api/v1/sends/{id}/compact` | no body or `{}` → send |
 | PATCH | `/api/v1/sends/{id}/streams/{part}` | `{ "name"?: string or null, "dest"?: "239.69.20.9", "port"?: 5006 }` → send |
-| DELETE | `/api/v1/sends/{id}` | 204 |
-| GET | `/api/v1/sources` | `[source]` (live list, 7.4 order) |
+| DELETE | `/api/v1/sends/{id}` | 200 `{ "removed_routes": n, "before": [...] }` |
+| GET | `/api/v1/sources` | `[source]` (7.4 order) |
 | POST | `/api/v1/sources` | `{ "sdp": "...", "label"?: "..." }` → 201 source (remembered, `manual: true`) |
-| PATCH | `/api/v1/sources/{key}` | `{ "label"?: string or null, "manual"?: bool }` → source |
-| DELETE | `/api/v1/sources/{key}` | 204; forgets the source and removes its routes |
-| GET | `/api/v1/routes` | `{ "inputs": R, "routes": [ { "input", "source", "channel", "state", "error" } ] }` sorted by input |
-| PUT | `/api/v1/routes` | `{ "routes": [ { "input", "source", "channel" } ] }` → replaces all; result as GET |
-| POST | `/api/v1/routes/batch` | `{ "ops": [ ... ] }` (7.5) → result as GET plus `"changed": n` (routes added, replaced or removed) |
+| PATCH | `/api/v1/sources/{key}` | `{ "label"?: string or null, "manual"?: bool, "channel_labels"?: { "3": "Snare", "4": "" } }` (merged; `""` deletes) → source. Works on present unremembered sources too (remembers them) |
+| DELETE | `/api/v1/sources/{key}` | 200 `{ "before": [...] }`; forgets the source and removes its routes (tombstoned, 7.4) |
+| PATCH | `/api/v1/hosts/{host_key}` | `{ "label": string or null }` → host object (as in the matrix). `local` → 400 ("Change this Mac's name in Settings.") |
+| GET | `/api/v1/routes` | `{ "inputs": R, "config_revision", "routes": [ { "input", "source", "channel", "state", "error", "warning" } ] }` sorted by input |
+| PUT | `/api/v1/routes` | `{ "routes": [ { "input", "source", "channel" } ] }` → replaces all; result as GET plus `before` |
+| POST | `/api/v1/routes/batch` | `{ "ops": [ ... ] }` (7.5) → result as GET plus `"changed": n` (routes added, replaced or removed), `before`, `mapped`, `notes` |
+| GET | `/api/v1/presets` | `{ "presets": [ { "name", "saved_unix_ms", "routes": n } ] }` (by name, natsort) |
+| POST | `/api/v1/presets` | `{ "name", "replace"?: false }` → 201 preset summary; 409 if the name exists and `replace` is not true |
+| POST | `/api/v1/presets/{name}/apply` | `{ "dry_run"?: false }` → the 7.5 result (`dry_run` true changes nothing) |
+| DELETE | `/api/v1/presets/{name}` | 204 |
+| GET | `/api/v1/lock` | `{ "locked": bool }` |
+| PUT | `/api/v1/lock` | `{ "locked": bool }` → `{ "locked": bool }` |
+| POST | `/api/v1/node-id/regenerate` | `{ "confirm": true }` → `{ "node_id": "…" }`; local route keys rewritten; all sends re-announced (other Macs see new sources; their routes to this Mac must be redone, the UI says so) |
 | GET | `/api/v1/matrix` | everything the matrix UI needs in one call (below) |
 | GET | `/api/v1/meters` | `{ play: [dBFS × P], rec: [dBFS × R] }` peak over last 100 ms, floor −120 |
 | any | `/api/v1/tx…`, `/api/v1/rx…` | 410 `{ "error": "This endpoint was removed in 0.0.2. Use /api/v1/sends and /api/v1/routes." }` |
-| GET | `/`, `/index.html`, `/app.js`, `/matrix.js`, `/style.css`, `/brand.css`, `/brand/logo.svg`, `/brand/favicon.svg` | web UI (12) |
+| GET | `/`, `/index.html`, `/app.js`, `/matrix.js`, `/style.css`, `/brand/brand.css`, `/brand/wordmark.svg`, `/brand/symbol-32.png`, `/brand/symbol-64.png`, `/brand/symbol-128.png` | web UI (12); exactly these files, embedded from `crates/ea-engine/ui/` with these names; types `text/html`, `text/javascript`, `text/css`, `image/svg+xml`, `image/png` (all with `; charset=utf-8` except PNG) |
 
-Unknown fields in request bodies are 400 (`deny_unknown_fields`). Ids and keys in paths are percent-decoded. 404 for unknown sends, parts and sources.
+Unknown fields in request bodies are 400 (`deny_unknown_fields`). Ids, keys, host keys and preset names in paths are percent-decoded. A key or name that contains `/` cannot be addressed in a path; preset names may not contain `/`.
 
 Status (`GET /api/v1/status`):
 
 ```json
 {
-  "version": "0.0.2", "hostname": "foh-mac", "node_id": "3f9c2a1b7d4e6f80",
-  "interface": "en0", "ip": "192.168.1.20", "interface_error": null,
+  "version": "0.0.2", "hostname": "foh-mac", "device_name": "foh-mac", "node_id": "3f9c2a1b7d4e6f80",
+  "node_id_conflict": null,
+  "interface": "en0", "ip": "192.168.1.20", "interface_error": null, "interface_wireless": false,
   "engine_state": 2, "sample_rate": 48000,
   "channels_play": 64, "channels_rec": 64,
   "channels_configured": { "outputs": 64, "inputs": 64 },
   "restart_pending": false,
-  "rx_latency_ms": 5.0,
-  "latency": { "input_frames": 240, "output_frames": 96, "safety_offset_frames": 48 },
+  "rx_latency_ms": 5.0, "playout_latency_ms": 5.0,
+  "latency": { "input_frames": 240, "output_frames": 240, "safety_offset_frames": 48 },
+  "routing_locked": false, "config_revision": "5c1e0a9f3b2d4e61-12",
   "uptime_s": 12, "discovered_dropped": 0,
   "clock": { "mode": "auto", "role": "follower", "locked": true, "ptp_enabled": true, "identity": "...", "gm_identity": "...", "offset_ns": 120, "mean_path_delay_ns": 4100, "epoch": 0 },
   "driver": { "connected": true, "io_running": true, "channels_play": 64, "channels_rec": 64,
-              "rec_latency_frames": 240, "updating": false, "in_sync": true },
-  "tx": [ { "id": "send-1.1", "send": "send-1", "part": 1, "name": "foh-mac 1-8", "enabled": true,
+              "rec_latency_frames": 240, "play_latency_frames": 240, "updating": false, "in_sync": true },
+  "tx_bandwidth_mbps": 9.6,
+  "tx": [ { "id": "tx-1", "send": "tx-1", "part": 1, "name": "foh-mac 1-8", "enabled": true,
             "error": null, "warning": null, "dest": "239.69.20.1", "port": 5004, "channels": 8,
-            "outputs": [1, 2, 3, 4, 5, 6, 7, 8],
+            "outputs": [1, 2, 3, 4, 5, 6, 7, 8], "bandwidth_mbps": 9.6,
             "packets": 0, "bytes": 0, "underruns": 0, "start_silence": 0, "skipped": 0, "send_errors": 0 } ],
   "rx": [ { "id": "ea-9b0e4d2c1a7f3e65-send-1#1", "source": "ea-9b0e4d2c1a7f3e65-send-1", "part": 1,
-            "name": "Band 1-8", "enabled": true, "error": null, "channels": 8, "inputs": [1, 2],
+            "name": "Band 1-8", "enabled": true, "error": null, "warning": null, "stale": false,
+            "channels": 8, "inputs": [1, 2],
             "dest": "239.69.31.1", "port": 5004, "origin_ip": "192.168.1.31", "state": "receiving",
-            "packets": 0, "bytes": 0, "lost": 0, "late": 0, "early": 0, "malformed": 0, "receiving": true } ],
-  "routes": { "total": 2, "receiving": 2, "connecting": 0, "no_audio": 0, "waiting": 0, "error": 0 }
+            "packets": 0, "bytes": 0, "written": 0, "lost": 0, "late": 0, "early": 0, "malformed": 0,
+            "foreign": 0, "relocks": 0, "receiving": true } ],
+  "routes": { "total": 2, "receiving": 2, "out_of_time": 0, "connecting": 0, "no_audio": 0, "waiting": 0, "error": 0 }
 }
 ```
 
-`channels_play`/`channels_rec` are the running region's counts; `channels_configured` the saved ones; `restart_pending` true between a count change and the restart. `driver.channels_*`, `rec_latency_frames` and `updating` come from the header fields 240..252 (0/false when the driver never wrote them). `driver.in_sync` = connected and the driver's counts equal the region's and its latency equals `rec_latency_frames` and not updating. `tx` lists every part of every send (`enabled` = the send's flag). `rx` lists subscriptions. `error` and `warning` are strings or null.
+`channels_play`/`channels_rec` are the running region's counts; `channels_configured` the saved ones; `restart_pending` true between a count change and the restart. `node_id_conflict` is null or `{ "other_ip", "other_name" }` (5.2). `driver.*` comes from header fields 240..256: `connected` = the driver heartbeat (80) is younger than 2 s and `driver_flags` bit 1 is set; `channels_*`, `rec_latency_frames`, `play_latency_frames` = the driver's fields; `updating` = `driver_flags` bit 0. `driver.in_sync` = `connected` and `driver_channels_play` = P and `driver_channels_rec` = R and `driver_rec_latency_frames` = `rec_latency_frames` and `driver_play_latency_frames` = `play_latency_frames` and not `updating`; nothing else feeds it (an engine restart with unchanged settings is in sync within about 500 ms, tested in 13.5 and 13.7). `tx` lists every part of every send (`enabled` = the send's flag). `rx` lists subscriptions (`stale` = made from a stored SDP). `routes` counts routes by state. `error` and `warning` are strings or null.
 
 Device (`GET /api/v1/device`):
 
@@ -741,18 +850,21 @@ Device (`GET /api/v1/device`):
   "outputs": 64, "inputs": 64,
   "running": { "outputs": 64, "inputs": 64 },
   "restart_pending": false,
-  "rx_latency_ms": 5.0,
-  "latency": { "input_frames": 240, "output_frames": 96, "safety_offset_frames": 48,
-               "input_ms": 6.0, "output_ms": 3.0 },
+  "rx_latency_ms": 5.0, "playout_latency_ms": 5.0,
+  "latency": { "input_frames": 240, "output_frames": 240, "safety_offset_frames": 48,
+               "input_ms": 6.0, "output_ms": 6.0 },
   "core_audio": { "connected": true, "outputs": 64, "inputs": 64, "input_latency_frames": 240,
-                  "updating": false, "in_sync": true },
-  "limits": { "channels_min": 1, "channels_max": 256, "rx_latency_ms_min": 0.25, "rx_latency_ms_max": 100 }
+                  "output_latency_frames": 240, "updating": false, "in_sync": true },
+  "warning": null,
+  "limits": { "channels_min": 1, "channels_max": 256, "rx_latency_ms_min": 0.25,
+              "rx_latency_ms_recommended_min": 3, "rx_latency_ms_max": 100,
+              "playout_latency_ms_min": 0, "playout_latency_ms_max": 100 }
 }
 ```
 
-`input_ms` = (input_frames + safety_offset_frames) / 48 and `output_ms` = (output_frames + safety_offset_frames) / 48: what apps add before their own buffer.
+`input_ms` = (input_frames + safety_offset_frames) / 48 and `output_ms` = (output_frames + safety_offset_frames) / 48: what apps add before their own buffer, rounded to 0.1.
 
-`PUT /api/v1/device/channels`: both counts 1..256 (400 otherwise). If unchanged: 200 without restart. If smaller counts would leave routes to inputs above R, send slots holding outputs above P, or channel names above the counts, and `prune` is not true: 409
+`PUT /api/v1/device/channels`: both counts 1..256 (400 otherwise). If unchanged: 200 without restart. If smaller counts would leave routes to inputs above R, send places holding outputs above P, or channel names above the counts, and `prune` is not true: 409
 
 ```json
 { "error": "Some routes and sends use channels that would no longer exist.",
@@ -760,19 +872,21 @@ Device (`GET /api/v1/device`):
                  "names": { "outputs": 2, "inputs": 0 } } }
 ```
 
-With `prune: true` those routes are removed, those slots emptied (then trailing empties trimmed; a send left with no outputs is deleted) and those names dropped, then the change is applied. Success: 200 device with `restart_pending: true`, and the restart is scheduled (3.3).
+With `prune: true` those routes are removed, those places emptied (then trailing empties trimmed; a send left with no outputs is deleted) and those names dropped, then the change is applied. Success: 200 device with `restart_pending: true`, and the restart is scheduled (3.3). Presets keep routes to inputs above R (skipped when applied).
 
-`PUT /api/v1/device/latency`: `rx_latency_ms` finite, 0.25..100 (400: "The receive buffer must be between 0.25 and 100 ms."). Applied live (new stream table, header field), saved.
+`PUT /api/v1/device/latency`: `rx_latency_ms` finite, 0.25..100 (400: "The receive buffer must be between 0.25 and 100 ms."); `playout_latency_ms` finite, 0..100 (400: "The delay at the receiving device must be between 0 and 100 ms."). Applied live (new stream table, header fields), saved. A value of `rx_latency_ms` below 3 is accepted; the response's device JSON then has `"warning": "Below 3 ms, audio from EtherAudio Macs and Dante devices cannot arrive in time and those inputs stay silent."` (null otherwise).
 
 Send JSON:
 
 ```json
 { "id": "send-2", "name": "Stage Mix", "enabled": true, "channels_per_stream": 8, "port": 5004,
   "slots": [1, 2, null, 4, 5, 6, 7, 8, 9, 10],
-  "outputs": "1-2, 4-10", "channel_count": 9, "bandwidth_mbps": 15.1,
+  "outputs": "1-2, 4-10", "channel_count": 9, "empty_places": [3], "bandwidth_mbps": 15.1,
+  "local_source_key": "ea-3f9c2a1b7d4e6f80-send-2",
   "streams": [ { "part": 1, "id": "send-2.1", "name": "Stage Mix 1-8", "custom_name": false,
                  "first": 1, "channels": 8, "dest": "239.69.20.2", "port": 5004,
-                 "outputs": [1, 2, null, 4, 5, 6, 7, 8], "sdp": "v=0\r\n...",
+                 "outputs": [1, 2, null, 4, 5, 6, 7, 8], "outputs_text": "1-2, 4-8", "bandwidth_mbps": 9.6,
+                 "sdp": "v=0\r\n...",
                  "packets": 0, "underruns": 0, "start_silence": 0, "skipped": 0, "send_errors": 0,
                  "error": null, "warning": null } ] }
 ```
@@ -781,18 +895,38 @@ Source JSON (`/api/v1/sources`, `/api/v1/matrix`):
 
 ```json
 { "key": "ea-9b0e4d2c1a7f3e65-send-1", "kind": "etheraudio", "name": "Band", "label": null,
-  "host": "stage-mac", "host_key": "ea-9b0e4d2c1a7f3e65", "local": false,
+  "display_name": "Band", "host": "stage-mac", "host_key": "ea-9b0e4d2c1a7f3e65", "local": false,
   "present": true, "remembered": true, "manual": false,
-  "state": "receiving", "origin_ip": "192.168.1.31", "last_seen_s": 2.1,
+  "state": "receiving", "clock": "same", "warning": null,
+  "origin_ip": "192.168.1.31", "last_seen_unix_ms": 1765500000000,
+  "packet_time_ms": 1.0, "min_rx_latency_ms": 3.0,
   "channels": 16,
-  "channel_info": [ { "channel": 1, "label": "Kick", "unused": false, "available": true } ],
+  "channel_info": [ { "channel": 1, "label": "Kick", "label_source": "sender", "unused": false, "available": true } ],
   "streams": [ { "part": 1, "name": "Band 1-8", "first": 1, "channels": 8, "dest": "239.69.31.1",
                  "port": 5004, "present": true, "subscribed": true, "state": "receiving" } ] }
 ```
 
-`state` of a source: `receiving` if any of its subscriptions receives, `waiting` if remembered and not present, else `available`. `available` of a channel is false when no known SDP covers it. `last_seen_s` null for local sources and never-seen manual sources.
+- `display_name` = `label` if set, else `name`. `channel_info` has exactly `channels` entries; `label` = user channel label, else the sender's label, else `""`; `label_source` = `"user"`, `"sender"` or null; `available` is false when no known SDP covers the channel.
+- `state` of a source: the most severe state among its routes in the order error, out_of_time, no_audio, waiting, connecting, receiving; without routes `waiting` if not present, else `available`.
+- `last_seen_unix_ms` is null for local sources and never-seen manual sources; it is the time of the last announcement (or the stored value while absent). The UI formats it ("last seen 3 min ago") itself.
+- `min_rx_latency_ms` = packet time + 2 (3.4).
 
-Matrix (`GET /api/v1/matrix`): `{ "revision": "16 hex", "inputs": [ { "input": 1, "name": "", "route": null | { "source", "channel", "state", "error" } } ] (length R), "hosts": [ { "key": "local", "label": "This Mac (foh-mac)", "local": true, "sources": ["ea-…"] } ], "sources": [source] }`. `revision` = FNV-1a 64 of the response body without the revision field, so the UI can skip redrawing when nothing changed.
+Matrix (`GET /api/v1/matrix`):
+
+```json
+{ "revision": "9f2c4e1a0b3d5c7e", "config_revision": "5c1e0a9f3b2d4e61-12",
+  "routing_locked": false, "device_name": "foh-mac",
+  "rx_latency_ms": 5.0,
+  "inputs": [ { "input": 1, "name": "", "route": null },
+              { "input": 2, "name": "FOH L", "route": { "source": "ea-…", "channel": 2,
+                "state": "receiving", "error": null, "warning": null } } ],
+  "hosts": [ { "key": "local", "label": "This Mac (foh-mac)", "auto_label": "This Mac (foh-mac)",
+               "custom_label": false, "local": true, "clock": "same", "warning": null,
+               "sources": ["ea-3f9c2a1b7d4e6f80-tx-1"] } ],
+  "sources": [ "source objects as above, hosts' order, then sources' order" ] }
+```
+
+`inputs` has length R. `hosts[].sources` lists keys in 7.4 order; `sources` lists every source once in the same overall order. `revision` = FNV-1a 64 (16 hex digits) of the response body serialized without the `revision` field and without every `last_seen_unix_ms` field; it changes only when something the matrix shows changes (structure, names, labels, routes, states, clock, warnings, lock), so two calls 2 s apart with nothing changed return the same value (13.6). The UI skips redrawing when it is unchanged.
 
 Validation messages (examples, exact wording is free but plain): "Input 300 does not exist. This Mac has 64 inputs.", "Stage Mix has 32 channels; channel 40 does not exist.", "Output 70 does not exist. This Mac has 64 outputs.", "Another stream already sends to 239.69.20.1:5004.".
 
@@ -802,28 +936,41 @@ Socket failures: the config held by the engine is always the user's. A send stre
 
 ```
 etheraudio status
-etheraudio device                                  # counts (configured, running, Core Audio), latency
+etheraudio device                                  # counts (configured, running, Core Audio), latency, in sync
 etheraudio device channels OUTPUTS INPUTS [--prune] [--yes]
-etheraudio latency                                 # receive buffer and the latency apps see
-etheraudio latency set MS
+etheraudio device name [TEXT]                      # show or set the name of this Mac on the network
+etheraudio latency                                 # receive buffer, playout delay, the latency apps see
+etheraudio latency set MS                          # receive buffer
+etheraudio latency playout MS                      # delay at the receiving device (output latency)
 etheraudio names [outputs|inputs]
 etheraudio name output|input N TEXT                # "" clears
 etheraudio sends
-etheraudio send add NAME CHANNELS [--per-stream K] [--port P] [--disabled]   # CHANNELS like 1-32,40
-etheraudio send add-channels ID CHANNELS
+etheraudio send add NAME CHANNELS [--per-stream K] [--port P] [--disabled] [--yes]   # CHANNELS like 1-32,40
+etheraudio send add-channels ID CHANNELS [--yes]   # appended at the end
+etheraudio send fill ID POSITION OUTPUT [--yes]    # put an output into an empty place
 etheraudio send remove-channels ID CHANNELS
 etheraudio send rename ID NAME
 etheraudio send enable|disable ID
 etheraudio send compact ID [--yes]
-etheraudio send rm ID
-etheraudio sources                                 # matrix sources: key, host, name, channels, state
+etheraudio send rm ID [--yes]
+etheraudio sources                                 # key, host, name, channels, state, clock
 etheraudio source add --sdp-file F [--label L]
-etheraudio source rm KEY
+etheraudio source label SOURCE TEXT                # "" clears
+etheraudio source channel-label SOURCE N TEXT      # "" clears
+etheraudio source rm SOURCE [--yes]
+etheraudio host label HOST TEXT                    # HOST = host key or current label; "" clears
 etheraudio routes                                  # every input: source and channel, state
-etheraudio route INPUT SOURCE CHANNEL              # SOURCE = key, or a unique source name or label
+etheraudio route INPUT SOURCE CHANNEL              # SOURCE = key, or a unique source display name
 etheraudio route map SOURCE[:FIRST] INPUT [--count N]
+etheraudio route map-host HOST INPUT               # all sources of a device, in order
 etheraudio route clear INPUT[-LAST]
 etheraudio route clear-all --yes
+etheraudio presets
+etheraudio preset save NAME [--replace]
+etheraudio preset load NAME [--yes]                # prints the preview, asks unless --yes
+etheraudio preset rm NAME
+etheraudio lock | etheraudio unlock
+etheraudio node-id reset --yes
 etheraudio streams                                 # SAP-discovered streams (as 0.0.1, plus EtherAudio send info)
 etheraudio interface
 etheraudio interface set NAME | etheraudio interface auto
@@ -833,7 +980,10 @@ etheraudio version
 ```
 
 - `device channels` prints what will happen ("EtherAudio will restart and the audio device will change to 32 outputs and 8 inputs. Apps using EtherAudio may need to be restarted.") and asks for confirmation unless `--yes`; on 409 it lists the conflicts and suggests `--prune`.
-- `latency` prints `Receive buffer: 5 ms (240 frames). Apps see input 6.0 ms, output 3.0 ms, plus their own buffer.` and the one-line trade-off "Larger survives a busier network; smaller cuts delay."
+- `latency` prints `Receive buffer: 5 ms (240 frames). Delay at the receiving device: 5 ms. Apps see input 6.0 ms, output 6.0 ms, plus their own buffer.` and the one-line trade-off "Larger survives a busier network; smaller cuts delay. EtherAudio and Dante sources need at least 3 ms." `latency set` below 3 prints the API warning.
+- On a 409 with `confirm` (bandwidth, wireless) the CLI prints the message and asks; `--yes` answers yes (resends with `"confirm": true`). On 423 it prints the message and exits 3.
+- `route`, `source` and `host` arguments resolve a key first, then a unique display name or label (case-insensitive); an ambiguous name lists the candidates and exits 2.
+- `route map` and `route map-host` print the `notes` of the result (truncation).
 - Removed commands (`tx add`, `tx rm`, `rx add`, `rx rm`) print "removed in 0.0.2: use 'etheraudio send add' and 'etheraudio route'" and exit 2.
 - `shm tone` and `shm meter` read P and R from the header; `--channel` must be 1..P.
 - `--api URL` overrides `http://127.0.0.1:47800`; `--shm-name` for Linux (default `/etheraudio-v2`). Human-readable output prints every string from the engine with control characters and Unicode bidirectional overrides replaced by `?`; `--json` prints the API JSON.
@@ -845,7 +995,8 @@ etheraudio version
 - C++17, libASPL (MIT) fetched by CMake FetchContent at tag v3.1.2, universal (arm64 + x86_64) CFPlugin bundle, deployment target macOS 15.0.
 - `CreateDriver()` creates the context, an `aspl::Storage` (`std::make_shared<aspl::Storage>(context)`), the plug-in, the `EngineLink` and `aspl::Driver(context, plugin, storage)`, and registers the `InitHandler`. It does not create the device.
 - `InitHandler::OnInitialize()` (host and storage are available then; libASPL sets `Context::Host` before calling it): reads the stored settings (9.4), creates the `EtherAudioDevice` with them, adds the output and input streams (`AddStreamAsync(StreamParameters)`, keeping the returned `std::shared_ptr<aspl::Stream>`s), calls `plugin->AddDevice(device)` (libASPL notifies the HAL of the new device list), registers the device as the link's listener, then `link->Start()`.
-- One device "EtherAudio": output stream P_dev channels, input stream R_dev channels, float32 packed native-endian 48 kHz only, no volume/mute controls. Device UID per section 2. `ZeroTimeStampPeriod` = 16384. `DeviceParameters::ChannelCount` = the stored output count (libASPL derives the preferred channel layout from it).
+- One device "EtherAudio": output stream P_dev channels, input stream R_dev channels, float32 packed native-endian 48 kHz only, no volume/mute controls. Device UID per section 2. `ZeroTimeStampPeriod` = 16384. `DeviceParameters::ChannelCount` = the stored output count (only a fallback; the preferred layout and stereo pair are answered per direction, 9.3).
+- Device icon (12.9): `DeviceParameters::IconURL` = the absolute URL string of `DeviceIcon.icns` in the driver bundle's Resources, found in `OnInitialize` with `CFBundleGetBundleWithIdentifier(CFSTR("church.thebarn.etheraudio.driver"))`, `CFBundleCopyResourceURL(bundle, CFSTR("DeviceIcon"), CFSTR("icns"), nullptr)`, `CFURLCopyAbsoluteURL` (the resource URL can be relative to the bundle URL) and `CFURLGetString` (libASPL turns the string back into a CFURL with `CFURLCreateWithBytes`, so it must be a full `file://` URL). Empty string when the file is missing. CMake builds `DeviceIcon.icns` with `iconutil -c icns` from `macos/app/Resources/AppIcon.iconset` (owned by builder D, read-only for A) when that directory exists, and copies it into `EtherAudio.driver/Contents/Resources/`; without it the bundle has no icon and the build still succeeds.
 - Overrides GetZeroTimeStampImpl per 3.2, StartIOImpl/StopIOImpl (driver_state), and implements an IORequestHandler: OnWriteMixedOutput → play ring, OnReadClientInput → rec ring (silence if unmapped, engine stale or counts not in sync).
 - No allocation, locks, logging or IPC on the IO path.
 - Info.plist: CFPlugInFactories / CFPlugInTypes with the fixed factory UUID, `AudioServerPlugIn_MachServices` = [EA_MACH_SERVICE].
@@ -859,9 +1010,14 @@ etheraudio version
 
 ### 9.3 Applying counts and latency
 
-`struct DeviceSettings { uint32_t play, rec, recLatency, playLatency, safetyOffset; }`. Pure helpers in DriverCore.hpp (Linux-tested): `DeviceSettings SettingsFromHeader(const ea_shm_header_t*, const Mapping&)` (counts from the mapping, latencies from 228..236 with acquire; a value outside its valid range, for example 0 from a misbehaving engine, keeps the currently applied value), `DeviceSettings ClampStored(int64_t play, int64_t rec, int64_t recLatency)` (out-of-range or missing → 64, 64, 240; playLatency 96; safetyOffset 48).
+`struct DeviceSettings { uint32_t play, rec, recLatency, playLatency, safetyOffset; }`. Pure helpers in DriverCore.hpp (Linux-tested):
 
-The connector thread (non-real-time) compares `SettingsFromHeader` with the device's applied settings after every successful mapping and on every 500 ms heartbeat tick. If they differ and no change is pending, it sets `driver_flags` bit 0 and calls `device->RequestSettings(desired)`, which calls `aspl::Device::RequestConfigurationChange(func)` once with a function that, running inside the HAL's `PerformDeviceConfigurationChange` (nested libASPL `*Async` setters apply in place there, `writeMutex_` is recursive), does for each stream:
+- `DeviceSettings SettingsFromHeader(const ea_shm_header_t*, const Mapping&, const DeviceSettings& applied)`: counts from the mapping; `recLatency` from 228 (valid 12..4800), `playLatency` from 232 (valid 0..4800), `safetyOffset` from 236 (valid 0..4800), all acquire; a value outside its range keeps `applied`'s value.
+- `DeviceSettings ClampStored(int64_t play, int64_t rec, int64_t recLatency, int64_t playLatency)`: out-of-range or missing (−1) → 64, 64, 240, 240; safetyOffset 48.
+- `void WriteApplied(ea_shm_header_t*, const DeviceSettings& applied, bool differs)`: stores 240, 244, 248, 256 (release), then `driver_flags` = bit 1 | (differs ? bit 0 : 0) (release).
+- `std::vector<uint32_t> PreferredChannelLabels(uint32_t n)`: n = 1 → { kAudioChannelLabel_Mono (42) }; n = 2 → { Left (1), Right (2) }; n > 2 → { Discrete_0 + i } for i in 0..n (Discrete_0 = 0x10000, `kAudioChannelLabel_Discrete_0` in CoreAudioBaseTypes.h; a static_assert in the Mac build checks the constants). `std::array<uint32_t, 2> PreferredStereoPair(uint32_t n)`: {1, 2}, or {1, 1} when n = 1.
+
+The connector thread (non-real-time), right after it publishes a new mapping and then on every 500 ms tick: computes `desired = SettingsFromHeader(...)`, calls `WriteApplied(header, applied, desired != applied)` (so every region, including one created by an engine restart with unchanged settings, reports the driver's state within 500 ms, and `driver_flags` bit 0 is clear exactly when nothing needs to change), and if `desired != applied` and no change is pending, calls `device->RequestSettings(desired)`, which calls `aspl::Device::RequestConfigurationChange(func)` once with a function that, running inside the HAL's `PerformDeviceConfigurationChange` (nested libASPL `*Async` setters apply in place there, `writeMutex_` is recursive), does for each stream:
 
 ```
 fmt = float32 packed native-endian, 48000 Hz, mChannelsPerFrame = count, mBytesPerFrame = mBytesPerPacket = count × 4, mFramesPerPacket = 1, mBitsPerChannel = 32
@@ -873,13 +1029,15 @@ stream->SetVirtualFormatAsync(fmt);
 stream->SetLatencyAsync(latency);                     // input: recLatency, output: playLatency
 ```
 
-then `SetSafetyOffsetAsync(safetyOffset)`, `SetPreferredChannelCountAsync(play)`, stores `ioChannelsPlay_`/`ioChannelsRec_`, and records the applied settings. Afterwards the connector thread (on its next tick) writes `driver_channels_play`, `driver_channels_rec`, `driver_rec_latency_frames` (release) into the current header, clears `driver_flags` bit 0, and writes the settings to storage (9.4). If the HAL aborts the change (`AbortConfigurationChange`), the pending flag is cleared on the next tick after 2 s and the request is retried. These are all libASPL 3.1.2 public APIs (`include/aspl/Device.hpp`, `include/aspl/Stream.hpp`).
+then `SetSafetyOffsetAsync(safetyOffset)`, stores `ioChannelsPlay_`/`ioChannelsRec_`, and records `applied = desired`. On its next tick the connector thread sees `desired == applied`, writes the fields with bit 0 clear, writes the settings to storage (9.4) and, if the counts changed, calls `NotifyPropertiesChanged({kAudioDevicePropertyPreferredChannelLayout, kAudioDevicePropertyPreferredChannelsForStereo}, scope)` for `kAudioObjectPropertyScopeInput` and `kAudioObjectPropertyScopeOutput` (public `aspl::Object` API). If the HAL aborts the change (`AbortConfigurationChange`), the pending flag is cleared on the next tick after 2 s and the request is retried. These are all libASPL 3.1.2 public APIs (`include/aspl/Device.hpp`, `include/aspl/Stream.hpp`, `include/aspl/Object.hpp`).
+
+Per-direction preferred layout (libASPL 3.1.2 answers `kAudioDevicePropertyPreferredChannelLayout` and `kAudioDevicePropertyPreferredChannelsForStereo` with one unscoped value, `Device::GetPreferredChannelLayout()` / `GetPreferredChannelsForStereo()`, which would report a 128-channel layout on a 32-channel input): `EtherAudioDevice` overrides `GetPropertyDataSize` and `GetPropertyData` (`HasProperty` stays as libASPL has it) (virtual in `aspl::Object`, overridden by `aspl::Device`) for exactly these two selectors and calls `aspl::Device`'s implementation for everything else. For scope Output it uses `ioChannelsPlay_`, for Input `ioChannelsRec_`: the layout is an `AudioChannelLayout` with `mChannelLayoutTag = kAudioChannelLayoutTag_UseChannelDescriptions`, `mChannelBitmap = 0`, `mNumberChannelDescriptions = n`, descriptions with `PreferredChannelLabels(n)`, flags 0 and coordinates 0; size `offsetof(AudioChannelLayout, mChannelDescriptions) + n × sizeof(AudioChannelDescription)`; an `inDataSize` smaller than the size gives `kAudioHardwareBadPropertySizeError`. The stereo pair is `PreferredStereoPair(n)` as two `UInt32`. Global scope is not answered (libASPL's `HasProperty` already says false for it).
 
 The HAL stops IO, performs the change, restarts IO and notifies clients ("When PerformDeviceConfigurationChange() returns, the host will figure out what changed and restart any outstanding IO", AudioServerPlugIn.h). A latency-only change therefore costs a short dropout; the UI says so.
 
 ### 9.4 Stored settings
 
-Keys in the plug-in storage (`aspl::Storage`, persisted by Core Audio across restarts and reboots): `ChannelsPlay`, `ChannelsRec`, `RecLatencyFrames` (`ReadInt`/`WriteInt`). Read once in `OnInitialize` through `ClampStored`; written by the connector thread after each applied change. So the device comes up at boot with the last size even before the engine runs, and no configuration change happens at start-up unless the engine's settings differ.
+Keys in the plug-in storage (`aspl::Storage`, persisted by Core Audio across restarts and reboots): `ChannelsPlay`, `ChannelsRec`, `RecLatencyFrames`, `PlayLatencyFrames` (`ReadInt`/`WriteInt`). Read once in `OnInitialize` through `ClampStored`; written by the connector thread after each applied change. So the device comes up at boot with the last size even before the engine runs, and no configuration change happens at start-up unless the engine's settings differ.
 
 ### 9.5 Engine absent
 
@@ -901,153 +1059,260 @@ New option `EA_WARNINGS_AS_ERRORS` (default OFF) adds `-Werror` to `EA_WARNINGS`
 
 ## 10. macOS app
 
-- `EtherAudio.app`, LSUIElement (menu bar only), Swift + AppKit + WebKit, macOS 15+. Info.plist `NSAppTransportSecurity` → `NSAllowsLocalNetworking = true`; `CFBundleIconFile` = `AppIcon` (12.8).
-- Polls `/api/v1/status` every 2 s; shows a warning symbol when the engine is unreachable. Decoding stays lenient (unknown and missing fields fall back to defaults; the new `tx`/`rx` fields are decoded, `first_channel` is optional).
-- Status item image: `StatusIconTemplate.png` (template image) from Resources when present, else the current symbol.
+- `EtherAudio.app`, LSUIElement (menu bar only), Swift + AppKit + WebKit, macOS 15+. Info.plist `NSAppTransportSecurity` → `NSAllowsLocalNetworking = true`; `CFBundleIconFile` = `AppIcon` (12.9).
+- Polls `/api/v1/status` every 2 s; shows a warning symbol when the engine is unreachable. Decoding stays lenient (unknown and missing fields fall back to defaults; the new fields are decoded, `first_channel` is optional, a 0.0.1 status still decodes).
+- Status item image: `StatusIconTemplate.png` / `@2x` (template image, 12.9) from Resources when present, else the current SF Symbol. A lock badge is not drawn on the icon; the lock shows in the menu.
 - Menu, top to bottom:
-  - "EtherAudio 0.0.2" (disabled), status lines (engine, clock, driver), plus: `Device: 64 outputs, 64 inputs` (with "(restarting…)" while `restart_pending`), `Receive buffer: 5 ms (apps see 6.0 ms in, 3.0 ms out)`, `Routes: 22 receiving, 2 waiting for source` (only when there are routes; "waiting" and "error" counts only when nonzero), and a warning line when `driver.connected` and not `driver.in_sync` for 15 s: "Audio device has not picked up the change".
+  - "EtherAudio 0.0.2" (disabled), status lines (engine, clock, driver), plus: `Device: 64 outputs, 64 inputs` (with "(restarting…)" while `restart_pending`), `Receive buffer: 5 ms (apps see 6.0 ms in, 6.0 ms out)`, `Routes: 22 receiving, 2 waiting for source` (only when there are routes; the `out_of_time`, `no_audio`, `waiting` and `error` counts only when nonzero, as "2 out of time", "1 no audio", "2 waiting for source", "1 error"), a line "Routing is locked" when `routing_locked`, a warning line when `node_id_conflict` is set ("Another Mac uses this Mac's EtherAudio identity. See Settings."), and a warning line when `driver.connected` and not `driver.in_sync` for 15 s: "Audio device has not picked up the change".
   - "Open Routing…" (⌘R, opens the window at `#receive`), "Send from this Mac…" (opens `#send`).
+  - "Lock Routing" (check mark when locked): toggles `PUT /api/v1/lock`. Unlocking needs no confirmation; locking none either.
+  - "Presets" submenu: one item per preset (`GET /api/v1/presets`, fetched when the menu opens), then separator, "Save Current Routing as Preset…" (NSAlert with a text field; `POST /api/v1/presets`; on 409 asks "Replace preset Sunday?" and resends with `replace: true`). Choosing a preset runs a dry run and shows "Load preset Sunday? 12 routes change, 3 are removed, 2 sources are missing." [Load] [Cancel], then applies (423 shown as an alert).
   - "Device Channels" submenu: `2 x 2`, `8 x 8`, `16 x 16`, `32 x 32`, `64 x 64 (default)`, `128 x 128`, `256 x 256`, separator, `Custom…` (opens `#settings`). The item matching the configured counts has a check mark. Choosing one shows an NSAlert: "Change EtherAudio to N outputs and M inputs? EtherAudio restarts and the audio device changes size. Audio stops for a few seconds. Apps using EtherAudio may need to be restarted." [Change] [Cancel]; then `PUT /api/v1/device/channels`. On 409 a second alert lists the conflicts ("12 routes and 2 send channels use channels that would no longer exist.") with [Remove Them and Change] (resend with `prune: true`) and [Cancel].
-  - "Receive Buffer" submenu: `1 ms`, `2 ms`, `5 ms (default)`, `10 ms`, `20 ms`, `50 ms`, separator, `Custom…` (opens `#settings`), check mark on the current value; the menu shows the note "Larger survives a busier network; smaller cuts delay." as a disabled item. Choosing one sends `PUT /api/v1/device/latency` (no confirmation; the dropout is short).
+  - "Receive Buffer" submenu: `3 ms`, `5 ms (default)`, `10 ms`, `20 ms`, `50 ms`, separator, `Custom…` (opens `#settings`), check mark on the current value (none when it is a custom value; the title then reads "Receive Buffer (custom: 7.5 ms)"); the menu shows the note "Larger survives a busier network; smaller cuts delay." as a disabled item. Choosing one sends `PUT /api/v1/device/latency` (no confirmation; the dropout is short).
   - "Restart Core Audio…": NSAlert explaining "This restarts the macOS audio system. All apps lose audio for a few seconds. You will be asked for an administrator password.", then runs `/usr/bin/killall coreaudiod` through `NSAppleScript` with `do shell script "/usr/bin/killall coreaudiod" with administrator privileges`; errors (cancelled password prompt) are shown in an alert.
   - "Open in Browser", "Open Audio MIDI Setup", "View Log", open at login, "Quit EtherAudio" (unchanged).
-- API calls from the app send `Content-Type: application/json` and no `Origin`; errors from the engine (`error` field) are shown verbatim in an alert.
+- API calls from the app send `Content-Type: application/json` and no `Origin`; errors from the engine (`error` field) are shown verbatim in an alert (423 included).
+- About panel (`NSApp.orderFrontStandardAboutPanel`) uses the app icon and shows "EtherAudio 0.0.2", "The Barn Church", "MPL-2.0".
 
 ## 11. Packaging
 
-- `macos/packaging/build.sh`: builds the engine universal binary (cargo, two targets + lipo), the driver (cmake), the app (swiftc, two arches + lipo, plus `Resources/` copied into the bundle when present), stages `/Library/Audio/Plug-Ins/HAL/EtherAudio.driver`, `/Applications/EtherAudio.app`, `/Library/Application Support/EtherAudio/etheraudiod`, `/Library/LaunchDaemons/...plist`, signs (`SIGN_ID` env: Developer ID Application identity; default ad-hoc `-`), builds `EtherAudio-0.0.2.pkg` (package identifier `church.thebarn.etheraudio.pkg`) with pkgbuild + productbuild (`INSTALLER_SIGN_ID` optional), notarizes and staples when `NOTARY_PROFILE` is set (`xcrun notarytool submit --keychain-profile`).
+- `macos/packaging/build.sh`: builds the engine universal binary (cargo, two targets + lipo), the driver (cmake, which also builds `DeviceIcon.icns`, 9.1), the app (swiftc, two arches + lipo; `build-app.sh` builds `AppIcon.icns` from `Resources/AppIcon.iconset` with `iconutil -c icns` and copies `AppIcon.icns` and `StatusIconTemplate*.png` into the bundle's Resources; the iconset directory itself is not copied), stages `/Library/Audio/Plug-Ins/HAL/EtherAudio.driver`, `/Applications/EtherAudio.app`, `/Library/Application Support/EtherAudio/etheraudiod`, `/Library/LaunchDaemons/...plist`, signs (`SIGN_ID` env: Developer ID Application identity; default ad-hoc `-`), builds `EtherAudio-0.0.2.pkg` (package identifier `church.thebarn.etheraudio.pkg`) with pkgbuild + productbuild (`INSTALLER_SIGN_ID` optional), notarizes and staples when `NOTARY_PROFILE` is set (`xcrun notarytool submit --keychain-profile`).
 - postinstall: `launchctl bootout` old daemon if loaded, `launchctl bootstrap system <plist>`, `killall coreaudiod` (not `launchctl kickstart`, blocked since macOS 14.4). The engine migrates a 0.0.1 config on its first start (7.2).
 - `install-dev.sh`: same result without a pkg (sudo), for test builds (no quarantine flag).
 - `uninstall.sh`: removes all installed files (config backups included only with `--purge`, as today for the config), boots out the daemon, restarts coreaudiod.
 - launchd plist: unchanged (`RunAtLoad`, `KeepAlive`, `ThrottleInterval` 5, `ProcessType = Interactive`, `MachServices`, stdout/stderr to the log path, `ProgramArguments` = engine path + `--config` path).
-- docs/FIRST-MAC-TEST.md gets a 0.0.2 section with the checks of 13.9.
+- docs/FIRST-MAC-TEST.md gets a 0.0.2 section with the checks of 13.9. docs/BUILDING-macOS.md documents the new build steps (icons), `EA_WARNINGS_AS_ERRORS`, and that a channel-count change needs no reinstall.
+- Optional, if time allows: the pkg uses the brand symbol as the installer background (`productbuild --resources` with a `background` entry in the distribution file, light and dark variants on a Midnight tile). Not required for 0.0.2.
 
 ## 12. Web UI
 
-Served by the engine at `http://127.0.0.1:47800/`, shown in the app window and in browsers. Dependency-free (no frameworks, no CDN, no web fonts), embedded in the engine binary. Budget: `index.html + app.js + matrix.js + style.css` at most 200,000 bytes uncompressed (test 13.8); brand files at most 100,000 bytes more. Works in the app's WKWebView (macOS 15+ Safari engine) and current Chrome/Firefox/Safari. Text sizes in rem; the layout works from a 640 x 400 window to full screen.
+Served by the engine at `http://127.0.0.1:47800/`, shown in the app window and in browsers. Dependency-free (no frameworks, no CDN, no web fonts), embedded in the engine binary. Budget: `index.html + app.js + matrix.js + style.css` at most 200,000 bytes uncompressed (test 13.8); the served `brand/` files (7.8 list) at most 100,000 bytes more. Works in the app's WKWebView (macOS 15+ Safari engine) and current Chrome/Firefox/Safari. Text sizes in rem; the layout works from a 640 x 400 window to full screen. The UI renders lists in the order the API returns them and never re-sorts sources or hosts.
 
 ### 12.1 Structure
 
-- Header: logo slot (`<img class="brand-logo" src="/brand/logo.svg" alt="EtherAudio" height="28">`), "EtherAudio on {hostname}", status pills (Clock, Audio device, Network) with plain words ("Clock: locked to Dante leader", "Audio device: in use, 64 out / 64 in", "Network: en0 192.168.1.20"), banners for engine unreachable, interface warning, restart in progress ("EtherAudio is restarting to change the channel count. This takes a few seconds."), and device not in sync (with the hint to use "Restart Core Audio" in the menu bar app).
-- Tabs (`role="tablist"`, URL hash): **Receive into this Mac** (`#receive`, default), **Send from this Mac** (`#send`), **Settings** (`#settings`), **Status** (`#status`). Arrow keys move between tabs.
-- Polling: `/api/v1/matrix` and `/api/v1/status` every 1 s (skip redraw when `revision` is unchanged), `/api/v1/meters` every 200 ms only for visible meters, `/api/v1/sends` on the Send tab every 2 s. Mutations update the screen from the response immediately.
+- Header (a Midnight brand band in light and dark mode, 12.9): logo slot (`<a class="brand" href="#receive"><img class="brand-symbol" src="/brand/symbol-32.png" srcset="/brand/symbol-64.png 2x" alt="" width="32" height="32"><img class="brand-wordmark" src="/brand/wordmark.svg" alt="EtherAudio" height="40"></a>`; below 720 px window width the wordmark is hidden and the symbol gets `alt="EtherAudio"`), "on {device_name}", status pills (Clock, Audio device, Network) with plain words ("Clock: locked to Dante leader", "Audio device: in use, 64 out / 64 in", "Network: en0 192.168.1.20"), a padlock button showing the lock state ("Routing unlocked" / "Routing locked", toggles `PUT /api/v1/lock`), and banners for engine unreachable, interface warning, Wi-Fi in use ("This Mac sends and receives audio over Wi-Fi. Use a wired connection for more than a few channels."), node-id conflict, restart in progress ("EtherAudio is restarting to change the channel count. This takes a few seconds."), and device not in sync (with the hint to use "Restart Core Audio" in the menu bar app).
+- Tabs (`role="tablist"`, URL hash): **Receive into this Mac** (`#receive`, default), **Send from this Mac** (`#send`), **Presets** (`#presets`), **Settings** (`#settings`), **Status** (`#status`). Arrow keys move between tabs.
+- Polling: `/api/v1/matrix` and `/api/v1/status` every 1 s (skip redraw when `revision` is unchanged), `/api/v1/meters` every 200 ms only for visible meters, `/api/v1/sends` on the Send tab every 2 s. Mutations update the screen from the response immediately, and send `if_revision` = the last `config_revision` seen; on 409 for a revision mismatch the UI reloads the matrix and shows the message in a toast; on 423 it shows the lock message and reloads the lock state.
+- While locked, the matrix and the Send tab are read-only: cells are not activatable (`aria-disabled="true"` on the cell buttons), editing buttons are disabled, and a bar above the grid says "Routing is locked. [Unlock]".
 
 ### 12.2 Receive tab: the matrix
 
 Layout (Dante Controller convention, so Dante users feel at home): **columns are network sources (who sends), rows are this Mac's inputs (who receives)**.
 
-- Toolbar: search box (placeholder "Search channels, sources or devices", `/` focuses it), filters "Only routed inputs" and "Show this Mac's own sends" (on by default), buttons "Route 1:1…", "Clear…", "Undo", and a compact legend.
-- Column header, three levels, sticky at the top: device (host group, 7.4 order: This Mac first), then source (EtherAudio send name or AES67 stream name, with a badge "Waiting for source" when not present, "Added by SDP" for manual), then channels (number and label, for example "3 Snare"; empty slots shown as "3 (empty)"). Device and source headers have collapse/expand buttons (`aria-expanded`). A collapsed source is one column; a collapsed device is one column. Collapse state is kept in `localStorage` (key `ea.collapsed`).
-- Row header, sticky at the left: "In 9", the input name (click the pencil or double-click to rename, Enter saves, Escape cancels; saves through `PUT /api/v1/channel-names`), a small level meter, and the current source in words ("Band 3 Snare", or "-" when not routed).
-- Cells: a cell (input r, source channel c) shows the route state when r is routed from c: receiving = filled check mark; connecting = check mark with a spinner ring; waiting = hollow check mark with a clock icon and the tooltip "Waiting for source: Band on stage-mac (last seen 3 min ago)"; no audio = check mark with a warning triangle, tooltip "Connected but no audio is arriving. Check the network."; error = red cross, tooltip with the error. States never rely on colour alone. In a row that is routed, the other cells show a faint dash so the user sees the input is taken. A collapsed column's cell shows a dot (all its routes fine) or the worst state icon when any channel of the group feeds that row; it reads "3 inputs from Band" to screen readers.
+- Toolbar: search box (placeholder "Search channels, sources or devices", `/` focuses it), a device chip row ("Show: All · This Mac · stage-mac · Yamaha CL5 (FOH) · …", single choice, in API host order, scrolls horizontally), toggles "Only routed inputs", "Only sources in use" and "Show this Mac's own sends" (on by default), buttons "Route 1:1…", "Clear…", "Undo", and a compact legend.
+- Column header, three levels, sticky at the top: device (host label with a pencil to rename it, `PATCH /api/v1/hosts/{key}`; a clock badge: "Same clock" check or "Different clock" warning with tooltip, nothing for unknown; a warning icon with the host `warning` as tooltip), then source (display name, with badges "Waiting for source" when not present, "Added by SDP" for manual, and a menu button), then channels. Channel headers use vertical text (`writing-mode: vertical-rl` with a 180 degree rotation so it reads bottom to top), at most 7.5rem tall, showing "3 Snare" (number, then label; empty places "3 (empty)"), cut with an ellipsis, the full text in `title` and in the accessible name. Device and source headers have collapse/expand buttons (`aria-expanded`). A collapsed source is one column; a collapsed device is one column.
+- Collapse defaults: state is kept in `localStorage` (key `ea.collapsed`, a map from host key or source key to true/false). Without a stored state: if all sources together have at most 64 channels, everything is expanded; otherwise devices that carry at least one route to this Mac are expanded and the others collapsed. A device seen for the first time follows the same rule (collapsed when the total is above 64 and it carries no route).
+- Row header, sticky at the left: "In 9", the input name (click the pencil or double-click to rename, Enter saves, Escape cancels; `PUT /api/v1/channel-names`), a small level meter, and the current source as a button ("Band 3 Snare", or "Choose source" when not routed). The button opens the *source picker* for that input: a dialog with a search field and a list (`role="listbox"`) of every source channel grouped by device and source ("stage-mac / Band / 3 Snare"), plus "No source"; Enter or a click routes and closes. This works the same for keyboard, screen reader and mouse users and is the quickest way to reach a channel far to the right.
+- Cells: each cell is `role="gridcell"` containing one `<button>` with `aria-pressed` (true when routed) and an `aria-label` ("Input 9 FOH L, Band channel 3 Snare, routed, receiving"). A cell (input r, source channel c) shows the route state when r is routed from c: receiving = filled check mark; connecting = check mark with a spinner ring; out of time = check mark with an exclamation mark in a circle, tooltip with the route's `error` text ("Receive buffer too small for this source (needs at least 3 ms)."); waiting = hollow check mark with a clock icon and the tooltip "Waiting for source: Band on stage-mac (last seen 3 min ago)"; no audio = check mark with a warning triangle, tooltip "Connected but no audio is arriving. Check the network."; error = red cross, tooltip with the error. A route `warning` adds a small dot and the text to the tooltip. States never rely on colour alone. In a row that is routed, the other cells show a faint dash so the user sees the input is taken. A collapsed column's cell shows a dot (all its routes fine) or the worst state icon when any channel of the group feeds that row; it reads "3 inputs from Band" to screen readers.
 - Click an empty cell: route that source channel to that input (replacing the input's previous source). Click a routed cell: clear that input. Both apply at once (`POST /api/v1/routes/batch`), the live region announces the result ("Input 9 now receives Band channel 1 Kick"), and Undo can revert.
-- Shift+click a cell (r, c), or Shift+Enter on it: route 1:1 from there: channel c → input r, c+1 → r+1, … until the source's channels or the inputs run out (`map` op).
-- Drag: press on a cell and drag down and right; a diagonal preview from the start cell to the length max(rows dragged, columns dragged) + 1 is shown (clipped at the end of that source and at the last input); release applies the 1:1 routes; Escape or dragging up or left cancels.
-- Click a collapsed source or device cell: "Route Band 1-16 to inputs 9-24?" popover with [Route] [Cancel] (1:1 from the first channel of the group to that row).
+- Shift+click a cell (r, c), or Shift+Enter on it: route 1:1 from there (`map` op): channel c → input r, c+1 → r+1, … until the source's channels or the inputs run out. If the inputs run out first, the live region and a toast say so from the result's `notes` ("Routed 32 of 64 channels: this Mac has only 64 inputs."). (Shift+click in the Send tab's output picker selects a range; that is a different place with its own hint text.)
+- Drag: press on a cell and move. Nothing happens until the pointer has moved 4 CSS px (below that it is a click). Then the drag follows the pointer by whole cells from the start cell (r0, c0), with a live preview and a text line under the toolbar:
+  - down and right (at least one row and one column): a diagonal 1:1 of length max(rows, columns) + 1, clipped at the end of the start source (a drag never spans sources) and at the last input. Preview "Band 1-8 to inputs 9-16".
+  - straight down (rows ≥ 1, less than one column sideways): fan-out of channel c0 to inputs r0..r. Preview "Band 1 Kick to inputs 9-14".
+  - up, left, or sideways only: no action ("Release to cancel").
+  - Release applies; Escape cancels. Near an edge of the grid viewport (within 32 px) the grid scrolls in that direction at (32 − distance) / 32 × 24 px per animation frame, so long drags work in the virtualized grid. Drags cannot start on collapsed columns.
+- Click a collapsed source cell: popover "Route Band 1-16 to inputs 9-24?" [Route] [Cancel] (`map`). Click a collapsed device cell: popover listing the plan from a `map_host` dry computation done in the UI from the matrix data in API order ("CL5 : 1 to inputs 1-8, CL5 : 2 to inputs 9-16, CL5 : 3 to inputs 17-24, CL5 : 4 to inputs 25-32") [Route] [Cancel] (`map_host`).
 - Any action that replaces or removes more than one existing route asks first: "This replaces 5 existing routes." [Continue] [Cancel]. Single-cell actions never ask.
-- "Route 1:1…" dialog: source (select, grouped by device), first channel (default 1), first input (default the lowest unrouted input), count (default all), live preview text ("Band 1-16 to inputs 9-24, replaces 2 routes"). "Clear…" dialog: "Inputs from … to …", "All inputs from a source", "All routes" (the last confirms with "Clear all 48 routes?").
-- Undo: the UI keeps up to 20 inverse operation lists for this page; "Undo" and Cmd/Ctrl+Z apply the last one (`PUT /api/v1/routes` with the previous routes).
-- Search filters columns (source, device, channel label) and rows (input number or name) case-insensitively; matched channels' groups expand temporarily; "No matches" text when nothing matches.
-- Empty state (no sources): "No network sources yet. Sources appear here when other EtherAudio Macs or Dante or AES67 devices announce audio on this network. Check that this Mac is on the audio network." and a link "Add a source from an SDP file" (opens a dialog that pastes SDP text, `POST /api/v1/sources`).
-- Source menu (button on the source header): "Route 1:1 from input…", "Rename (label)", "Forget source" (only remembered ones; "Forget Band? Its 16 routes are removed."), "Show details" (addresses, SDP).
+- "Route 1:1…" dialog: sources (a checklist grouped by device, several can be ticked; ticking a device ticks its sources), first input (default the lowest unrouted input), and for a single source also first channel (default 1) and count (default all); live preview text ("CL5 : 1 to inputs 1-8, CL5 : 2 to inputs 9-16 … replaces 2 routes"; truncation stated). Several sources are sent as one `map_host` op with `sources` listed (same host) or as consecutive `map` ops (mixed hosts) in one batch. "Clear…" dialog: "Inputs from … to …", "All inputs from a source", "All routes" (the last confirms with "Clear all 48 routes?").
+- Undo: up to 20 entries for this page; each entry is the inverse ops built from the mutation's `before` (7.5). "Undo" and Cmd/Ctrl+Z (only while focus is not in a text field, `input`, `textarea` or `contenteditable`) send them with `if_revision` = the revision returned by that mutation; on 409 the entry is dropped and a toast says "Routing was changed somewhere else, so Undo is not available."
+- Search filters columns (source, device, channel label) and rows (input number or name) case-insensitively; matched channels' groups expand temporarily; "No matches" text when nothing matches. "Only sources in use" hides sources with no route to this Mac. The device chips show one device (or all).
+- Layout stability: a matrix update that changes the column set or order, the row set, or collapse state is held back while the pointer is over the grid, a drag is in progress, a popover or dialog is open, or keyboard focus is in the grid; a chip "New sources available. Update" appears instead, and the update is applied when the user clicks it or 2 s after none of these conditions holds. Updates that only change states, labels or meters apply at once. Focus is kept by identity (input, source key, channel), not by position.
+- Empty state (no sources): "No network sources yet. Sources appear here when other EtherAudio Macs, or Dante and AES67 devices, announce audio on this network. Check that this Mac is on the audio network. Dante devices must have AES67 turned on and an AES67 multicast flow created in Dante Controller (see the routing guide)." and a link "Add a source from an SDP file" (opens a dialog that pastes SDP text, `POST /api/v1/sources`).
+- Source menu (button on the source header): "Route 1:1 from input…", "Rename (label)", "Name channels…" (a dialog with one text field per channel, prefilled with the current label, the sender's label as placeholder; `PATCH /api/v1/sources/{key}` with `channel_labels`), "Forget source" (only remembered, not local: "Forget Band? Its 16 routes are removed."), "Show details" (addresses, packet time, minimum receive buffer, clock leader, SDP). The channel header also has the pencil to edit one channel label.
 - Performance: rows and columns are virtualized (only visible cells plus a margin of 8 are in the DOM), so 256 inputs x 1,024 source channels scroll smoothly; a full redraw of the visible part takes under 50 ms on an M1 (test 13.8 measures under 200 ms in headless Chromium).
 
 ### 12.3 Send tab
 
-- One card per send: name (rename inline), an on/off switch ("Sending" / "Off"), summary "Outputs 1-32 · 32 channels · 4 network streams · about 39 Mbit/s", the streams table (name, address:port, channels with output numbers, status: Sending / Error / Warning text), and buttons "Edit channels", "Advanced", "Delete" (confirm: "Delete Stage Mix? Receivers lose these 32 channels.").
-- "New send" dialog: Name (default: the hostname for the first send, else "Send N"); channel picker: the Mac's outputs as a grid of toggle buttons (number, name, live meter; click toggles, Shift+click selects a range, keyboard: arrows and Space), a text field accepting "1-32, 40" kept in sync with the grid, quick buttons "1-8", "1-16", "1-32", "1-64", "All", "None"; preview: "Sent as 4 network streams: Stage Mix 1-8, Stage Mix 9-16, Stage Mix 17-24, Stage Mix 25-32 (about 39 Mbit/s)" and the note "Dante and AES67 devices receive at most 8 channels per stream, so EtherAudio splits sends automatically." Create.
-- "Edit channels": the same picker with the current selection and a preview of what changes: added channels ("fill empty places first, then go at the end, so receivers stay connected"), removed channels ("become silent places so the other channels do not move"). "Advanced": channels per stream (1-8, warns that receivers of later streams may need re-routing), "Tidy up" (compact, same warning), per-stream name, address and port.
+- One card per send: name (rename inline), an on/off switch ("Sending" / "Off"), summary "Outputs 1-32 · 32 channels · 4 network streams · about 39 Mbit/s", the streams table (name, the outputs it carries in words ("Outputs 1-2, 4-8; place 3 silent"), address:port, status: Sending / Error / Warning text), and buttons "Edit channels", "Advanced", "Delete" (confirm: "Delete Stage Mix? Receivers lose these 32 channels." plus "3 routes on this Mac use it and are removed." when the send has local routes). Above the cards: "Total sent from this Mac: about 49 Mbit/s".
+- "New send" dialog: Name (default: `device_name` for the first send, else "Send N" with the smallest N not used as a name); channel picker: the Mac's outputs as a grid of toggle buttons (number, name, live meter; click toggles, Shift+click selects a range, keyboard: arrows and Space), a text field accepting "1-32, 40" kept in sync with the grid, quick buttons "1-8", "1-16", "1-32", "1-64", "All", "None"; preview: "Sent as 4 network streams: Stage Mix 1-8, Stage Mix 9-16, Stage Mix 17-24, Stage Mix 25-32 (about 39 Mbit/s)" and the note "Dante and AES67 devices receive at most 8 channels per stream, so EtherAudio splits sends automatically." Create. A 409 with `confirm` shows the API message in a dialog [Send anyway] [Cancel] and resends with `confirm: true`.
+- "Edit channels": the same picker with the current selection. Added outputs always go at the end ("New channels are added at the end, so everything already being received stays where it is"). Removed outputs become silent places ("so the other channels do not move"). The preview lists every place whose content changes ("Place 3 (Stage Mix 1-8 channel 3): Output 3 becomes silent", "Place 33 (new stream Stage Mix 33-40): Output 40"). Empty places are listed under "Empty places" with a "Fill…" button each, which asks "Put Output N in empty place 5? Devices receiving Stage Mix 1-8 channel 5 will hear it." and sends `place`.
+- "Advanced": channels per stream (1-8, warns that receivers of later streams may need re-routing), "Tidy up" (compact, same warning), per-stream name, address and port.
 - Output names can be edited in the picker (pencil per output) and appear on receivers as channel labels.
 
-### 12.4 Settings tab
+### 12.4 Presets tab
 
+A list of presets (name, saved date, route count) with "Load…", "Replace with current routing", "Delete", and a "Save current routing as…" button. "Load…" shows the dry-run result ("12 routes change, 3 are removed, 2 sources are missing: Band (stage-mac), CL5 : 3") with [Load] [Cancel]. Loading is undoable like any route change.
+
+### 12.5 Settings tab
+
+- Name of this Mac on the network (`device_name`), with the note "Other Macs show your sends under this name."
 - Device channels: two number fields (Outputs, Inputs, 1-256) with the presets of 10, [Apply]; confirmation as in 10; 409 handled with the conflicts list and "Remove them and apply". While restarting a banner shows progress, and when done "The audio device now has N outputs and M inputs."
-- Receive buffer: number field in ms (0.25-100, step 0.25) with [Apply], the note "Larger survives a busier network; smaller cuts delay. Changing it interrupts audio for a moment.", and the latency apps see ("Apps see 6.0 ms input and 3.0 ms output delay, plus their own buffer. For video sync at a Dante device, also add that device's latency.").
+- Receive buffer: number field in ms (0.25-100, step 0.25) plus preset buttons 3, 5, 10, 20, 50, [Apply], the note "Larger survives a busier network; smaller cuts delay. EtherAudio and Dante sources need at least 3 ms. Changing it interrupts audio for a moment.", a warning under 3 ms, and the latency apps see ("Apps see 6.0 ms input and 6.0 ms output delay, plus their own buffer.").
+- Delay at the receiving device (`playout_latency_ms`, 0-100, step 0.25): "Set this to the latency of the device that plays this Mac's audio (for another EtherAudio Mac: its receive buffer; for a Dante device: its latency setting), so apps can line up audio and video."
+- Lock routing (switch, same as the header padlock).
 - Network interface and clock (as 0.0.1), channel names tables (inputs and outputs, editable), sources added by SDP (list with Forget).
+- EtherAudio identity: node id shown under "Advanced", with "Make a new identity…" (confirm: "Other Macs will see this Mac's sends as new sources and their routes to this Mac must be set up again. Do this only on a Mac that was copied from another one."); shown prominently when `node_id_conflict` is set.
 
-### 12.5 Status tab
+### 12.6 Status tab
 
-The 0.0.1 channel map and meters (sized to the counts) and counter tables: per send stream (packets, underruns, start silence, skipped, send errors), per received stream (packets, lost, late, early, malformed, state), with short explanations ("Underruns: gaps while playing. Start silence: normal when playback starts.").
+The 0.0.1 channel map and meters (sized to the counts) and counter tables: per send stream (packets, underruns, start silence, skipped, send errors, bandwidth), per received stream (packets, written, lost, late, early, malformed, ignored = foreign, state, "stale" marker), with short explanations ("Underruns: gaps while playing. Start silence: normal when playback starts. Late or early: audio that arrived out of time, usually a clock problem or a receive buffer that is too small. Ignored: packets from another sender on the same address.").
 
-### 12.6 Accessibility (WCAG 2.1 AA)
+### 12.7 Accessibility (WCAG 2.1 AA)
 
-- The matrix is `role="grid"` with `aria-rowcount`/`aria-colcount` (virtualized) and `aria-rowindex`/`aria-colindex` on rendered cells, a roving tabindex, `aria-label` on each cell ("Input 9 FOH L, Band channel 3 Snare, routed, receiving") and `aria-pressed`.
-- Keyboard: arrows move, Home/End to row ends, Ctrl+Home/End to corners, PageUp/PageDown by a screen, Space or Enter toggles, Shift+Enter routes 1:1 from the cell, Delete or Backspace clears the focused row's route, `-`/`+` collapse/expand the focused column's source, Cmd/Ctrl+Z undo, Escape cancels drag or closes a dialog. Dialogs are `<dialog>` with focus kept inside and returned on close.
-- A polite live region announces route changes and errors. Visible focus ring (3:1 against neighbours). Text contrast at least 4.5:1, icons and cell borders at least 3:1, in light and dark (`prefers-color-scheme`). `prefers-reduced-motion` disables spinners' motion. Hit targets at least 24 x 24 CSS px (cells are 28 px).
+- The matrix is `role="grid"` with `aria-rowcount`/`aria-colcount` (virtualized) and `aria-rowindex`/`aria-colindex` on rendered rows and cells; each cell is a `gridcell` with one `<button aria-pressed>` (no `aria-pressed` or `aria-selected` on the gridcell itself); a roving tabindex on the buttons. Column headers are `columnheader`, row headers `rowheader`.
+- Keyboard: arrows move, Home/End to row ends, Ctrl+Home/End to corners, PageUp/PageDown by a screen, Space or Enter toggles, Shift+Enter routes 1:1 from the cell, Delete or Backspace clears the focused row's route, `-`/`+` collapse/expand the focused column's source, Cmd/Ctrl+Z undo (only outside text fields), Escape cancels drag or closes a dialog. Dialogs are `<dialog>` with focus kept inside and returned on close. The source picker of each row header is the non-grid way to route.
+- A polite live region announces route changes, truncation notes and errors. Visible focus ring (3:1 against neighbours). Text contrast at least 4.5:1, icons and cell borders at least 3:1, in light and dark (`prefers-color-scheme`). `prefers-reduced-motion` disables spinners' motion. Hit targets at least 24 x 24 CSS px (cells are 28 px).
 
-### 12.7 Words
+### 12.8 Words
 
-Plain labels everywhere: "Send from this Mac", "Receive into this Mac", "Input", "Output", "Source", "Waiting for source", "No audio arriving". Technical terms (multicast, SDP, AES67) only under "Advanced" and "Show details". No em dashes.
+Plain labels everywhere: "Send from this Mac", "Receive into this Mac", "Input", "Output", "Source", "Device", "Place", "Waiting for source", "No audio arriving", "Out of time", "Presets", "Lock routing". Technical terms (multicast, SDP, AES67, PTP) only under "Advanced" and "Show details", and in the Dante hints. No em dashes.
 
-### 12.8 Brand slot
+### 12.9 Brand
 
-- Colours are CSS custom properties in `style.css` (`--bg`, `--panel`, `--panel-2`, `--line`, `--fg`, `--fg-2`, `--fg-3`, `--accent`, `--accent-ink`, `--focus`, `--ok`, `--warn`, `--bad`, `--lead`, meter colours, plus `--brand-font` defaulting to the system font) with light and dark sets. `/brand.css` is loaded after `style.css` and only overrides these variables (light and dark); the built-in default is an empty file.
-- One logo slot: `/brand/logo.svg` (height 28 px in the header, width auto). `/brand/favicon.svg` is the page icon. Defaults are the current EtherAudio mark.
-- Files live in `crates/ea-engine/ui/brand/` (`brand.css`, `logo.svg`, `favicon.svg`) and are embedded with `include_str!`; SVGs are served as `image/svg+xml` and must not contain scripts (a test checks for `<script` and `on…=` attributes).
-- App: `macos/app/Resources/AppIcon.icns` and `StatusIconTemplate.png` / `StatusIconTemplate@2x.png` (18 x 18 pt template: black with alpha).
-- Source of these files: the brand kit (`EtherAudio-brand-kit`), committed under `assets/brand/EtherAudio-brand-kit/` as delivered; the UI and app files above are derived from it (SVG logo, colour values into `brand.css` with contrast checked by 13.8, icns built with `iconutil` on the Mac). As of this spec the kit is not in the repository or the build container; until it is, the defaults above ship and nothing else changes when it arrives.
+The brand kit is `EtherAudio-Brand-Kit/` (section 2): `brand-guide.md`, `braided-signal.png` (520 x 520 RGB, the symbol on a dark rounded tile, no alpha channel), `wordmark.svg` ("Ether" in Ether white, "Audio" in the signal gradient, as SVG text in Avenir Next), `horizontal-lockup.svg` (symbol plus wordmark; it references the PNG by relative `href`, which browsers do not load inside an SVG used as an image, so it is not used directly). Rules from the guide that bind the builders: use the symbol alone for the app icon and small surfaces; the wordmark for the product name in larger UI and never narrower than 180 px (below that, the symbol alone); clear space of about one ribbon width; full colour on dark surfaces; on light surfaces put the mark on a deep Midnight tile.
+
+Palette (from the guide): Midnight `#080B1D`, Ether white `#F5F7FF`, Signal teal `#36D8D2`, Signal blue `#238CFF`, Signal violet `#7776FF`, Signal magenta `#D45AF2`, Signal amber `#FFAB50`. Measured contrast: teal 11.1:1 and blue 5.8:1 on Midnight; blue 3.1:1 and violet 3.4:1 on Ether white (too low for text). So light mode uses darker derived tones for text-bearing accents.
+
+Web UI (builder C):
+- Colours are CSS custom properties in `style.css` (`--bg`, `--panel`, `--panel-2`, `--line`, `--fg`, `--fg-2`, `--fg-3`, `--accent`, `--accent-ink`, `--focus`, `--ok`, `--warn`, `--bad`, `--lead`, meter colours, `--brand-band` (header background), `--brand-band-fg`, `--brand-gradient`, `--brand-font`) with light and dark sets. `style.css` keeps neutral defaults; `/brand/brand.css`, loaded after it, sets the brand values:
+  - dark: `--bg` Midnight `#080B1D`, `--panel` `#10152E`, `--fg` Ether white `#F5F7FF`, `--accent` teal `#36D8D2`, `--accent-ink` Midnight, `--focus` teal, `--warn` amber `#FFAB50`;
+  - light: `--bg` Ether white, `--panel` `#FFFFFF`, `--fg` Midnight, `--accent` `#0A62D0` (derived dark signal blue, 5.4:1 on Ether white; white text on it 5.7:1), `--accent-ink` `#FFFFFF`, `--focus` `#5452E0` (derived violet), `--warn` `#9A5A00`;
+  - both: `--brand-band` Midnight, `--brand-band-fg` Ether white, `--brand-gradient` `linear-gradient(90deg, #36D8D2 0%, #7776FF 48%, #D45AF2 76%, #FFAB50 100%)` used only as a 3 px rule under the header band (decoration, never information), `--brand-font` `"Avenir Next", Avenir, -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif` for headings and the header only (body text stays the system font). `--ok` and `--bad` stay semantic (green, red) with checked contrast.
+- `/brand/wordmark.svg` = the kit's `wordmark.svg` unchanged except: the empty `<rect>` and `role`/`aria-label` attributes may stay; no scripts or event attributes (13.8 checks). Shown 40 px tall in the header (about 185 px wide, above the 180 px minimum).
+- `/brand/symbol-32.png`, `symbol-64.png`, `symbol-128.png`: the kit's `braided-signal.png` resized (Lanczos) to 32, 64 and 128 px, with the area outside the rounded tile made transparent (an alpha mask of a rounded square with corner radius 22.5 % of the size, matching the tile). Made by `crates/ea-engine/ui/brand/make-brand.py` (Python 3 + Pillow, run by hand on Linux or a Mac, committed together with its output; the engine build does not run it). The 64 px file is also the favicon (`<link rel="icon" href="/brand/symbol-64.png" type="image/png">`).
+- The engine embeds exactly the files listed in 7.8. When the kit changes, only these files and `brand.css` change.
+
+App and driver (builder D produces, builder A consumes the iconset read-only):
+- `macos/app/Resources/AppIcon.iconset/` with the standard names (`icon_16x16.png`, `icon_16x16@2x.png`, … `icon_512x512@2x.png`): the symbol placed on a transparent 1024 canvas at 824 x 824 centred (the macOS app icon grid), scaled with Lanczos from the 520 px master (sizes above 520 px are upscaled and slightly soft; a 1024 px master from the designer would replace the input of the script, nothing else), corners outside the tile transparent as above. `build-app.sh` turns it into `AppIcon.icns`.
+- `macos/app/Resources/StatusIconTemplate.png` (18 x 18) and `StatusIconTemplate@2x.png` (36 x 36): a template image (black with alpha only) of the braid: a lemniscate (figure eight lying down) drawn as two crossing ribbons with a gap at the crossing to suggest over-under, stroke 1.6 pt, generated from its parametric curve by `macos/app/Resources/make-icons.py` (Pillow), which also makes the iconset; both committed.
+- Driver: `DeviceIcon.icns` built from the same iconset (9.1), shown by Audio MIDI Setup for the EtherAudio device.
 
 ## 13. Tests
 
-Every part ships with tests; nothing merges with a failing test. "Linux" tests run in the container (`cargo test`, `ctest`, `run-tests.sh`, Node/Playwright); "Mac" checks are done by the owner and listed in FIRST-MAC-TEST.md.
+Every part ships with tests; nothing merges with a failing test. "Linux" tests run in the container (`cargo test`, `ctest`, `run-tests.sh`, Node/Playwright); "Mac" checks are done by the owner and listed in FIRST-MAC-TEST.md. The owner of each test is the builder who owns its file (14).
 
-### 13.1 ea-core
-- shm v2: every header offset of section 3 (new ones included), constants, `rec_ring_offset`/`total_size` for the five table rows, validation rejects counts 0 and 257, wrong rec offset, wrong total, mapping smaller than total, version 1; rings of P and R channels do not overlap and end at total_size; the C header and Rust constants agree (extended `play_constants_match_c_header`). `init_header` with (1,1), (64,64), (256,256).
+### 13.1 ea-core (A)
+- shm v2: every header offset of section 3 (new ones included: 228..256), constants, `rec_ring_offset`/`total_size` for the five table rows, validation rejects counts 0 and 257, wrong rec offset, wrong total, mapping smaller than total, version 1; rings of P and R channels do not overlap and end at total_size; the C header and Rust constants agree (extended `play_constants_match_c_header`). `init_header` with (1,1), (64,64), (256,256), writing 228/232/236 before magic.
 - l24: `encode_l24_from_ring_slots` with −1 slots and ring wrap; `decode_to_ring_mapped` with fan-out (one channel to three inputs), skipped channels, L16 and L24, wrap; both allocation-free (no Vec in the functions).
-- SDP: exact text of a generated stream with all five EtherAudio lines and with labels/unused omitted; labels percent-encoding round trip (`|`, `%`, control characters, multi-byte UTF-8); malformed EtherAudio lines yield `ea: None` or empty labels/unused without failing the parse; a Dante-style SDP and every 0.0.1 parser test still pass unchanged.
+- SDP: exact text of a generated stream with all five EtherAudio lines and with labels/unused omitted; the group line has the form `{send_id} {part} {first}`; labels percent-encoding round trip (`|`, `%`, control characters, multi-byte UTF-8); malformed EtherAudio lines yield `ea: None` or empty labels/unused without failing the parse; `frames_per_packet()` from framecount and from ptime (1, 0.125, 0.333 ms); Dante-style `i=2 channels: TxChan 0, TxChan 1` gives two labels, a count mismatch or free text gives none; a Dante-style SDP and every 0.0.1 parser test still pass unchanged.
 - Mach: request/reply layout tests unchanged; BAD_VERSION for proto_version 1.
 
-### 13.2 Config and migration
-- v1 → v2: the 0.0.1 default file (one tx stream) gives send `tx-1` with stream id `tx-1`, same dest/port, name "{hostname} 1-8", same `session_id_for`; a blank-name tx stream gets the frozen computed name; rx streams become manual sources and routes; overlapping rx ranges (later wins, note); disabled rx stream (source kept, no routes); unparsable rx SDP dropped; backup file written once; loading the migrated file again changes nothing. `PUT /api/v1/config` with a v1 body migrates.
-- v2 validation: one test per rule of 7.1 and 7.5 (counts, names, slots duplicates and range, trailing null, streams count and order, duplicate stream ids, (dest, port) clash, reserved ports and groups, route input/channel bounds, unknown source key, node_id format, 64 sends / 256 streams limits).
+### 13.2 Config and migration (B)
+- v1 → v2: the 0.0.1 default file (one tx stream) gives send `tx-1` named "{hostname}" with stream id `tx-1`, explicit part name "{hostname} 1-8", same dest/port, same `session_id_for`; adding outputs 9-16 to it gives part 2 named "{hostname} 9-16"; a stream named "foh-mac 9-16" gives send "foh-mac" (or "foh-mac 2" if taken); a blank-name tx stream gets the frozen computed name; `device_name` "EtherAudio" becomes the hostname; `next_send_seq` after `send-7` is 8.
+- The owner's 0.0.1 loop config as fixture (TX `tx-1` outputs 1-8 on 239.69.x.1:5004, RX stream with that stream's own SDP on inputs 9-16): migrates to routes 9..16 from `ea-{node}-tx-1` channels 1..8, no remembered source.
+- rx streams from another 0.0.1 sender become manual `aes67-` sources and routes; overlapping rx ranges (later wins, note); disabled rx stream (source kept, no routes); unparsable rx SDP dropped; backup file written once; loading the migrated file again changes nothing. `PUT /api/v1/config` with a v1 body migrates.
+- v2 validation: one test per rule of 7.1 and 7.5 (counts, names, send name uniqueness, slots duplicates and range, trailing null, streams count and order, duplicate stream ids including retired ids, (dest, port) clash, reserved ports and groups, route input/channel bounds, unknown source key, local send keys accepted, node_id format, 64 sends / 256 streams / 32 presets / 512 host labels limits, latency ranges).
 
-### 13.3 Sends and packing
-- create 1-32 → 4 parts named "X 1-8" … "X 25-32" with ids `{send}.1..4`; add 33-40 → part 5 added, parts 1-4 unchanged (id, dest, port, name); add 41 → part 6; remove 3 → slot 3 empty, part 1 still 8 channels with `unused` [3]; add 50 → fills slot 3; remove 41 → part 6 removed (SAP deletion); remove everything → 400; cps 8 → 4 repack keeps part 1..n ids/dests; compact; custom part name kept across edits; property test (random add/remove sequences): no existing slot ever changes its output, no existing part ever changes id/dest/port.
+### 13.3 Sends and packing (B)
+- create 1-32 → 4 parts named "X 1-8" … "X 25-32" with ids `{send}.1..4`; add 33-40 → part 5 added, parts 1-4 unchanged (id, dest, port, name, and their SDP text, session_version and SAP msg id hash byte-identical); add 41 → part 6; remove 3 → place 3 empty, part 1 still 8 channels with `unused` [3], parts 2-6 SDP unchanged; add 50 → appended as place 42 (place 3 stays empty); `place(3, 51)` → place 3 carries 51 and only part 1 changes; `place` on a non-empty place → 400; remove 41 and 42 → part 6 removed (SAP deletion, retired entry); remove everything → 400; renaming an output changes only the parts carrying it; cps 8 → 4 repack keeps part 1..n ids/dests; compact; custom part name kept across edits; property test (random add/remove/place sequences): no existing place ever changes its content except through `place`, no existing part ever changes id/dest/port.
+- Send ids: create, delete, create → ids `send-2`, `send-3` (never `send-2` again); the deleted send's dests are not given to the new send's parts; a part re-created with a retired id gets its old dest back; 65 retirements keep the newest 64.
+- Bandwidth: 8 channels 9.6, 32 channels 38.6, totals; the 100 Mbit/s and wireless gates return 409 with `confirm`, pass with `confirm: true`, and never trigger on loopback or on a change that lowers the total.
 - Channel list parser and formatter (valid and invalid inputs, messages).
 
-### 13.4 Sources, routes and the receive plan
-- Aggregation: two parts of one EtherAudio send form one source with total and labels; local sends appear without SAP; AES67 stream becomes a source; host grouping and labels.
+### 13.4 Sources, routes and the receive plan (B)
+- Aggregation: two parts of one EtherAudio send form one source; channel count from parts (no total in the SDP); local sends appear without SAP; AES67 stream becomes a source with Dante `i=` labels; user channel labels win over sender labels; host grouping, host labels and `device_name` as host label.
+- Order: hosts and sources follow `natsort::cmp` ("CL5 : 2" before "CL5 : 10", local first); a source going absent keeps its index; `natsort::cmp` unit tests (digits, leading zeros, case, ties).
 - Matching: same identity; IP change re-match by name and channel count (unique only); ambiguous names do not match; collision suffix.
-- Route ops: each op, bounds, `map` clipping, all-or-nothing on an error in a later op, fan-out.
-- Plan: routes over 3 sources → expected subscriptions and channel maps; unplaced routes; >256 subscriptions → error state; waiting source uses stored SDP; updated announcement with a new address re-subscribes; a route change on a subscribed stream reuses the same `Arc<RxRuntime>` (pointer equality) and keeps its counters.
-- Route states over time with a fake clock (receiving, connecting, no_audio, waiting, error).
-- Released inputs: changing input 5's source zeroes channel 5 ahead of now in the rec ring.
+- Re-key: a remembered `aes67-` source from a 0.0.1 sender plus a present stream with the same `o=` and EtherAudio metadata (part 2, first 9) → routes `(aes67, c)` become `(ea, 8 + c)`, presets too, label kept, config saved, one log line; the same for a local part.
+- Node conflict: two present streams with the same node, send and part from two addresses → the remembered origin wins, warning on source and host.
+- Pruning: clearing the last route of a waiting source keeps it; it is pruned only after 24 h absent with no label, preset or route; a forgotten source is tombstoned and a `set` within 10 min restores it.
+- Route ops: each op including `map_host` (4 Dante-style 8-channel flows from one IP, named "CL5 : 1" … "CL5 : 4", routed to inputs 1-32 in one op; `sources` subset; truncation note when inputs run out), bounds, `map` clipping and notes, all-or-nothing on an error in a later op, fan-out, `before` lists exactly the changed inputs, inverse ops restore the previous routes, `if_revision` mismatch → 409 and nothing applied.
+- Presets: save, apply (dry run changes nothing; apply returns counts and `before`), missing sources skipped, inputs above the count skipped, sources referenced by presets not pruned.
+- Lock: every endpoint of the 7.5 list returns 423 while locked; the allowed ones work.
+- Plan: routes over 3 sources → expected subscriptions and channel maps; unplaced routes; >256 subscriptions → error state; waiting source uses stored SDP with `origin_filter` = its `o=` address; a stale subscription is not created when another origin announces the same dest:port (warning); updated announcement with a new address re-subscribes; a route change on a subscribed stream reuses the same `Arc<RxRuntime>` (pointer equality) and keeps its counters; a stale subscription becoming present keeps its runtime and clears the filter.
+- Route states over time with a fake clock and fake counters: receiving (written recently), out_of_time (accepted but not written; and late ratio > 50 % with ≥ 20 packets) with each of the three messages (buffer too small, different clock, generic), waiting, connecting, no_audio, error, and the evaluation order.
+- Clock comparison: same, different (other GM), different (other domain), unknown (no refclk, not locked, PTP off), local same; host aggregation.
+- Matrix revision: two builds 2 s apart with only `last_seen_unix_ms` changed give the same revision; a state change gives a new one.
 
-### 13.5 Engine real time and integration (Linux, loopback)
+### 13.5 Engine real time and integration (Linux, loopback) (B)
 - Counter classification (7.7): timeline beginning mid-packet → start_silence; closed window while running → start_silence; a gap during steady play → underrun; new timeline during the copy → start_silence; lapped copy → underrun; driver idle → neither.
-- Loopback audio test (extends `engine_audio.rs`): config 16 outputs x 40 inputs; send "Test" with outputs 1-16 (2 parts) on 127.0.0.1-reachable groups; a fake driver (`shm tone` logic) writes a distinct tone per output; routes: Test channel 3 → input 40, channel 1 → inputs 2 and 3 (fan-out), channels 9-16 → inputs 21-28 (map); verify the per-input tones in the rec ring, silence on unrouted inputs, 0 lost/late after warm-up; remove a route → that input goes silent within the receive buffer.
+- Receive checks: a stale 8-channel SDP subscription on a group where a 2-channel sender sends from another address gives silence on the routed inputs and `foreign` counts; the same from the right address but 2-channel packets gives silence and `malformed` counts; a second SSRC interleaved with the locked one is dropped (`foreign`); after the locked SSRC stops for 200 ms the new one is accepted (`relocks` 1).
+- Loopback audio test (extends `engine_audio.rs`): config 16 outputs x 40 inputs; send "Test" with outputs 1-16 (2 parts) on 127.0.0.1-reachable groups; a fake driver (`shm tone` logic) writes a distinct tone per output; routes: Test channel 3 → input 40, channel 1 → inputs 2 and 3 (fan-out), channels 9-16 → inputs 21-28 (map); verify the per-input tones in the rec ring, silence on unrouted inputs, 0 lost/late after warm-up, route states `receiving`; remove a route → that input goes silent within the receive buffer.
+- Receive buffer too small: the same loop with `rx_latency_ms` 1 → 100 % of packets late, routes `out_of_time` with "Receive buffer too small for this source (needs at least 3 ms)."; back to 5 ms → `receiving`.
+- Released inputs: changing input 5's source zeroes channel 5 over [M_now, M_now + rec_latency + 528) and nothing beyond; early packets beyond `M_now + rec_latency + 480` are counted early.
 - Region geometry: engine started with 8 x 4 → header counts, total_size 790,528 (4096 + 65536 × 12), meters lengths 8 and 4, `channels_play` 8 in status.
-- `rx_latency_ms` change → header `rec_latency_frames` updated, new table published.
-- Channel change: `PUT /api/v1/device/channels` → 200, saved config, `restart_requested()` true, `restart_pending` in status; unchanged counts → no restart; shrink with conflicts → 409 with the lists; with prune → routes/slots/names removed.
+- `rx_latency_ms` / `playout_latency_ms` change → header 228/232 updated, new table published.
+- Driver state: a fake driver that writes 240..256 and `driver_flags` bit 1 on each new region (as 9.3) → `in_sync` true within 1 s after an engine restart with unchanged counts, and no change requested; with bit 0 set → `updating` true, `in_sync` false.
+- Channel change: `PUT /api/v1/device/channels` → 200, saved config, `restart_requested()` true, `restart_pending` in status; unchanged counts → no restart; shrink with conflicts → 409 with the lists; with prune → routes/places/names removed.
+- Load test (`#[ignore]` by default, run in CI and by builders before hand-over with `cargo test -- --ignored load_`): 32 send parts (256 outputs) and 32 receive subscriptions on loopback for 20 s. Pass: 0 lost and 0 late after a 2 s warm-up. Reported (printed, not asserted): engine CPU time / wall time (getrusage), max rx and tx wake duration. The numbers go into the builder's hand-over report and FIRST-MAC-TEST records the Mac measurement; no CPU target is claimed before it is measured.
 
-### 13.6 API
-- Every endpoint of 7.8: success shape (field names exactly as specified), 400/404/405/409/410/415/403 cases; Host and Origin guards and Content-Type rule on every new mutating endpoint; `deny_unknown_fields`; percent-decoded keys with dots; `revision` stable for identical state and different after a change; CSP and other headers on UI files; brand SVG served with `image/svg+xml`.
+### 13.6 API (B)
+- Every endpoint of 7.8: success shape (field names exactly as specified), 400/404/405/409/410/415/423/403 cases; Host and Origin guards and Content-Type rule on every new mutating endpoint; `deny_unknown_fields`; percent-decoded keys with dots; `revision` unchanged for two calls 2 s apart with no change and different after a change; `config_revision` increments on every change and carries the engine instance; CSP and other headers on UI files; exactly the 7.8 UI file list is served with the listed content types; `brand/wordmark.svg` served as `image/svg+xml`, PNGs as `image/png`.
 
-### 13.7 Driver (Linux unit tests, `ctest`)
-- C header v2 static asserts and offsets (test_shm_header.c); `ValidateHeader` cases as 13.1; ring helpers with strides 1, 2, 64, 256 and wrap; `PlaybackWriter`/`ReadRecord` with P ≠ R; IO refusal when counts differ from `ioChannels`; `SettingsFromHeader` and `ClampStored` (ranges, zero values keep current); existing play-ring tests pass with P = 64 and P = 3.
+### 13.7 Driver (Linux unit tests, `ctest`) (A)
+- C header v2 static asserts and offsets (test_shm_header.c), including 256; `ValidateHeader` cases as 13.1; ring helpers with strides 1, 2, 64, 256 and wrap; `PlaybackWriter`/`ReadRecord` with P ≠ R; IO refusal when counts differ from `ioChannels`; `SettingsFromHeader` (ranges, 0 play latency valid, invalid values keep applied) and `ClampStored`; `WriteApplied` writes values before flags and sets bit 1 always, bit 0 only when differing (a region with unchanged settings ends with bit 0 clear after the first tick: the in-sync-after-restart case); `PreferredChannelLabels` for 1, 2, 3, 32, 256 and `PreferredStereoPair` for 1 and 2; existing play-ring tests pass with P = 64 and P = 3.
 - Clean build check: the Linux test targets build with `-Werror`.
 
-### 13.8 Web UI (Node + Playwright, mocked API like `ui-status-errors.js`)
-- Matrix render from a fixture (this Mac's send, one EtherAudio Mac with 32 channels, one Dante-style AES67 stream, one waiting remembered source); click routes and the right batch request is sent; click on a routed cell clears; Shift+click maps 1:1 to the end of the source; drag diagonal of 4; collapse/expand and the collapsed cell click popover; confirmation appears only when replacing more than one route; Undo restores; search filters rows and columns; keyboard navigation (arrows, Space, Shift+Enter, Delete) and `aria-label`/`aria-pressed` values; live region text; waiting/no audio/error icons and tooltips.
-- Send tab: create with "1-32" → preview lists 4 streams; edit preview texts; Settings: channel change flow with 409 and prune; latency validation message.
-- Performance: fixture with 256 inputs and 128 sources x 8 channels renders the first screen in under 200 ms and keeps fewer than 3,000 cells in the DOM.
-- Budget: the four UI files total ≤ 200,000 bytes; brand files ≤ 100,000 bytes; no external URLs (`http://`/`https://` outside comments), no inline `<script>` content or `style=` attributes, no U+2014 anywhere in UI files, CLI sources and Swift sources.
-- Contrast: a script computes WCAG contrast for the text/background and icon/background variable pairs in light and dark (and with `brand.css` applied) and fails below 4.5:1 (text) or 3:1 (icons, focus ring).
-- `e2e-real.js` against a real engine on Linux: create a send, route it to inputs through the matrix, see "Receiving".
+### 13.8 Web UI (Node + Playwright, mocked API like `ui-status-errors.js`) (C)
+- Fixtures follow 7.8 exactly (C keeps them in `ui/test/fixtures/`); they include: this Mac's send, one EtherAudio Mac with 32 channels and labels, four Dante-style 8-channel AES67 flows from one IP ("CL5 : 1" … "CL5 : 4") with `i=` labels, one waiting remembered source, one `out_of_time` route with a "different clock" source.
+- Matrix: render; click routes and the right batch request (with `if_revision`) is sent; click on a routed cell clears; Shift+click maps 1:1 to the end of the source and announces truncation from `notes`; drag diagonal of 4; vertical drag = fan-out of 4; a 3 px move is a click; drag autoscroll moves the viewport; collapse/expand and the collapsed source and device popovers (device: one `map_host` op routing the four CL5 flows to inputs 1-32 in one action); "Route 1:1…" with several sources; confirmation appears only when replacing more than one route; Undo sends inverse ops from `before`, and a 409 drops the entry with the toast; Cmd/Ctrl+Z in the search box does not undo routes; search filters rows and columns; device chips and "Only sources in use"; layout updates are deferred while hovering the grid and the chip appears; collapse defaults for a fixture above 64 channels; source picker from the row header routes an input; host rename and channel label rename send the right PATCH; lock state makes the grid read-only and 423 shows the message.
+- ARIA: grid roles, `aria-pressed` on the cell buttons and never on gridcells, `aria-label` text, live region text, row header picker is a button; waiting/no audio/out of time/error icons and tooltips.
+- Send tab: create with "1-32" → preview lists 4 streams; Edit channels preview for an added output (appended) and a removed one (silent place); "Fill…" flow sends `place`; bandwidth 409 → confirmation dialog → resend with `confirm: true`. Presets tab: save, dry run text, load. Settings: channel change flow with 409 and prune; latency validation message and the under-3-ms warning; playout field; device name.
+- Performance: fixture with 256 inputs and 20 hosts with 128 sources x 8 channels renders the first screen in under 200 ms, keeps fewer than 3,000 cells in the DOM, and with the collapse defaults shows at least the device headers of all 20 hosts readable (each header's first 12 characters visible, checked through bounding boxes).
+- Budget: the four UI files total ≤ 200,000 bytes; served brand files ≤ 100,000 bytes; no external URLs (`http://`/`https://` outside comments and the SVG `xmlns`), no inline `<script>` content or `style=` attributes, no `<script` or `on…=` in SVGs, no U+2014 anywhere in UI files, CLI sources and Swift sources.
+- Contrast: a script computes WCAG contrast for the text/background and icon/background variable pairs in light and dark, with `style.css` alone and with `brand/brand.css` applied, and fails below 4.5:1 (text) or 3:1 (icons, focus ring); the header band pair (Ether white on Midnight) is included.
+- `e2e-real.js` against a real engine on Linux: create a send, route it to inputs through the matrix, see "Receiving"; set the receive buffer to 1 ms and see "Out of time" with the buffer message; back to 5 ms.
 
-### 13.9 App and Mac checks
-- Swift tests (`run-tests.sh`): decoding the v2 status (and a 0.0.1 status still decodes); presenter lines for device size, receive buffer, routes and the not-in-sync warning; preset list and check-mark logic; 409 conflict text.
-- Mac (owner, FIRST-MAC-TEST.md 0.0.2): build all with `EA_WARNINGS_AS_ERRORS=ON` and no libASPL warnings; upgrade install over 0.0.1 keeps the old send (Dante still subscribed) and old receive routes; Audio MIDI Setup shows 64/64; change to 128 x 32 from the menu bar app: engine restarts, Audio MIDI Setup shows 128 out / 32 in without restarting coreaudiod, `etheraudio device` shows `in_sync`; change back; change the receive buffer 5 → 10 ms: `etheraudio device` shows Core Audio input latency 480 and a short dropout only; a 32-channel send appears in Dante Controller as 4 AES67 flows named "… 1-8" to "… 25-32" and a Dante device can subscribe; route a Dante flow and another Mac's send through the matrix, unplug and replug the cable and reboot the sender: routes return to "Receiving" by themselves; local loopback route plays; start and stop playback 10 times: `underruns` stays 0 and `start_silence` grows; 256 x 256 runs with an M1 Pro at under 10 % CPU for the engine with 32 send streams and 32 received streams.
+### 13.9 App and Mac checks (D)
+- Swift tests (`run-tests.sh`): decoding the v2 status (and a 0.0.1 status still decodes); presenter lines for device size, receive buffer, routes (including out of time counts), lock, node-id conflict and the not-in-sync warning; preset list and check-mark logic for channels and receive buffer (custom value case); 409 conflict text; presets submenu dry-run text.
+- Icons: `make-icons.py` output exists with every iconset size and the template images are black with alpha only (checked by a small Python test run from `run-tests.sh` when Pillow is available, skipped otherwise).
+- Mac (owner, FIRST-MAC-TEST.md 0.0.2, each item recorded as passed, failed or measured):
+  1. Build all with `EA_WARNINGS_AS_ERRORS=ON` and no libASPL warnings.
+  2. Upgrade install over 0.0.1 keeps the old send (Dante still subscribed) and the old receive routes: the 0.0.1 loop (outputs 1-8 to inputs 9-16) shows as a route from "This Mac" in state Receiving; a route from another 0.0.1 Mac keeps working before and after that Mac is upgraded.
+  3. Audio MIDI Setup shows 64/64 and the EtherAudio device icon; the app icon and menu bar icon look right in light and dark menu bars.
+  4. Change to 128 x 32 from the menu bar app: engine restarts, Audio MIDI Setup shows 128 out / 32 in without restarting coreaudiod, "Configure Speakers" offers 128 output and 32 input channels, `etheraudio device` shows in sync; change back; restart the engine (`sudo launchctl kickstart -k system/church.thebarn.etheraudio.engine`) with unchanged counts: no "has not picked up the change" warning and no dropout beyond the restart.
+  5. Receive buffer 5 → 10 ms: `etheraudio device` shows Core Audio input latency 480, a short dropout only. Set 1 ms: routed inputs show "Out of time" with the buffer message.
+  6. A 32-channel send appears in Dante Controller as 4 AES67 flows named "… 1-8" to "… 25-32" and a Dante device can subscribe; with a Dante device subscribed to part 1, add 8 channels to the send: no dropout on part 1 (Dante Controller shows no re-subscription).
+  7. Capture a Dante AES67 SDP (`etheraudio streams --json`), check that its channel names appear in the matrix, and hand the capture to the developers as a parser test fixture (it confirms or corrects the `i=` format of 5).
+  8. Route four Dante flows of one device to inputs 1-32 by clicking the collapsed device; route another Mac's send; unplug and replug the cable and reboot the sender: routes return to "Receiving" by themselves. Put the Dante device on another clock leader (or PTP off): its column shows "Different clock" and the routes "Out of time".
+  9. Local loopback route plays. Start and stop playback 10 times: `underruns` stays 0 and `start_silence` grows.
+  10. Presets: save, change routes, load; lock routing and check that the grid and the CLI refuse changes.
+  11. Measure engine CPU (Activity Monitor or `top -pid`) at 64 x 64 with the default send and 8 routes, and at 256 x 256 with 32 send parts and 32 received streams, on the M1 Pro and the Mac mini; record the numbers (no pass mark in 0.0.2). Note whether the switches do IGMP snooping.
 
 ## 14. Build split for 0.0.2
 
-Four parallel builders, one area each; the JSON shapes of 7.8 and the structures in 3, 5.1, 7.3 and 7.6 are the interfaces between them.
+Four builders work in parallel. The interfaces between them are: the shm layout and C header (3, 9), the `ea_core` Rust APIs listed below, the JSON of 7.8 and the CLI of 8, the UI file list of 7.8, and the icon files of 12.9. Nobody invents a field, endpoint, file name or constant that is not in this spec; if one is missing, the builder stops and reports it (the architect updates the spec), or, if it is private to the builder's own files, keeps it private.
 
-| Builder | Owns | Depends on |
+### 14.1 Build ownership
+
+A builder edits only the files it owns. Reading anything is fine. New files go only under the owner's paths.
+
+| Builder | Owns (may create, change, delete) | Must not touch |
 | --- | --- | --- |
-| A: core and driver | `ea-core` (shm v2, mach version, l24 slot/mapped functions, SDP metadata), `macos/driver/**`, version bumps, packaging and FIRST-MAC-TEST.md 0.0.2 section | spec only |
-| B: engine | `ea-engine/src/**` (config v2, migration, sends, sources, routing, tx/rx, SAP, status, device and latency, restart, all HTTP endpoints), engine tests | A's `ea-core` APIs as specified (stub them locally until A lands) |
-| C: clients | `ea-cli/**`, `macos/app/**` | the JSON of 7.8 (test against fixtures) |
-| D: web UI | `ea-engine/ui/**` (including brand slot and UI tests), docs/ROUTING.md screenshots if any | the JSON of 7.8 (mocked API); B embeds the files (`include_str!` list of 7.8) |
+| A: core and driver | `crates/ea-core/**` (shm v2 incl. new header fields and accessors, `mach_ipc` version 2, `l24` slot and mapped functions, SDP: `EaMeta` new form, `channel_labels` from Dante `i=`, SAP unchanged), `macos/driver/**` (C header v2, `DriverCore.hpp` helpers of 9.2/9.3, `EtherAudioDevice` channel counts, latencies, per-scope layout and stereo pair, `WriteApplied` on every mapping and tick, storage keys, device icon, CMake warnings and `EA_WARNINGS_AS_ERRORS`, driver README and tests), root `Cargo.toml` and `Cargo.lock` (version 0.0.2; no new crates.io dependencies for anyone in 0.0.2) | engine, CLI, UI, app, packaging, docs |
+| B: engine and CLI | `crates/ea-engine/src/**`, `crates/ea-engine/tests/**`, `crates/ea-engine/Cargo.toml`, `crates/ea-cli/**` (config v2, migration, sends, sources, natsort, routing, presets, lock, plan, rx/tx changes incl. receive checks and route states, SAP and node-id conflict, status, device and latency, restart, every HTTP endpoint and the embedding of the 7.8 UI file list, CLI) | `crates/ea-engine/ui/**` (reads it only through `include_str!`/`include_bytes!` of the listed names), `ea-core`, driver, app, packaging, docs |
+| C: web UI | `crates/ea-engine/ui/**`: `index.html`, `app.js`, `matrix.js`, `style.css`, `brand/**` (incl. `make-brand.py` and its output), `test/**` (Playwright and Node tests, fixtures, contrast script, `e2e-real.js`) | engine Rust code (if an endpoint behaves differently from 7.8, C reports it; B fixes it), everything else |
+| D: app, packaging, Mac docs | `macos/app/**` (Swift sources and tests, `build-app.sh`, `run-tests.sh`, Info.plist, `Resources/**` incl. `make-icons.py`, `AppIcon.iconset`, `StatusIconTemplate*.png`), `macos/packaging/**`, `docs/BUILDING-macOS.md`, `docs/FIRST-MAC-TEST.md` | driver, engine, UI |
+| Architect (not a builder) | `docs/SPEC.md`, `docs/ROUTING.md`, `EtherAudio-Brand-Kit/` (as delivered, never edited) | |
 
-Merge order: A, B, then C and D. Each builder runs the whole Linux test suite before handing over.
+Shared read-only inputs: `EtherAudio-Brand-Kit/**` (C and D derive files from it); `macos/app/Resources/AppIcon.iconset` (A's CMake reads it, guarded by `if(EXISTS)`); the engine's UI files (B embeds them by the fixed names; until C lands, B embeds the existing 0.0.1 files under the new names or small placeholders so `cargo build` works, and the 7.8 tests for UI files check names, types and headers, not content).
+
+### 14.2 `ea_core` APIs that B uses (A provides exactly these)
+
+```rust
+// ea_core::shm
+pub const EA_SHM_VERSION: u32 = 2; // and every constant of section 3
+pub const fn ring_bytes(ch: u32) -> usize;
+pub const fn rec_ring_offset(p: u32) -> usize;
+pub const fn total_size(p: u32, r: u32) -> usize;
+impl ShmView {
+    // replaces init_header(&mut self, engine_instance); zero-fills total_size(p, r) bytes,
+    // writes 228/232/236 before magic; panics on counts outside 1..=256 or a short mapping
+    pub fn init_header(&mut self, engine_instance: u64, channels_play: u32, channels_rec: u32,
+                       rec_latency_frames: u32, play_latency_frames: u32);
+}
+impl ShmHeader {
+    pub fn set_rec_latency_frames(&self, v: u32);  pub fn rec_latency_frames(&self) -> u32;
+    pub fn set_play_latency_frames(&self, v: u32); pub fn play_latency_frames(&self) -> u32;
+    pub fn safety_offset_frames(&self) -> u32;
+    pub fn driver_report(&self) -> DriverReport;    // acquire loads of 240..256 and 80
+}
+pub struct DriverReport { pub channels_play: u32, pub channels_rec: u32, pub rec_latency_frames: u32,
+                          pub play_latency_frames: u32, pub flags: u32, pub heartbeat_ns: u64 }
+pub const DRIVER_FLAG_CHANGE_PENDING: u32 = 1; pub const DRIVER_FLAG_REPORTED: u32 = 2;
+// posix: PosixShm::create(name, engine_instance, channels_play, channels_rec, rec_latency_frames, play_latency_frames)
+// ea_core::l24
+pub fn encode_l24_from_ring_slots(ring: &Ring<'_>, start: u64, frames: usize, slots: &[i16], out: &mut [u8]) -> Result<usize, PayloadError>;
+pub fn decode_to_ring_mapped(payload: &[u8], encoding: Encoding, channels: usize, ring: &Ring<'_>, at: u64,
+                             starts: &[u16], dsts: &[u16]) -> Result<usize, PayloadError>; // returns frames
+// ea_core::sdp
+pub struct EaMeta { /* 5.1 */ }   // SdpStream.ea: Option<EaMeta>; SdpStream.channel_labels: Vec<String> (5)
+```
+
+The exact existing names (`Ring`, `Encoding`, `PayloadError`, `ShmView`, `ShmHeader`) are those in the current crate; where an existing function already does one of these jobs A extends it rather than adding a second one, and keeps the names above as the public entry points. Until A lands, B codes against these signatures with local stubs in a private module that is deleted at merge.
+
+### 14.3 Order and hand-over
+
+- All four start at once from this spec. Merge order: A, then B, then C and D (C and D are independent of each other).
+- Each builder runs the whole Linux test suite (`cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings` for host and both Apple targets with `cargo check`, `ctest` in the driver test build, `macos/app/run-tests.sh` with `$SWIFTC`, the UI Node/Playwright tests) before handing over, and reports what passed, what could not be run here (anything that needs macOS), and every place where the spec was unclear.
+- After the merge, one integration pass runs `e2e-real.js` against the merged engine and the 13.5 load test, then the owner runs FIRST-MAC-TEST.md.
