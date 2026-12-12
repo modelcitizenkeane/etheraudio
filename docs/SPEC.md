@@ -27,6 +27,12 @@ Version policy: every macOS release from 15 through the newest is supported, bec
 
 Channel and rate policy: 64 x 64 is the floor, not a ceiling. The church's production app opens as many channels as the device offers. 0.0.1 ships fixed at 64 x 64. 0.0.2 makes the device channel count selectable, with outputs and inputs set separately, any whole number from 1 to 256 each way (so 2 x 2 for a laptop, 64 x 64 for the main board, 128 x 32 and so on), default 64 x 64. The setting is end to end: config file, API, web UI, CLI, menu bar app, engine, shared memory and the Core Audio device all use the same counts, and routing ranges are validated against them. A change applies without reinstalling; restarting Core Audio is acceptable in 0.0.2, a live change is preferred if it proves glitch-free. Shared memory scales with the counts (about 4 MB per 64 channels per direction), and transmit streams stay at up to 8 channels each per AES67. The device runs at 48 kHz only, the AES67 and Dante standard; the production app should run at 48 kHz so Core Audio never resamples.
 
+0.0.2 work list (built on a branch, merged after the first Mac test passes stages 2 to 4 on main):
+
+1. Selectable channel counts, as above.
+2. Reported latency. The driver reports its real delay to Core Audio so apps can align audio with video: input latency = the receive buffer (`rx_latency_ms`, default 5 ms = 240 frames) plus the engine's handoff margin; output latency = the transmit path (about 1 to 2 ms: up to one 48-frame packet plus the TX wake). Safety offsets reflect what the driver actually needs. When `rx_latency_ms` changes, the driver updates the device and stream latency properties and Core Audio notifies apps, with no reinstall.
+3. Receive buffer setting everywhere. `rx_latency_ms` (0.25 to 100 ms) is editable in the routing page, the CLI (`etheraudio latency set MS`) and shown in the menu bar app, with a short note on the trade-off: larger survives a busier network, smaller cuts delay.
+
 Priority order for 0.0.x: functional cohesion on macOS first. The device must always be present, survive sleep, wake, reboot, cable and network changes, coreaudiod restarts and engine restarts, and work cleanly with the church's own production app (which replaces ProPresenter, OBS and livestream audio). Interoperability with Dante and other AES67 gear stays in the protocol design but is tested after macOS cohesion.
 
 Out of scope for 0.0.1: Windows, WAN profile, Opus, NMOS, redundancy, encryption, sample rates other than 48 kHz, adaptive resampling.
