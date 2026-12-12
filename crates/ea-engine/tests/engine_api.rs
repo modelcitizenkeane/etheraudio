@@ -874,6 +874,37 @@ fn api_endpoints() {
     );
 }
 
+/// R2: one PATCH that removes the trailing outputs and adds new ones (what
+/// the Send dialog sends for "1-8" edited to "1-4, 9-12") keeps the vacated
+/// places silent instead of refilling them with the new outputs.
+#[test]
+fn send_edit_never_refills_vacated_places() {
+    let mut cfg = base_config("auto");
+    cfg["sends"] = json!([common::send_json(
+        "send-1",
+        "foh",
+        &(1..=8).collect::<Vec<_>>(),
+        &[("239.69.1.1", 5004)]
+    )]);
+    let e = EngineProc::start("r2", cfg, &["--no-ptp"]);
+    let (code, s) = e.request(
+        "PATCH",
+        "sends/send-1",
+        Some(&json!({ "remove_outputs": "5-8", "add_outputs": "9-12" })),
+    );
+    assert_eq!(code, 200, "{s}");
+    assert_eq!(
+        s["slots"],
+        json!([1, 2, 3, 4, null, null, null, null, 9, 10, 11, 12])
+    );
+    assert_eq!(s["empty_places"], json!([5, 6, 7, 8]));
+    let streams = s["streams"].as_array().unwrap();
+    assert_eq!(streams.len(), 2, "{s}");
+    assert_eq!(streams[0]["dest"], "239.69.1.1");
+    assert_eq!(streams[0]["outputs_text"], "1-4");
+    assert_eq!(streams[1]["name"], "foh 9-16");
+}
+
 #[test]
 fn region_geometry_and_driver_report() {
     let mut cfg = base_config("auto");

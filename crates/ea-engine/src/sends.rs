@@ -368,6 +368,26 @@ pub fn remove(cfg: &mut Config, i: usize, outputs: &[u32], now_ms: u64) -> Resul
     Ok(())
 }
 
+/// One edit of a send's outputs (PATCH `add_outputs` / `remove_outputs`):
+/// adds first, then removes. Places emptied by the edit therefore stay
+/// silent places and are never refilled by outputs added in the same edit
+/// (SPEC 1.1: a place is filled only when the user explicitly chooses to).
+pub fn edit_outputs(
+    cfg: &mut Config,
+    i: usize,
+    add_outputs: Option<&[u32]>,
+    remove_outputs: Option<&[u32]>,
+    now_ms: u64,
+) -> Result<(), String> {
+    if let Some(o) = add_outputs {
+        add(cfg, i, o, now_ms)?;
+    }
+    if let Some(o) = remove_outputs {
+        remove(cfg, i, o, now_ms)?;
+    }
+    Ok(())
+}
+
 /// `set_slots`: replaces the list (validated by the config rules).
 pub fn set_slots(
     cfg: &mut Config,
@@ -638,6 +658,48 @@ mod tests {
         assert!(create(&mut c, "X", &[65], 8, 5004, true, 1)
             .unwrap_err()
             .contains("Output 65 does not exist"));
+    }
+
+    /// R2: removing the trailing outputs and adding new ones in one edit
+    /// keeps the vacated places silent; part 1 keeps its 8 channels and the
+    /// new outputs go into a new part.
+    #[test]
+    fn edit_remove_trailing_and_add_keeps_vacated_places_empty() {
+        let mut c = cfg();
+        let id = create(&mut c, "Monitor", &(1..=8).collect::<Vec<_>>(), 8, 5004, true, 1).unwrap();
+        apply(&mut c);
+        let i = find(&c, &id).unwrap();
+        let part1 = c.sends[i].streams[0].clone();
+        let t0 = texts(&c, &id);
+        edit_outputs(
+            &mut c,
+            i,
+            Some(&[9, 10, 11, 12]),
+            Some(&[5, 6, 7, 8]),
+            2,
+        )
+        .unwrap();
+        apply(&mut c);
+        let s = &c.sends[i];
+        let want: Vec<Option<u32>> = [1, 2, 3, 4]
+            .iter()
+            .map(|o| Some(*o))
+            .chain([None; 4])
+            .chain([9, 10, 11, 12].iter().map(|o| Some(*o)))
+            .collect();
+        assert_eq!(s.slots, want);
+        assert_eq!(s.streams.len(), 2);
+        assert_eq!(s.streams[0], part1, "part 1 keeps id, dest and port");
+        assert_eq!(part_places(s, 1).len(), 8, "part 1 format unchanged");
+        assert_eq!(part_name(s, 2), "Monitor 9-16");
+        assert_eq!(part_slots(s, 1), [0, 1, 2, 3, -1, -1, -1, -1]);
+        let t1 = texts(&c, &id);
+        assert_ne!(t1[0], t0[0], "labels/unused change, format does not");
+        let p1 = ea_core::sdp::SdpStream::parse(&t1[0]).unwrap();
+        assert_eq!(p1.channels, 8);
+        // Removing alone still trims trailing empty places (SPEC 7.3).
+        edit_outputs(&mut c, i, None, Some(&[9, 10, 11, 12]), 3).unwrap();
+        assert_eq!(c.sends[i].slots.len(), 4);
     }
 
     #[test]

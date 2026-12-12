@@ -203,11 +203,17 @@ pub fn v1_to_v2(v1: &Value, hostname: &str) -> Result<(Config, Vec<String>), Con
                 continue;
             }
         };
-        // a. This Mac's own loop.
+        // a. This Mac's own loop (SPEC 7.2 4a). The destination must match
+        // a saved, non-empty dest: o= session ids are a pure hash of the
+        // stream id, so every 0.0.1 Mac's "tx-1" on port 5004 has the same
+        // one. A loop whose dest was never saved becomes a remembered aes67
+        // source below, and sources::reconcile re-keys it to the local key
+        // once this Mac announces the same session from the same address.
         let own = old.tx_streams.iter().find(|t| {
             sdp.origin_session == session_id_for(&t.id).to_string()
                 && sdp.port == t.port
-                && (t.dest.trim().is_empty() || t.dest.trim() == sdp.dest_ip.to_string())
+                && !t.dest.trim().is_empty()
+                && t.dest.trim() == sdp.dest_ip.to_string()
         });
         let (key, first) = if let Some(t) = own {
             (cfg.local_key(&t.id), 1u32)
@@ -410,6 +416,68 @@ mod tests {
             "sdp": tx_sdp("tx-1", [192, 168, 1, 20], [239, 69, 20, 1], 5004, 8, "foh-mac 1-8")}]);
         let (c, _) = v1_to_v2(&v, "foh-mac").unwrap();
         assert!(c.sources.is_empty());
+        let key = c.local_key("tx-1");
+        let r: Vec<_> = c
+            .routes
+            .iter()
+            .map(|r| (r.input, r.source.as_str(), r.channel))
+            .collect();
+        let want: Vec<_> = (0..8).map(|i| (9 + i, key.as_str(), 1 + i)).collect();
+        assert_eq!(r, want);
+    }
+
+    /// R1: every 0.0.1 Mac's first stream is "tx-1" on port 5004, so the
+    /// o= session id alone cannot tell this Mac's loop from another Mac's
+    /// default stream. With no saved dest the receive stays a remembered
+    /// aes67 source of the other Mac.
+    #[test]
+    fn unsaved_dest_does_not_take_a_remote_default_stream() {
+        let mut v = default_v1();
+        v["tx_streams"][0]["dest"] = json!("");
+        v["rx_streams"] = json!([{"id": "rx-1", "name": "stage-mac 1-8", "enabled": true,
+            "first_channel": 1,
+            "sdp": tx_sdp("tx-1", [192, 168, 1, 31], [239, 69, 31, 1], 5004, 8, "stage-mac 1-8")}]);
+        let (c, _) = v1_to_v2(&v, "foh-mac").unwrap();
+        assert_eq!(c.sources.len(), 1);
+        let key = c.sources[0].key.clone();
+        assert!(key.starts_with("aes67-"), "{key}");
+        assert_eq!(c.sources[0].origin_ip, "192.168.1.31");
+        assert_eq!(c.routes.len(), 8);
+        assert!(c.routes.iter().all(|r| r.source == key));
+        assert!(!c.routes.iter().any(|r| r.source == c.local_key("tx-1")));
+    }
+
+    /// R1: a saved dest that differs from the receive's address is not
+    /// this Mac's loop either.
+    #[test]
+    fn different_saved_dest_is_not_own_loop() {
+        let mut v = default_v1();
+        v["rx_streams"] = json!([{"id": "rx-1", "name": "stage-mac 1-8", "enabled": true,
+            "first_channel": 1,
+            "sdp": tx_sdp("tx-1", [192, 168, 1, 31], [239, 69, 31, 1], 5004, 8, "stage-mac 1-8")}]);
+        let (c, _) = v1_to_v2(&v, "foh-mac").unwrap();
+        assert_eq!(c.sources.len(), 1);
+        assert!(c.routes.iter().all(|r| r.source == c.sources[0].key));
+    }
+
+    /// R1: a true loop whose dest was not saved becomes an aes67 source at
+    /// migration and is re-keyed to the local send by the first
+    /// reconcile, keeping its routes.
+    #[test]
+    fn unsaved_dest_own_loop_is_rekeyed_by_reconcile() {
+        let mut v = default_v1();
+        v["tx_streams"][0]["dest"] = json!("");
+        // sources::tests::local_parts announces from 10.0.0.20.
+        v["rx_streams"] = json!([{"id": "rx-1", "name": "loop", "enabled": true, "first_channel": 9,
+            "sdp": tx_sdp("tx-1", [10, 0, 0, 20], [239, 69, 20, 1], 5004, 8, "foh-mac 1-8")}]);
+        let (mut c, _) = v1_to_v2(&v, "foh-mac").unwrap();
+        assert_eq!(c.sources.len(), 1);
+        assert!(c.sources[0].key.starts_with("aes67-"));
+        let local = crate::sources::tests::local_parts(&c);
+        let mut was = std::collections::HashSet::new();
+        let res = crate::sources::reconcile(&mut c, &local, &[], 1_000, &mut was);
+        assert!(res.revision);
+        assert!(c.sources.is_empty(), "{:?}", c.sources);
         let key = c.local_key("tx-1");
         let r: Vec<_> = c
             .routes

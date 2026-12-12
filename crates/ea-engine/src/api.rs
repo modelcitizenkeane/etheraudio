@@ -794,14 +794,15 @@ fn api_v1(
                     config::check_port(p).map_err(bad)?;
                     c.sends[i].port = p;
                 }
-                if let Some(o) = &b.remove_outputs {
-                    let outs = o.resolve(c.channels.outputs)?;
-                    sends::remove(c, i, &outs, now).map_err(bad)?;
-                }
-                if let Some(o) = &b.add_outputs {
-                    let outs = o.resolve(c.channels.outputs)?;
-                    sends::add(c, i, &outs, now).map_err(bad)?;
-                }
+                let add = match &b.add_outputs {
+                    Some(o) => Some(o.resolve(c.channels.outputs)?),
+                    None => None,
+                };
+                let remove = match &b.remove_outputs {
+                    Some(o) => Some(o.resolve(c.channels.outputs)?),
+                    None => None,
+                };
+                sends::edit_outputs(c, i, add.as_deref(), remove.as_deref(), now).map_err(bad)?;
                 if let Some(places) = &b.place {
                     for p in places {
                         sends::place(c, i, p.position, p.output).map_err(bad)?;
