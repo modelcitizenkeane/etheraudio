@@ -170,7 +170,7 @@ Open Terminal and run these one at a time.
   ```
 
   ```bash
-  log show --last 10m --predicate 'process == "coreaudiod" OR process CONTAINS "Core Audio Driver"' | grep -i -E "etheraudio|error|sign"
+  log show --last 10m --predicate 'process == "coreaudiod" OR process CONTAINS "Core Audio Driver" OR sender CONTAINS "Core-Audio-Driver-Service"' | grep -i -E "etheraudio|error|sign"
   ```
 
   An ad-hoc signature has never been tested with Core Audio on Apple

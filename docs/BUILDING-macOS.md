@@ -151,13 +151,14 @@ log show --last 30m --info --predicate 'subsystem == "church.thebarn.etheraudio.
 
 In **Console.app**, start streaming (or open the log archive) and search
 `subsystem:church.thebarn.etheraudio.driver`. On current macOS versions,
-third-party HAL plug-ins run in a helper process named
-**`Core Audio Driver (EtherAudio.driver)`**. Searching for that process, or
-for `coreaudiod`, also shows the HAL's own messages about loading the
-plug-in:
+third-party HAL plug-ins run in a separate helper process. On macOS 27 its
+log lines show the sender `com.apple.audio.Core-Audio-Driver-Service.helper`
+with the tag `(EtherAudio)`; Activity Monitor may list it as
+`Core Audio Driver (EtherAudio.driver)`. Searching for it, or for
+`coreaudiod`, also shows the HAL's own messages about loading the plug-in:
 
 ```sh
-log stream --predicate 'process == "coreaudiod" OR process CONTAINS "Core Audio Driver"'
+log stream --predicate 'process == "coreaudiod" OR process CONTAINS "Core Audio Driver" OR sender CONTAINS "Core-Audio-Driver-Service"'
 ```
 
 Typical driver messages:
