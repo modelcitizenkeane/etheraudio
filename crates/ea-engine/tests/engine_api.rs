@@ -8,7 +8,7 @@ mod common;
 
 use std::time::Duration;
 
-use common::{base_config, EngineProc};
+use common::{base_config, EngineProc, LOOPBACK};
 use serde_json::{json, Value};
 
 const SDP: &str = "v=0\r\no=- 42 1 IN IP4 10.9.8.7\r\ns=Remote desk\r\nc=IN IP4 239.69.222.5/16\r\nt=0 0\r\nm=audio 5240 RTP/AVP 97\r\na=rtpmap:97 L16/48000/4\r\na=ptime:0.250\r\n";
@@ -46,7 +46,7 @@ fn api_endpoints() {
         assert!(st.get(k).is_some(), "status lacks {k}: {st}");
     }
     assert_eq!(st["version"], "0.0.1");
-    assert_eq!(st["interface"], "lo");
+    assert_eq!(st["interface"], LOOPBACK);
     assert_eq!(st["ip"], "127.0.0.1");
     assert_eq!(st["engine_state"], 1);
     assert_eq!(st["sample_rate"], 48000);
@@ -402,7 +402,7 @@ fn invalid_config_file_is_moved_aside_and_args_checked() {
             "--config",
             path.to_str().unwrap(),
             "--interface",
-            "lo",
+            LOOPBACK,
             "--shm-name",
             &format!("/eait-bad-{}", std::process::id()),
             "--api-bind",
@@ -584,11 +584,11 @@ fn interface_change_through_api_restarts_engine() {
     let list = list.as_array().expect("array");
     let lo = list
         .iter()
-        .find(|i| i["name"] == "lo")
+        .find(|i| i["name"] == LOOPBACK)
         .unwrap_or_else(|| panic!("no lo in {list:?}"));
     assert_eq!(lo["selected"], true);
     assert_eq!(lo["ip"], "127.0.0.1");
-    // Configured "lo" is the one in use: no problem reported.
+    // Configured loopback is the one in use: no problem reported.
     assert_eq!(e.get("status")["interface_error"], Value::Null);
     let (code, _) = e.request("POST", "interfaces", None);
     assert_eq!(code, 405);
@@ -624,7 +624,7 @@ fn interface_change_through_api_restarts_engine() {
     // config is no interface problem (the status follows the override).
     assert!(pinned.wait_exit(Duration::from_millis(3500)).is_none());
     let st = pinned.get("status");
-    assert_eq!(st["interface"], "lo");
+    assert_eq!(st["interface"], LOOPBACK);
     assert_eq!(st["interface_error"], Value::Null, "{st}");
     assert!(pinned.terminate().success());
 }

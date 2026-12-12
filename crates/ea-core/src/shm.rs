@@ -724,7 +724,8 @@ mod posix {
 
     impl PosixShm {
         /// Engine side: unlinks any stale region with this name, creates a
-        /// new one (`O_CREAT|O_EXCL|O_RDWR`, mode 0660 enforced with fchmod),
+        /// new one (`O_CREAT|O_EXCL|O_RDWR`, mode 0660, enforced with fchmod
+        /// except on macOS, which does not support fchmod on shm objects),
         /// sizes it to [`EA_SHM_TOTAL_SIZE`], maps it and runs
         /// [`ShmView::init_header`] with `engine_instance` (nonzero).
         pub fn create(name: &str, engine_instance: u64) -> Result<PosixShm, ShmError> {
@@ -735,6 +736,12 @@ mod posix {
                 return Err(os_err("shm_open"));
             }
             let result = (|| {
+                // Enforce 0660 regardless of the umask. macOS rejects fchmod
+                // on POSIX shm objects with EINVAL (seen on macOS 27), so
+                // there the mode passed to shm_open (minus the umask)
+                // stands. POSIX shm is only the Linux and test path on
+                // macOS; the installed engine shares memory over Mach.
+                #[cfg(not(target_vendor = "apple"))]
                 // SAFETY: valid fd.
                 if unsafe { libc::fchmod(fd, 0o660) } != 0 {
                     return Err(os_err("fchmod"));

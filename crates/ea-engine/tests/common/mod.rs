@@ -25,7 +25,16 @@ use serde_json::Value;
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
+/// The loopback interface name: `lo0` on macOS and the BSDs, `lo` on Linux.
+#[allow(dead_code)]
+pub const LOOPBACK: &str = if cfg!(target_os = "linux") {
+    "lo"
+} else {
+    "lo0"
+};
+
 /// A free TCP port on loopback.
+
 pub fn free_tcp_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -83,7 +92,7 @@ impl EngineProc {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_etheraudiod"));
         cmd.arg("--config").arg(&cfg_path);
         if interface_lo {
-            cmd.args(["--interface", "lo"]);
+            cmd.args(["--interface", LOOPBACK]);
         }
         cmd.args(["--shm-name", &shm_name, "--log-level", "info"])
             .args(extra)
@@ -461,7 +470,7 @@ pub fn base_config(ptp_mode: &str) -> Value {
     serde_json::json!({
         "version": 1,
         "device_name": "EtherAudio",
-        "interface": "lo",
+        "interface": LOOPBACK,
         "rx_latency_ms": 5.0,
         "ptp": { "mode": ptp_mode, "domain": 0, "priority1": 250, "priority2": 250 },
         "tx_streams": [],
