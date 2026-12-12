@@ -53,6 +53,25 @@ pub fn session_text(sdp: &SdpStream) -> String {
     format!("{u} {s}")
 }
 
+/// Why this Mac cannot hear one of its own send parts (local loopback,
+/// SPEC 1.1), or None if it can. Local routes receive the Mac's own
+/// stream from the network: that works for multicast (the engine turns on
+/// multicast loop) and for a stream sent to this Mac's own address, but a
+/// stream sent to another device never comes back. Subscribing to it would
+/// also bind a wildcard socket on the unicast port, which can take packets
+/// meant for another unicast subscription on that port.
+pub fn local_unreachable(sdp: &SdpStream) -> Option<String> {
+    let d = sdp.dest_ip;
+    if d.is_multicast() || d.is_unspecified() || d.is_loopback() || d == sdp.origin_ip {
+        return None;
+    }
+    Some(format!(
+        "{} goes to one device ({d}), so this Mac cannot hear it. Use an automatic \
+         (multicast) address to monitor it here.",
+        name_from_sdp(&sdp.name)
+    ))
+}
+
 /// One of this Mac's send parts with its generated SDP.
 #[derive(Clone, Debug)]
 pub struct LocalPart {
@@ -691,8 +710,8 @@ pub fn build(cfg: &Config, local: &[LocalPart], remote: &[Discovered]) -> Catalo
                 .filter(|(_, s)| s.is_none())
                 .map(|(i, _)| i as u32 + 1)
                 .collect(),
+            warning: parts.iter().find_map(|p| local_unreachable(&p.sdp)),
             parts,
-            warning: None,
         });
     }
     let mut seen: HashSet<String> = sources.iter().map(|s| s.key.clone()).collect();
@@ -953,7 +972,12 @@ fn group_and_order(cfg: &Config, sources: Vec<Source>) -> Catalog {
         let custom = (!local)
             .then(|| cfg.host_labels.get(&key).cloned())
             .flatten();
-        let warning = list.iter().find_map(|s| s.warning.clone());
+        // A local source's warning (a send this Mac cannot hear) is about
+        // that send only, not about the device.
+        let warning = list
+            .iter()
+            .filter(|s| !s.local)
+            .find_map(|s| s.warning.clone());
         list.sort_by(|a, b| {
             natsort::cmp(a.display_name(), b.display_name()).then_with(|| a.key.cmp(&b.key))
         });

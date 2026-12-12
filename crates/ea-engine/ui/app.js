@@ -158,7 +158,7 @@ EA.api = api;
 const S = (EA.state = {
   status: null, matrix: null, device: null, sends: null, presets: null, config: null,
   names: null, interfaces: null, online: null, rev: null, locked: false, tab: 'receive',
-  restartWant: null, restartSince: 0, syncBadSince: 0,
+  restartWant: null, restartSince: 0, restartSeenAt: 0, offlineSince: 0, syncBadSince: 0,
 });
 
 /** A routing mutation (SPEC 12.1): sends `if_revision` when `rev` is set,
@@ -389,10 +389,23 @@ EA.meterLevel = meterLevel;
 
 // ------------------------------------------------------------ header and banners
 
+// The engine is away for a few seconds whenever it restarts (launchd starts
+// it again after a channel-count change, SPEC 3.3). For the first
+// OFFLINE_ALERT_MS the page only says it is reconnecting (role=status);
+// after that the red "not reachable" alert shows.
+const OFFLINE_ALERT_MS = 10000;
 function setOnline(on, why) {
-  const restarting = S.restartWant && Date.now() - S.restartSince < 45000;
-  show($('b-offline'), !on && !restarting);
-  if (!on) setText($('b-offline-msg'), (why ? why + ' ' : '') + 'Retrying every second. Check that EtherAudio is installed and running.');
+  const now = Date.now();
+  if (!on && S.online !== false) S.offlineSince = now;
+  const restarting = (S.restartWant && now - S.restartSince < 45000) || (S.restartSeenAt && now - S.restartSeenAt < 45000);
+  const long = !on && now - S.offlineSince >= OFFLINE_ALERT_MS;
+  show($('b-offline'), !on && !restarting && long);
+  show($('b-reconnect'), !on && !restarting && !long);
+  if (!on) {
+    // The heading already says "EtherAudio is not reachable."; add the reason only when it says more.
+    const extra = why && why !== 'EtherAudio is not reachable.' ? why + ' ' : '';
+    setText($('b-offline-msg'), extra + 'Retrying every second. Check that EtherAudio is installed and running.');
+  }
   if (S.online === on) return;
   S.online = on;
   document.body.classList.toggle('offline', !on);
@@ -423,6 +436,16 @@ function renderHeader(st) {
   const ck = clockWords(st.clock);
   setPill($('pill-clock'), ck.tone, 'Clock: ' + ck.text, 'Clock: ' + ck.text + (st.clock && st.clock.gm_identity ? '. Leader ' + st.clock.gm_identity : ''));
   // Channel-count restart (SPEC 3.3), settled before the pill so both agree.
+  // A restart started elsewhere (the menu bar app, the command line) is
+  // expected just like one started on this page: note it, so the page says
+  // "restarting" while the engine is away and confirms the new size after.
+  const cc = st.channels_configured;
+  if (st.restart_pending) {
+    S.restartSeenAt = Date.now();
+    if (!S.restartWant && cc && (cc.outputs !== st.channels_play || cc.inputs !== st.channels_rec)) {
+      S.restartWant = { outputs: cc.outputs, inputs: cc.inputs }; S.restartSince = Date.now(); show($('b-done'), false);
+    }
+  } else S.restartSeenAt = 0;
   const want = S.restartWant;
   if (want && !st.restart_pending && st.channels_play === want.outputs && st.channels_rec === want.inputs) {
     S.restartWant = null;
@@ -1215,6 +1238,8 @@ async function putChannels(o, i, prune) {
       const c = e.data.conflicts;
       const items = [];
       if (c.routes && c.routes.length) items.push(plural(c.routes.length, 'route') + ' into ' + (c.routes.length === 1 ? 'input ' : 'inputs ') + runs(c.routes));
+      // The send list is only polled on the Send tab: load it for the names.
+      if ((c.send_outputs || []).length) { try { S.sends = await api('GET', 'sends'); } catch (_) { /* ids are shown */ } }
       const sendName = (id) => { const x = ((S.sends && S.sends.sends) || []).find((y) => y.id === id); return x ? x.name : id; };
       for (const so of c.send_outputs || []) items.push('Send ' + sendName(so.send) + ': ' + (so.outputs.length === 1 ? 'output ' : 'outputs ') + runs(so.outputs));
       if (c.names && (c.names.outputs || c.names.inputs)) items.push(plural(num(c.names.outputs, 0) + num(c.names.inputs, 0), 'channel name'));

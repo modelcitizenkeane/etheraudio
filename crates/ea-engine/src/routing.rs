@@ -474,6 +474,14 @@ pub fn plan(cfg: &Config, cat: &Catalog) -> Plan {
             waiting.push((r.input, None));
             continue;
         };
+        if s.local {
+            if let Some(w) = crate::sources::local_unreachable(&part.sdp) {
+                // A unicast send to another device never comes back to
+                // this Mac: no subscription (and no wildcard socket).
+                waiting.push((r.input, Some(w)));
+                continue;
+            }
+        }
         let stale = !part.present;
         if stale {
             if !s.present && s.local {
@@ -509,8 +517,18 @@ pub fn plan(cfg: &Config, cat: &Catalog) -> Plan {
             error = Some(format!("too many network streams ({MAX_RX_STREAMS})"));
         }
         let o = e.sdp.origin_ip;
+        // Stale and local subscriptions only take packets from the SDP's
+        // origin (a local part's origin is this Mac's own address), so a
+        // shared wildcard port cannot latch onto another sender's flow. A
+        // send to a loopback address arrives from 127.0.0.1, not from the
+        // origin, so it is left unfiltered.
+        let local_filter = e.source.local && !e.sdp.dest_ip.is_loopback();
         let origin_filter = e.sdp.source_filter_ip.or_else(|| {
-            (e.stale && !o.is_unspecified() && !o.is_multicast() && !o.is_broadcast()).then_some(o)
+            ((e.stale || local_filter)
+                && !o.is_unspecified()
+                && !o.is_multicast()
+                && !o.is_broadcast())
+            .then_some(o)
         });
         index.insert(id.clone(), p.subs.len());
         let mut map = e.map;
@@ -1231,6 +1249,64 @@ mod tests {
         });
         let p = plan(&c, &cat);
         assert_eq!(p.routes[&60], Placement::Waiting { warning: None });
+    }
+
+    /// RT-1: a local route from a send whose destination is another device
+    /// (unicast) makes no subscription (no wildcard socket that could take
+    /// another unicast flow's packets) and waits with a plain reason; a
+    /// send to this Mac's own address is still received, filtered to this
+    /// Mac's address.
+    #[test]
+    fn local_route_from_unicast_send_waits_without_subscribing() {
+        let mut c = base_cfg();
+        c.sends[0].streams[0].dest = "10.0.0.50".into();
+        c.validate().unwrap();
+        let local = c.local_key("send-1");
+        let cat = build(&c, &local_parts(&c), &[]);
+        let src = cat.get(&local).unwrap();
+        let want = "foh 1-8 goes to one device (10.0.0.50), so this Mac cannot hear it. \
+                    Use an automatic (multicast) address to monitor it here.";
+        assert_eq!(src.warning.as_deref(), Some(want));
+        assert_eq!(cat.host("local").unwrap().warning, None, "not a device warning");
+        apply_ops(
+            &mut c,
+            &[Op::Map {
+                source: local.clone(),
+                first_channel: Some(1),
+                first_input: 1,
+                count: Some(8),
+            }],
+            &rs(&cat, &[]),
+        )
+        .unwrap();
+        let cat = build(&c, &local_parts(&c), &[]);
+        let p = plan(&c, &cat);
+        assert!(p.subs.is_empty(), "{:?}", p.subs);
+        for i in 1..=8 {
+            assert_eq!(
+                p.routes[&i],
+                Placement::Waiting {
+                    warning: Some(want.into())
+                }
+            );
+        }
+        let st = route_state(p.routes.get(&1), &p, None, cat.get(&local), "same", 5.0, 0);
+        assert_eq!(st.state, "waiting");
+        assert_eq!(st.warning.as_deref(), Some(want));
+        // Sent to this Mac's own address (local_parts uses 10.0.0.20): it
+        // arrives, so it is subscribed, with an origin filter.
+        c.sends[0].streams[0].dest = "10.0.0.20".into();
+        let cat = build(&c, &local_parts(&c), &[]);
+        assert_eq!(cat.get(&local).unwrap().warning, None);
+        let p = plan(&c, &cat);
+        assert_eq!(p.subs.len(), 1);
+        assert_eq!(p.subs[0].origin_filter, Some(Ipv4Addr::new(10, 0, 0, 20)));
+        // Multicast (the default) is unchanged: subscribed, source-filter.
+        c.sends[0].streams[0].dest = "239.69.20.1".into();
+        let cat = build(&c, &local_parts(&c), &[]);
+        let p = plan(&c, &cat);
+        assert_eq!(p.subs.len(), 1);
+        assert!(p.routes.values().all(|r| matches!(r, Placement::Sub(0))));
     }
 
     #[test]

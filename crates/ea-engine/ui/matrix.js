@@ -707,7 +707,14 @@ function mapPlan(s, ch, input, count) {
 async function mapFrom(s, ch, input, count) {
   const { plan, m, want } = mapPlan(s, ch, input, count);
   if (!m) return;
-  if (!(await confirmReplace(plan, 'replace'))) return;
+  // With "Only routed inputs" or a search on, some of the inputs this maps
+  // to are not on screen: say so before routing them.
+  const hidden = [...plan.keys()].filter((i) => !M.rowIdx.has(i));
+  if (hidden.length) {
+    const n = replaced(plan);
+    const ok = await EA.confirmDlg({ title: 'Route to inputs that are hidden?', body: s.display_name + ' ' + chRange(ch, m) + ' goes to ' + inputsText(input, m) + '. The filter hides ' + (hidden.length === 1 ? 'input ' : 'inputs ') + EA.runs(hidden) + '.' + (n ? ' This replaces ' + plural(n, 'existing route') + '.' : ''), ok: 'Route' });
+    if (!ok) return;
+  } else if (!(await confirmReplace(plan, 'replace'))) return;
   const op = { op: 'map', source: s.key, first_channel: ch, first_input: input };
   if (count != null) op.count = count;
   return runOps([op], null, 'route ' + s.display_name + ' ' + chRange(ch, m) + (m < want ? '' : ''));
@@ -1256,13 +1263,23 @@ function dragPlan(d) {
   const { ri, ci } = cellAt(d.px, d.py);
   const dr = ri - d.ri, dc = ci - d.ci;
   const s = d.col.s, ch0 = d.col.c;
-  const R = M.data.inputs.length;
   if (dr >= 1 && dc >= 1) {
-    let len = Math.max(dr, dc) + 1;
-    len = Math.min(len, s.channels - ch0 + 1, R - d.input + 1);
-    const cells = [];
-    for (let j = 0; j < len; j++) cells.push([d.input + j, 'c|' + s.key + '|' + (ch0 + j)]);
-    return { kind: 'map', len, cells, text: s.display_name + ' ' + chRange(ch0, len) + ' to ' + inputsText(d.input, len) };
+    // 1:1 along the diagonal of the rows and columns on screen. With a
+    // filter on, those need not be consecutive inputs or channels: pair the
+    // visible rows with the visible channels of this source, never a hidden
+    // input or channel.
+    const want = Math.max(dr, dc) + 1;
+    const pairs = [];
+    for (let j = 0; j < want; j++) {
+      const input = M.rows[d.ri + j], col = M.cols[d.ci + j];
+      if (input == null || !col || col.t !== 'c' || col.s.key !== s.key) break;
+      pairs.push([input, col.c]);
+    }
+    const len = pairs.length;
+    const cells = pairs.map(([i, c]) => [i, 'c|' + s.key + '|' + c]);
+    const straight = pairs.every(([i, c], j) => i === d.input + j && c === ch0 + j);
+    if (straight) return { kind: 'map', len, cells, pairs, text: s.display_name + ' ' + chRange(ch0, len) + ' to ' + inputsText(d.input, len) };
+    return { kind: 'pairs', len, cells, pairs, text: s.display_name + ' ' + EA.runs(pairs.map((p) => p[1])) + ' to inputs ' + EA.runs(pairs.map((p) => p[0])) + ' (the rows shown)' };
   }
   if (dr >= 1 && dc === 0) {
     const inputs = M.rows.slice(d.ri, Math.min(M.rows.length, ri + 1));
@@ -1347,6 +1364,10 @@ async function onPointerUp() {
     const { plan } = mapPlan(d.col.s, d.col.c, d.input, p.len);
     if (!(await confirmReplace(plan, 'replace'))) return;
     await runOps([{ op: 'map', source: d.col.s.key, first_channel: d.col.c, first_input: d.input, count: p.len }], null, 'route ' + p.text);
+  } else if (p.kind === 'pairs') {
+    const plan = new Map(p.pairs.map(([i, c]) => [i, [d.col.s.key, c]]));
+    if (!(await confirmReplace(plan, 'replace'))) return;
+    await runOps(p.pairs.map(([i, c]) => ({ op: 'set', input: i, source: d.col.s.key, channel: c })), p.text + '.', 'route ' + p.text);
   } else {
     const plan = new Map(p.inputs.map((i) => [i, [d.col.s.key, d.col.c]]));
     if (!(await confirmReplace(plan, 'replace'))) return;
