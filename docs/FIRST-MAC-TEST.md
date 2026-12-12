@@ -8,6 +8,7 @@
 
 Part A is the 0.0.2 check, to run now. Part B is the 0.0.1 checklist, which
 passed on the Mac mini; it stays here for first installs on other Macs.
+"Troubleshooting", between them, covers both.
 
 Record every Part A item as **passed**, **failed** or **measured** (with the
 number) in the table at the end of Part A (A9).
@@ -22,6 +23,11 @@ What 0.0.2 changes, and what has been tested so far:
   reported to Core Audio, presets, a routing lock, the brand icons, and the
   `start silence` counter (silence when playback starts is no longer counted
   as an underrun).
+- From the 0.0.1 Mac mini test: the menu bar app runs one copy at a time
+  (opening a second copy switches to the running one), only
+  `/Applications/EtherAudio.app` can register Open at Login, and the menu
+  says "Engine not running (check Login Items > Allow in the Background)"
+  when the engine is not running.
 - Tested on Linux: the engine, the routing, the API, the CLI, the web UI,
   the driver's settings logic (unit tests), the menu bar app's logic (unit
   tests against JSON captured from the real engine), and the packaging
@@ -163,6 +169,40 @@ the upgrade). Keep a Terminal open in the `etheraudio` folder.
       Login, About EtherAudio, Quit EtherAudio.
 - [ ] "Send from this Mac…" opens the routing window on the Send tab;
       "Device Channels > Custom…" opens it on Settings.
+- [ ] One copy at a time. With the installed app running, open the staged
+      copy that the A2 build left in the build folder:
+
+  ```bash
+  open dist/root.noindex/Applications/EtherAudio.app; sleep 3; pgrep -lf "EtherAudio.app/Contents/MacOS/EtherAudio"
+  ```
+
+  Pass: no second icon appears in the menu bar, the routing window of the
+  running app opens, and `pgrep` lists one process, under `/Applications`.
+- [ ] Open at Login only from `/Applications`. Quit EtherAudio (menu bar >
+      Quit EtherAudio), then open the staged copy on its own:
+
+  ```bash
+  open dist/root.noindex/Applications/EtherAudio.app
+  ```
+
+  Pass: its menu shows "Open at Login (only from
+  /Applications/EtherAudio.app)" greyed out. Quit it, then
+  `open /Applications/EtherAudio.app`: "Open at Login" is available again,
+  with its check mark.
+- [ ] System Settings > General > Login Items (Login Items & Extensions on
+      some macOS versions). Pass: under Open at Login, EtherAudio is listed
+      once, with the EtherAudio icon (0.0.1 showed a blank icon). Under Allow
+      in the Background (Background App Activity), `etheraudiod` is switched
+      on. The first 0.0.2 launch moves a login item that 0.0.1 registered;
+      note it if macOS showed a "Background Items Added" notice then.
+- [ ] Engine not running. With no audio playing, switch `etheraudiod` off
+      under Allow in the Background. Pass: within a few seconds the menu bar
+      icon becomes a warning triangle and the menu says "Engine not running
+      (check Login Items > Allow in the Background)". Switch it back on.
+      Pass: within about 10 seconds the menu shows the engine running. If it
+      does not, run
+      `sudo launchctl kickstart -k system/church.thebarn.etheraudio.engine`
+      and note that it was needed.
 
 ### A4. Channel counts (spec item 4)
 
@@ -298,13 +338,55 @@ the upgrade). Keep a Terminal open in the `etheraudio` folder.
       was not restarted."; with the password, audio stops for a few seconds
       and comes back by itself.
 
-### A8. Load: engine CPU with top (spec item 11)
+### A8. Load: engine CPU with top and sample (spec item 11)
 
 Measure on the Mac mini and on one M1 Pro. Note whether the switch does
 IGMP snooping: without it, the 256-channel send below (about 318 Mbit/s of
 multicast) reaches every port, so do this on a test switch, not during a
 service.
 
+- [ ] 32 x 32 loop, the same test as on 0.0.1 (then: 21 to 27% of one core
+      and 12 MB; `ea-tx` was the busiest thread, mostly in `sendto`). Set
+      the size and send outputs 1-32 back to inputs 1-32 (this replaces the
+      A2 loop; A8's clean-up puts 64 x 64 back):
+
+  ```bash
+  etheraudio device channels 32 32 --prune --yes; sleep 15; etheraudio send add Loop32 1-32 --yes && etheraudio route map Loop32 1 --count 32
+  ```
+
+  The default 8-channel send keeps running too, so the engine sends 5
+  streams and receives 4. Play music into EtherAudio, wait 30 seconds,
+  check `etheraudio status | head -n 8` (`Routes: 32 total, 32 receiving`),
+  then measure with top:
+
+  ```bash
+  top -l 7 -s 5 -pid "$(pgrep -x etheraudiod)" -stats pid,command,cpu,th,mem | grep etheraudiod
+  ```
+
+  Ignore the first line. Record the CPU % of the other lines and the
+  memory. Then take a 10 second sample (the engine runs as root, hence
+  `sudo`):
+
+  ```bash
+  sudo sample etheraudiod 10 -mayDie -file ~/Desktop/ea-sample-32x32.txt
+  ```
+
+  In the file, the call tree of each thread starts with a line naming it
+  (`ea-tx`, `ea-rx`, `ea-api`, …) after its sample count. Record those
+  counts for `ea-tx`, `ea-rx` and `ea-api`. `sample` takes a sample every
+  millisecond, the same period as the engine's sending, so the split
+  between threads is only a rough guide. If Xcode (not only the command
+  line tools) is installed, also record a Time Profiler trace, which does
+  not have that problem, and send it with the sample:
+
+  ```bash
+  sudo xcrun xctrace record --template "Time Profiler" --attach "$(pgrep -x etheraudiod)" --time-limit 10s --output ~/Desktop/ea-32x32.trace
+  ```
+
+  Clean up: `etheraudio send rm <id of Loop32> --yes` (id from
+  `etheraudio sends`), `etheraudio device channels 64 64 --prune --yes`,
+  then put the A2 loop back (`etheraudio route map "<send name>" 9 --count 8`,
+  with the name of this Mac's default send from `etheraudio sends`).
 - [ ] Default load: 64 x 64, the default send, and 8 routes (the A2 loop).
       With music playing:
 
@@ -352,13 +434,66 @@ Copy this table into your reply and fill it in.
 | A6 reconnect after cable and sender reboot | | |
 | A7 underruns 0, start silence grows | | |
 | A7 presets, lock, Restart Core Audio | | |
+| A3 one copy at a time; Open at Login greyed out outside /Applications | | |
+| A3 Login Items: one EtherAudio with icon; Allow in the Background off shows "Engine not running", back on recovers | | |
+| A8 32 x 32 loop: top CPU / memory; sample counts ea-tx, ea-rx, ea-api | | |
 | A8 CPU / memory at 64 x 64 (Mac mini, M1 Pro) | | |
 | A8 CPU / memory at 256 x 256 (Mac mini, M1 Pro) | | |
 | A8 IGMP snooping on the switch? | | |
 
 Send back with the table: `~/Desktop/ea-cmake.log`,
-`~/Desktop/ea-driver-build.log`, `~/Desktop/ea-dante-streams.json`, and the
-section B9 files (status JSON, driver log, engine log).
+`~/Desktop/ea-driver-build.log`, `~/Desktop/ea-dante-streams.json`,
+`~/Desktop/ea-sample-32x32.txt` (and `~/Desktop/ea-32x32.trace` if you
+recorded one), and the section B9 files (status JSON, driver log, engine
+log).
+
+## Troubleshooting
+
+**The menu says "Engine not running (check Login Items > Allow in the
+Background)", or the EtherAudio device is silent**
+
+macOS lists the engine, `etheraudiod`, under System Settings > General >
+Login Items (Login Items & Extensions on some macOS versions), in the list
+headed Allow in the Background (Background App Activity on newer versions).
+If it is switched off, launchd does not run the engine: the EtherAudio
+device is still in Audio MIDI Setup, but it is silent and sends nothing.
+Keep it switched on. After switching it back on, the menu should show the
+engine running within about 10 seconds; if not:
+
+```bash
+sudo launchctl kickstart -k system/church.thebarn.etheraudio.engine
+```
+
+```bash
+sudo launchctl print system/church.thebarn.etheraudio.engine | grep -E "state|pid"
+```
+
+Pass: `state = running` and a pid. If it still does not run, send
+`/Library/Logs/EtherAudio/etheraudiod.log`.
+
+**Two EtherAudio icons in the menu bar (0.0.1)**
+
+0.0.1 could run a second copy, for example
+`~/etheraudio/dist/root/Applications/EtherAudio.app` from an older build
+folder, opened from Finder or Spotlight. Quit both (menu > Quit
+EtherAudio), then open `/Applications/EtherAudio.app`. 0.0.2 runs one copy
+at a time: a copy opened while another runs switches to the running one
+and quits. 0.0.2 builds delete the old `dist/root` folder.
+
+**"Open at Login" is greyed out**
+
+That copy does not run from `/Applications`. Only
+`/Applications/EtherAudio.app` can open at login, so a build folder copy
+never starts instead of it. Quit it and open `/Applications/EtherAudio.app`.
+
+**EtherAudio has a blank icon, or is listed twice, under Login Items**
+
+0.0.1 had no app icon, so its entries show a blank icon; 0.0.2 adds one.
+The first launch of 0.0.2 from `/Applications` registers the login item
+again from there. If EtherAudio is still listed twice under Open at Login,
+one entry was most likely added by hand (the first 0.0.1 alpha README said
+to): remove the extra one with the minus button, then check that **Open at
+Login** in the EtherAudio menu has its check mark.
 
 ## Part B. 0.0.1 checklist (passed)
 

@@ -16,7 +16,7 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::os::fd::AsRawFd;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use ea_core::l24::Encoding;
 use ea_core::rtp::SeqTracker;
@@ -69,13 +69,59 @@ pub struct TxCounters {
     pub start_silence: AtomicU64,
     /// Packets skipped because the tx thread fell behind.
     pub skipped: AtomicU64,
-    /// sendto() failures.
+    /// Failed sends (`send`, or `sendto` on an unconnected socket).
     pub send_errors: AtomicU64,
+}
+
+/// A transmit socket as the tx thread uses it: connected to the stream's
+/// destination, so each packet goes out with `send` instead of `sendto`
+/// (no per-packet route and address lookup in the kernel). Immutable once
+/// handed to a stream table.
+pub struct TxSocket {
+    pub socket: Socket,
+    /// The destination the socket is connected to; None if `connect`
+    /// failed, in which case the tx thread falls back to `sendto`.
+    pub connected: Option<SocketAddrV4>,
+}
+
+impl TxSocket {
+    /// Sends one packet to `dest` (the stream's destination). RT-safe: one
+    /// non-blocking syscall, no allocation.
+    ///
+    /// A connected UDP socket reports an ICMP error (port unreachable) for
+    /// an earlier packet on the next send, which then fails with
+    /// `ECONNREFUSED` without sending. Unconnected sockets never report
+    /// these, so that send is repeated once: the stream keeps sending as
+    /// before and the counters keep their meaning.
+    #[inline]
+    pub fn send(&self, pkt: &[u8], dest: &SockAddr) -> io::Result<usize> {
+        if self.connected.is_none() {
+            return self.socket.send_to(pkt, dest);
+        }
+        match self.socket.send(pkt) {
+            Err(e) if e.raw_os_error() == Some(libc::ECONNREFUSED) => self.socket.send(pkt),
+            r => r,
+        }
+    }
+}
+
+/// Control-plane state of a transmit runtime's socket.
+struct TxSocketState {
+    /// The socket the next stream table uses. Stream tables hold their own
+    /// `Arc`, so a replaced socket stays open until the last table that
+    /// uses it is reclaimed (on the control plane, never on the tx thread).
+    current: Arc<TxSocket>,
+    /// The destination `current` was set up for (connected or not).
+    dest: Option<SocketAddrV4>,
+    /// `IP_MULTICAST_LOOP` as set on `current`.
+    mcast_loop: bool,
 }
 
 /// Long-lived per-stream transmit state, shared across stream tables.
 pub struct TxRuntime {
-    pub socket: Socket,
+    iface_ip: Ipv4Addr,
+    /// Control plane only (the tx thread uses the socket in its entry).
+    sock: Mutex<TxSocketState>,
     pub ssrc: u32,
     /// Next RTP sequence number (u16 in a u32; tx thread only).
     pub seq: AtomicU32,
@@ -87,14 +133,23 @@ pub struct TxRuntime {
 }
 
 impl TxRuntime {
-    /// Creates the runtime with a fresh socket and random SSRC and initial
-    /// sequence number from the OS RNG (SPEC 5).
+    /// Creates the runtime with a fresh (not yet connected) socket,
+    /// multicast loopback off, and random SSRC and initial sequence number
+    /// from the OS RNG (SPEC 5). [`TxRuntime::prepare`] connects it.
     pub fn new(iface_ip: Ipv4Addr) -> io::Result<TxRuntime> {
-        let socket = net::tx_socket(iface_ip)?;
+        let socket = net::tx_socket(iface_ip, false)?;
         let mut r = [0u8; 6];
         getrandom::getrandom(&mut r).map_err(|e| io::Error::other(e.to_string()))?;
         Ok(TxRuntime {
-            socket,
+            iface_ip,
+            sock: Mutex::new(TxSocketState {
+                current: Arc::new(TxSocket {
+                    socket,
+                    connected: None,
+                }),
+                dest: None,
+                mcast_loop: false,
+            }),
             ssrc: u32::from_le_bytes([r[0], r[1], r[2], r[3]]),
             seq: AtomicU32::new(u16::from_le_bytes([r[4], r[5]]) as u32),
             next_sample: AtomicU64::new(0),
@@ -102,12 +157,78 @@ impl TxRuntime {
             counters: TxCounters::default(),
         })
     }
+
+    /// The socket for a stream table entry sending to `dest`, connected to
+    /// it, with `IP_MULTICAST_LOOP` = `mcast_loop`. Control plane only.
+    ///
+    /// - Same destination as before: the same socket; only the loopback
+    ///   option is changed if needed (safe while the tx thread sends).
+    /// - New destination: the socket is connected in place if no stream
+    ///   table holds it yet; otherwise a new socket is created and
+    ///   connected, because re-connecting a socket the tx thread may be
+    ///   using would let it send to the wrong place, and on macOS
+    ///   re-connecting a UDP socket also drops its bound local address.
+    ///   SSRC, sequence numbers and counters stay (they live here).
+    ///
+    /// If `connect` fails the socket is used unconnected (`sendto`, as in
+    /// 0.0.1) and a warning is logged. Errors only if a needed new socket
+    /// cannot be created; the caller then leaves the stream out of the
+    /// table and reports the error.
+    pub fn prepare(&self, dest: SocketAddrV4, mcast_loop: bool) -> io::Result<Arc<TxSocket>> {
+        let mut guard = self.sock.lock().unwrap_or_else(|e| e.into_inner());
+        let st = &mut *guard;
+        if st.dest != Some(dest) {
+            let connect = |s: &Socket| match net::connect_tx(s, dest) {
+                Ok(()) => Some(dest),
+                Err(e) => {
+                    log::warn!(
+                        "transmit socket to {dest}: connect failed ({e}); sending without it"
+                    );
+                    None
+                }
+            };
+            if let Some(fresh) = Arc::get_mut(&mut st.current) {
+                // No stream table holds it, so the tx thread cannot be
+                // using it. Only a never-connected socket is connected in
+                // place (see above).
+                if fresh.connected.is_none() {
+                    fresh.connected = connect(&fresh.socket);
+                    st.dest = Some(dest);
+                }
+            }
+            if st.dest != Some(dest) {
+                let socket = net::tx_socket(self.iface_ip, mcast_loop)?;
+                let connected = connect(&socket);
+                st.current = Arc::new(TxSocket { socket, connected });
+                st.dest = Some(dest);
+                st.mcast_loop = mcast_loop;
+            }
+        }
+        if st.mcast_loop != mcast_loop {
+            match net::set_multicast_loop(&st.current.socket, mcast_loop) {
+                Ok(()) => st.mcast_loop = mcast_loop,
+                Err(e) => log::warn!("transmit socket to {dest}: IP_MULTICAST_LOOP: {e}"),
+            }
+        }
+        Ok(Arc::clone(&st.current))
+    }
+
+    /// `IP_MULTICAST_LOOP` as last set by [`TxRuntime::prepare`].
+    #[cfg(test)]
+    pub fn multicast_loop(&self) -> bool {
+        self.sock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .mcast_loop
+    }
 }
 
 /// One enabled transmit stream (send part) in the RT table (SPEC 7.3).
 pub struct TxEntry {
     /// Reused by stream id: SSRC and sequence continue across edits.
     pub rt: Arc<TxRuntime>,
+    /// The socket, connected to `dest` (see [`TxRuntime::prepare`]).
+    pub sock: Arc<TxSocket>,
     pub dest: SockAddr,
     /// 1..=8.
     pub channels: usize,
@@ -474,6 +595,146 @@ mod tests {
         // Random 32-bit SSRCs colliding is a 1 in 4 billion event.
         assert_ne!(a.ssrc, b.ssrc);
         assert!(a.seq.load(Relaxed) <= u16::MAX as u32);
+    }
+
+    fn udp_sink() -> (std::net::UdpSocket, SocketAddrV4) {
+        let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        s.set_read_timeout(Some(std::time::Duration::from_millis(500)))
+            .unwrap();
+        let a = match s.local_addr().unwrap() {
+            std::net::SocketAddr::V4(a) => a,
+            _ => unreachable!(),
+        };
+        (s, a)
+    }
+
+    fn peer(sock: &TxSocket) -> SocketAddrV4 {
+        sock.socket.peer_addr().unwrap().as_socket_ipv4().unwrap()
+    }
+
+    /// Owner's Mac mini profile: TX sockets are connected to their
+    /// destination and send with send(); a new destination gets a newly
+    /// connected socket while tables holding the old one keep it.
+    #[test]
+    fn tx_socket_is_connected_and_follows_the_destination() {
+        let rt = TxRuntime::new(Ipv4Addr::LOCALHOST).unwrap();
+        let (a, a_addr) = udp_sink();
+        let (b, b_addr) = udp_sink();
+        let s1 = rt.prepare(a_addr, false).unwrap();
+        assert_eq!(s1.connected, Some(a_addr));
+        assert_eq!(peer(&s1), a_addr);
+        // Bound to the interface address.
+        let local = s1.socket.local_addr().unwrap().as_socket_ipv4().unwrap();
+        assert_eq!(*local.ip(), Ipv4Addr::LOCALHOST);
+        // Same destination: the same socket, no reconnect.
+        let s1b = rt.prepare(a_addr, false).unwrap();
+        assert!(Arc::ptr_eq(&s1, &s1b));
+        drop(s1b);
+        // New destination while a table holds the old socket.
+        let s2 = rt.prepare(b_addr, false).unwrap();
+        assert!(!Arc::ptr_eq(&s1, &s2));
+        assert_eq!(peer(&s2), b_addr);
+        assert_eq!(peer(&s1), a_addr, "old table's socket unchanged");
+        let any = tx_dest(Ipv4Addr::UNSPECIFIED, 9); // ignored when connected
+        s1.send(b"old", &any).unwrap();
+        s2.send(b"new", &any).unwrap();
+        let mut buf = [0u8; 16];
+        let n = a.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"old");
+        let n = b.recv(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"new");
+        // Back to the first destination after the old tables are gone:
+        // still a new socket (a connected socket is never re-connected).
+        drop(s1);
+        let s3 = rt.prepare(a_addr, false).unwrap();
+        assert!(!Arc::ptr_eq(&s2, &s3));
+        assert_eq!(peer(&s3), a_addr);
+    }
+
+    /// A connected socket reports an ICMP port unreachable on the next
+    /// send, which then fails without sending. TxSocket::send repeats it,
+    /// so a receiver that appears later gets every packet and no send
+    /// error is counted for the ICMP.
+    #[test]
+    fn connected_send_survives_port_unreachable() {
+        let (probe, dest) = udp_sink();
+        drop(probe); // nobody listens: the kernel answers with ICMP
+        let rt = TxRuntime::new(Ipv4Addr::LOCALHOST).unwrap();
+        let s = rt.prepare(dest, false).unwrap();
+        let any = tx_dest(Ipv4Addr::UNSPECIFIED, 9);
+        s.send(b"lost", &any).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let Ok(sink) = std::net::UdpSocket::bind(dest) else {
+            eprintln!("port {dest} taken meanwhile; skipping");
+            return;
+        };
+        sink.set_read_timeout(Some(std::time::Duration::from_millis(500)))
+            .unwrap();
+        for i in 0..5u8 {
+            s.send(&[i], &any).expect("send after ICMP");
+        }
+        let mut buf = [0u8; 4];
+        for i in 0..5u8 {
+            assert_eq!(sink.recv(&mut buf).unwrap(), 1);
+            assert_eq!(buf[0], i);
+        }
+    }
+
+    /// The first up, non-loopback interface with IPv4 and multicast, if
+    /// any (multicast over `lo` is delivered whatever the loopback option
+    /// says on Linux, so it cannot show the option).
+    fn real_interface() -> Option<Ipv4Addr> {
+        crate::netif::list()
+            .ok()?
+            .into_iter()
+            .find(|i| i.up && i.running && !i.loopback && i.multicast && i.ipv4.is_some())
+            .and_then(|i| i.ipv4)
+    }
+
+    /// IP_MULTICAST_LOOP follows prepare(): off, this host's own receiver
+    /// gets nothing; on, it gets the packets; same socket throughout.
+    /// TTL 0 keeps the test packets off the network.
+    #[test]
+    fn multicast_loop_follows_prepare() {
+        let Some(ip) = real_interface() else {
+            eprintln!("no non-loopback multicast interface; skipping");
+            return;
+        };
+        let group = Ipv4Addr::new(239, 69, 251, 3);
+        let rx = net::rx_socket(0, Some(group), None, ip).unwrap();
+        let port = rx.local_addr().unwrap().as_socket_ipv4().unwrap().port();
+        let dest = SocketAddrV4::new(group, port);
+        let rt = TxRuntime::new(ip).unwrap();
+        let mut buf = [0u8; 16];
+        let mut drain = || {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let mut n = 0;
+            while net::recv_with_info(rx.as_raw_fd(), &mut buf).is_ok() {
+                n += 1;
+            }
+            n
+        };
+        let off = rt.prepare(dest, false).unwrap();
+        off.socket.set_multicast_ttl_v4(0).unwrap();
+        assert!(!rt.multicast_loop());
+        let d = tx_dest(group, port);
+        for _ in 0..3 {
+            off.send(b"x", &d).unwrap();
+        }
+        assert_eq!(drain(), 0, "loop off: not delivered to this host");
+        let on = rt.prepare(dest, true).unwrap();
+        assert!(
+            Arc::ptr_eq(&off, &on),
+            "same socket, option changed in place"
+        );
+        assert!(rt.multicast_loop());
+        for _ in 0..3 {
+            on.send(b"y", &d).unwrap();
+        }
+        assert_eq!(drain(), 3, "loop on: delivered to this host");
+        rt.prepare(dest, false).unwrap();
+        on.send(b"z", &d).unwrap();
+        assert_eq!(drain(), 0);
     }
 
     #[test]

@@ -21,6 +21,12 @@ is closed.
 
 ## What it does
 
+- Runs once per user. If another copy of EtherAudio.app (same bundle id,
+  any folder) is already running, a newly opened copy switches to it (the
+  running copy opens its routing window) and quits, so a build folder copy
+  such as `~/etheraudio/dist/root/Applications/EtherAudio.app` never adds a
+  second menu bar icon. Of two copies started at the same moment, the one
+  launched first stays (`SingleInstancePolicy.swift`).
 - Adds a status item with the brand's braid as a template image
   (`Resources/StatusIconTemplate.png` and `@2x`, made by
   `Resources/make-icons.py`; it follows light/dark menu bars), or the
@@ -29,7 +35,11 @@ is closed.
   it reports an `interface_error` (loopback fallback, configured interface
   missing; shown as a "Network problem:" line), or when a stream reports an
   `error` (its socket could not be created; one menu line per stream). The
-  driver state alone never shows a warning. The driver refreshes its
+  driver state alone never shows a warning. When nothing answers on the API
+  port the first menu line reads "Engine not running (check Login Items >
+  Allow in the Background)" (see "The engine and Allow in the Background"
+  below); when the engine answers badly or too slowly it reads "Engine: not
+  reachable" with the reason. The driver refreshes its
   heartbeat at least once a second while it is connected to the engine, and
   on every IO cycle while an app plays or records. The menu shows
   "Driver: running" during IO, "Driver: idle" when connected with no app
@@ -65,7 +75,9 @@ is closed.
   - **Open in Browser**: the same UI in the default browser.
   - **Open Audio MIDI Setup**
   - **View Log**: `/Library/Logs/EtherAudio/etheraudiod.log` in Console.
-  - **Open at Login** (check mark): see below.
+  - **Open at Login** (check mark): see below. Greyed out, with the title
+    "Open at Login (only from /Applications/EtherAudio.app)", in any copy
+    outside `/Applications`.
   - **About EtherAudio**: the standard About panel with the app icon.
   - **Quit EtherAudio**
 - Errors from the engine (for example "Routing is locked…") are shown
@@ -87,7 +99,8 @@ is closed.
 | `Sources/SystemActions.swift` | open Audio MIDI Setup, the log file, the browser; Restart Core Audio; About panel; alerts |
 | `Sources/APIClient.swift` | API calls for the control menus (lock, presets, channels, receive buffer), request bodies and answers (unit tested) |
 | `Sources/MenuModel.swift` | pure logic of the control menus: presets, check marks, alert texts, the 15 s sync watch (unit tested) |
-| `Sources/LoginItemController.swift`, `LoginItemPolicy.swift` | Open at Login (SMAppService) |
+| `Sources/LoginItemController.swift`, `LoginItemPolicy.swift` | Open at Login (SMAppService); the policy is unit tested |
+| `Sources/SingleInstanceGuard.swift`, `SingleInstancePolicy.swift` | one copy at a time (NSRunningApplication); the policy is unit tested |
 | `Resources/` | menu bar template images and `make-icons.py` |
 | `Tests/fixtures/`, `Tests/capture-fixtures.sh` | JSON captured from a real engine, decoded by the tests; the script refreshes it |
 | `Info.plist` | bundle metadata |
@@ -119,11 +132,12 @@ and signs it together with the engine and driver.
 ```sh
 open macos/app/build.noindex/EtherAudio.app
 # or, to see stdout/stderr:
-macos/app/build/EtherAudio.app/Contents/MacOS/EtherAudio
+macos/app/build.noindex/EtherAudio.app/Contents/MacOS/EtherAudio
 ```
 
 Without a running engine the icon shows a warning triangle and the menu says
-"Engine: not reachable". To run an engine by hand for UI work:
+"Engine not running (check Login Items > Allow in the Background)". To run
+an engine by hand for UI work:
 
 ```sh
 cargo run -p ea-engine --bin etheraudiod -- --no-ptp
@@ -132,14 +146,21 @@ cargo run -p ea-engine --bin etheraudiod -- --no-ptp
 (The driver only connects to an engine started by launchd; see
 `macos/packaging/install-dev.sh`.)
 
+A build folder copy does not run next to the installed one: if
+`/Applications/EtherAudio.app` is running, opening the build copy only
+brings up the installed copy's routing window. Quit EtherAudio from its menu
+first to try a build. Its **Open at Login** item is greyed out (see Notes).
+
 ## Tests
 
 ```sh
 macos/app/run-tests.sh
 ```
 
-Compiles `StatusModels.swift`, `StatusPresenter.swift`, `StatusClient.swift`
-and `Tests/main.swift` into a small test executable (no XCTest needed). It
+Compiles the Foundation-only sources (`StatusModels.swift`,
+`StatusPresenter.swift`, `StatusClient.swift`, `LoginItemPolicy.swift`,
+`SingleInstancePolicy.swift`, `MenuModel.swift`, `APIClient.swift`) and
+`Tests/main.swift` into a small test executable (no XCTest needed). It
 also works on Linux with a swift.org toolchain (`SWIFTC=/path/to/swiftc`).
 The AppKit/WebKit files need macOS to compile.
 
@@ -159,9 +180,33 @@ The AppKit/WebKit files need macOS to compile.
   registers again on its own, so turning **Open at Login** off in the menu,
   or turning EtherAudio off in System Settings → General → Login Items,
   sticks. If macOS needs approval, the menu item shows a dash and opens
-  that Login Items page. Copies run from a build directory never register
-  themselves. Login items are per user: other accounts on the Mac get one
-  the first time they open the app themselves.
+  that Login Items page. Login items are per user: other accounts on the
+  Mac get one the first time they open the app themselves.
+- Only `/Applications/EtherAudio.app` ever registers. `SMAppService.mainApp`
+  registers the bundle that is running, so a copy in a build folder that
+  registered would be the one macOS starts at login (0.0.1 allowed that from
+  the menu; the Mac mini test found a copy running from
+  `~/etheraudio/dist/root/Applications`). Every other copy shows the menu
+  item greyed out as "Open at Login (only from /Applications/EtherAudio.app)"
+  and never calls `register()` or `unregister()`. Each registration stores
+  the registering copy's path (key `LoginItemRegisteredPath`). When the
+  installed copy starts and finds the login item on but registered by
+  another copy, or with no path stored (every build before 0.0.2), it
+  unregisters and registers again from `/Applications`, once. If that
+  second registration fails, the next launch tries again.
+- The engine and Allow in the Background: macOS lists the engine,
+  `etheraudiod`, under System Settings → General → Login Items (Login Items
+  & Extensions on some macOS versions), in the list headed Allow in the
+  Background (Background App Activity on newer versions). Keep it switched
+  on. If it is off, launchd does not run the engine: the EtherAudio device
+  stays in Audio MIDI Setup but is silent and sends nothing, and the menu
+  says "Engine not running (check Login Items > Allow in the Background)".
+  Switch it back on; if the menu does not show the engine running within
+  about 10 seconds, run
+  `sudo launchctl kickstart -k system/church.thebarn.etheraudio.engine`.
+  EtherAudio (this app) is listed on the same page under Open at Login.
+  0.0.1 had no app icon, so its entries show a blank icon; 0.0.2 has
+  `AppIcon.icns`.
 - `uninstall.sh` runs as root and cannot remove a user's login item, but
   once the app is deleted the entry has nothing to launch and does nothing;
   it can be removed under System Settings → General → Login Items.

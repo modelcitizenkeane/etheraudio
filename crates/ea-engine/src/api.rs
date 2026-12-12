@@ -658,7 +658,9 @@ fn api_v1(
             ))
         }
         ("GET", ["interfaces"]) => {
-            let list = crate::netif::list()
+            let list = engine
+                .netifs
+                .get()
                 .map_err(|e| ApiError::internal(format!("listing network interfaces: {e}")))?;
             Ok(ApiResponse::ok(&crate::netif::interfaces_json(
                 &list,

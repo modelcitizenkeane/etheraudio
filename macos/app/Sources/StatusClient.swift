@@ -154,6 +154,11 @@ final class StatusClient: @unchecked Sendable {
         let message: String
     }
 
+    /// Poll error message when nothing listens on the API port, i.e. the
+    /// engine process is not running. StatusPresenter shows the Login
+    /// Items hint for this one.
+    static let notRunningMessage = "Engine is not running (connection refused)"
+
     /// Turns a URLSession completion into a decoded status or an error.
     /// Pure function; safe on any thread. Internal for unit tests.
     static func interpret(data: Data?, response: URLResponse?, error: Error?) -> Result<EngineStatus, PollError> {
@@ -182,7 +187,7 @@ final class StatusClient: @unchecked Sendable {
         if let urlError = error as? URLError {
             switch urlError.code {
             case .cannotConnectToHost, .networkConnectionLost, .cannotFindHost:
-                return "Engine is not running (connection refused)"
+                return notRunningMessage
             case .timedOut:
                 return "Engine did not answer in time"
             case .cancelled:

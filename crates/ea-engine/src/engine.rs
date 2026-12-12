@@ -20,7 +20,7 @@
 //! periodically ([`Engine::retry_failed_streams`]).
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -32,7 +32,7 @@ use serde_json::Value;
 use crate::clock::{ClockShared, ClockStatus, PtpSettings};
 use crate::config::{self, unix_ms, Channels, Config, RememberedSource};
 use crate::engine_shm::EngineShm;
-use crate::netif::NetInterface;
+use crate::netif::{NetInterface, NetifCache};
 use crate::rcu::Rcu;
 use crate::routing::{self, Before, Placement, Plan, RouteState, Sample, SubStatus};
 use crate::sap::{Discovered, Discovery, LocalAnnouncement};
@@ -284,6 +284,9 @@ pub struct Engine {
     /// The sources or the receive plan need a refresh (SPEC 7.6).
     pub routing_dirty: AtomicBool,
     pub meters: Meters,
+    /// Network interfaces, refreshed by the netwatch thread; status and
+    /// API requests read this instead of enumerating interfaces.
+    pub netifs: NetifCache,
     /// The running region's counts (fixed for the engine's life).
     pub running: Channels,
     restart: AtomicBool,
@@ -370,6 +373,7 @@ impl Engine {
             sap_dirty: AtomicBool::new(true),
             routing_dirty: AtomicBool::new(false),
             meters: Meters::new(p as usize, r as usize),
+            netifs: NetifCache::default(),
             running: Channels {
                 outputs: p,
                 inputs: r,
@@ -623,7 +627,7 @@ impl Engine {
         new.validate()
             .map_err(|e| ApiError::bad_request(e.to_string()))?;
         if from_api {
-            check_api_only_fields(&ctl.config, &new)?;
+            check_api_only_fields(&self.netifs, &ctl.config, &new)?;
         }
 
         // Transmit runtimes: reuse by part id, create sockets otherwise.
@@ -920,6 +924,26 @@ impl Engine {
     /// Builds and publishes the real-time table from the current state.
     fn publish_locked(&self, ctl: &mut Control) {
         let (p, r) = (self.running.outputs, self.running.inputs);
+        let mut rx = Vec::new();
+        let mut active = HashSet::new();
+        // Multicast destinations this Mac receives itself (local routes).
+        let mut received: HashSet<(Ipv4Addr, u16)> = HashSet::new();
+        for sub in &ctl.plan.subs {
+            let Some(rt) = ctl.rx.get(&sub.id) else {
+                continue;
+            };
+            if rx.len() >= config::MAX_RX_STREAMS {
+                break;
+            }
+            active.insert(sub.id.clone());
+            if let Some(g) = rt.params.group {
+                received.insert((g, rt.params.port));
+            }
+            rx.push(RxEntry {
+                rt: Arc::clone(rt),
+                map: ChannelMap::from_inputs(&sub.map, r),
+            });
+        }
         let dests = ctl.config.resolved_dests(self.info.ip);
         let mut tx = Vec::new();
         for send in ctl.config.sends.iter().filter(|s| s.enabled) {
@@ -930,28 +954,35 @@ impl Engine {
                 let Some(dest) = dests.get(&st.id) else {
                     continue;
                 };
+                // Multicast loopback only while this Mac receives this
+                // stream itself; otherwise every packet would also be
+                // copied into this host's receive path for nothing.
+                let mcast_loop = received.contains(&(*dest, st.port));
+                let sock = match rt.prepare(SocketAddrV4::new(*dest, st.port), mcast_loop) {
+                    Ok(sock) => sock,
+                    Err(e) => {
+                        let msg = format!("{}: cannot create transmit socket: {e}", st.id);
+                        if ctl.stream_errors.get(&st.id) != Some(&msg) {
+                            log::error!(
+                                "{msg}; the stream stays off until this is fixed \
+                                 (retried every few seconds)"
+                            );
+                        }
+                        ctl.stream_errors.insert(st.id.clone(), msg);
+                        continue;
+                    }
+                };
+                // An error recorded for a part that has a runtime came from
+                // an earlier prepare; this one worked.
+                ctl.stream_errors.remove(&st.id);
                 tx.push(TxEntry {
                     rt: Arc::clone(rt),
+                    sock,
                     dest: tx_dest(*dest, st.port),
                     channels: sends::part_places(send, k + 1).len(),
                     slots: sends::part_slots(send, k + 1),
                 });
             }
-        }
-        let mut rx = Vec::new();
-        let mut active = HashSet::new();
-        for sub in &ctl.plan.subs {
-            let Some(rt) = ctl.rx.get(&sub.id) else {
-                continue;
-            };
-            if rx.len() >= config::MAX_RX_STREAMS {
-                break;
-            }
-            active.insert(sub.id.clone());
-            rx.push(RxEntry {
-                rt: Arc::clone(rt),
-                map: ChannelMap::from_inputs(&sub.map, r),
-            });
         }
         let feeds = routing::feeds(&ctl.plan, &active);
         let released: Vec<u16> = ctl
@@ -1234,9 +1265,10 @@ fn keep_in_memory_dests(old: &Config, new: &mut Config, ip: Ipv4Addr) -> bool {
 /// Checks for fields only the API path enforces: a changed `interface`
 /// must exist with an IPv4 address, and `api.bind` may only be changed
 /// back to the default.
-fn check_api_only_fields(old: &Config, new: &Config) -> Result<(), ApiError> {
+fn check_api_only_fields(netifs: &NetifCache, old: &Config, new: &Config) -> Result<(), ApiError> {
     if new.interface != old.interface && !new.interface.is_empty() {
-        let list = crate::netif::list()
+        let list = netifs
+            .get()
             .map_err(|e| ApiError::internal(format!("listing network interfaces: {e}")))?;
         crate::netif::select(&list, &new.interface).map_err(ApiError::bad_request)?;
     }
@@ -1514,6 +1546,115 @@ pub(crate) mod tests {
         let mut reader = e.table.reader(READER_RX).unwrap();
         assert_eq!(&*reader.read().released_inputs, &[0u16]);
         drop(reader);
+        e.shm.unlink();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// The tx sockets of the published table: (part dest, connected peer).
+    #[cfg(target_os = "linux")]
+    fn table_tx(e: &Engine) -> Vec<(SocketAddrV4, Option<SocketAddrV4>)> {
+        let mut reader = e.table.reader(READER_TX).unwrap();
+        let out = reader
+            .read()
+            .tx
+            .iter()
+            .map(|t| (t.dest.as_socket_ipv4().unwrap(), t.sock.connected))
+            .collect();
+        drop(reader);
+        out
+    }
+
+    /// Owner's 32x32 notes: every tx socket is connected to its
+    /// destination; IP_MULTICAST_LOOP is on only while a local route
+    /// receives this Mac's own send, and follows route changes; a changed
+    /// destination re-connects (new socket, same SSRC and counters).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn tx_sockets_follow_routes_and_destinations() {
+        let (e, dir) = lo_engine("txsock", false, 16, 16);
+        let mut c = Config::initial("h");
+        c.channels = Channels {
+            outputs: 16,
+            inputs: 16,
+        };
+        e.apply_initial(c).unwrap();
+        let part = "send-1.1";
+        let rt = Arc::clone(&e.lock().tx[part]);
+        let tx = table_tx(&e);
+        assert_eq!(tx.len(), 1);
+        let (d0, peer0) = tx[0];
+        assert!(d0.ip().is_multicast());
+        assert_eq!(peer0, Some(d0), "connected to its destination");
+        assert!(!rt.multicast_loop(), "nobody on this Mac receives it");
+
+        let key = e.config().local_key("send-1");
+        let route = |op: routing::Op| {
+            e.mutate(&MutOpts::default(), move |c, ctx| {
+                routing::apply_ops(c, &[op], &ctx.resolver()).map_err(ApiError::bad_request)?;
+                Ok(())
+            })
+            .unwrap();
+        };
+        route(routing::Op::Set {
+            input: 3,
+            source: key.clone(),
+            channel: 1,
+        });
+        assert!(rt.multicast_loop(), "local route: loopback on");
+        route(routing::Op::Clear {
+            input: 3,
+            count: None,
+        });
+        assert!(!rt.multicast_loop(), "route gone: loopback off");
+
+        // A new destination: a new connected socket, same runtime.
+        e.mutate(&MutOpts::default(), |c, _| {
+            c.sends[0].streams[0].dest = "239.69.33.4".into();
+            Ok(())
+        })
+        .unwrap();
+        let d1 = SocketAddrV4::new(Ipv4Addr::new(239, 69, 33, 4), d0.port());
+        assert_eq!(table_tx(&e), vec![(d1, Some(d1))]);
+        assert!(
+            Arc::ptr_eq(&rt, &e.lock().tx[part]),
+            "SSRC and counters kept"
+        );
+        // And a local route to the new destination turns loopback on.
+        route(routing::Op::Set {
+            input: 1,
+            source: key,
+            channel: 2,
+        });
+        assert!(rt.multicast_loop());
+        e.shm.unlink();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Status polls read the netwatch thread's cached interface list: no
+    /// enumeration (SystemConfiguration on macOS) per request.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn status_reads_the_cached_interface_list() {
+        use std::sync::atomic::AtomicUsize;
+        static FULL: AtomicUsize = AtomicUsize::new(0);
+        static QUICK: AtomicUsize = AtomicUsize::new(0);
+        fn full() -> std::io::Result<Vec<NetInterface>> {
+            FULL.fetch_add(1, Ordering::SeqCst);
+            crate::netif::list()
+        }
+        fn quick() -> std::io::Result<Vec<NetInterface>> {
+            QUICK.fetch_add(1, Ordering::SeqCst);
+            crate::netif::list_quick()
+        }
+        let (mut e, dir) = lo_engine("netifcache", false, 8, 8);
+        e.netifs = NetifCache::with_listers(full, quick);
+        e.apply_initial(Config::initial("h")).unwrap();
+        for _ in 0..50 {
+            let st = crate::views::status_json(&e, &e.snapshot());
+            assert_eq!(st["interface"], "lo");
+        }
+        assert_eq!(FULL.load(Ordering::SeqCst), 1);
+        assert_eq!(QUICK.load(Ordering::SeqCst), 0);
         e.shm.unlink();
         let _ = std::fs::remove_dir_all(dir);
     }

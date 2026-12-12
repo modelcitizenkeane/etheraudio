@@ -180,11 +180,15 @@ final class APIClient: @unchecked Sendable {
         return clean
     }
 
+    /// Alert text when nothing answers on the API port.
+    static let notRunningMessage = "The EtherAudio engine is not running. Check that etheraudiod is allowed "
+        + "under System Settings > General > Login Items > Allow in the Background."
+
     private static func describe(_ error: Error) -> String {
         if let urlError = error as? URLError {
             switch urlError.code {
             case .cannotConnectToHost, .networkConnectionLost, .cannotFindHost, .notConnectedToInternet:
-                return "The EtherAudio engine is not running."
+                return notRunningMessage
             case .timedOut:
                 return "The EtherAudio engine did not answer in time."
             default:

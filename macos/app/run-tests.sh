@@ -4,7 +4,8 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
 # Builds and runs the app's unit tests (Foundation-only code: status models,
-# poll result handling, menu text, control menu logic, API requests). Works
+# poll result handling, menu text, control menu logic, API requests, Open at
+# Login and single-instance decisions). Works
 # on macOS (Xcode command line tools) and on Linux (swift.org toolchain).
 # Set SWIFTC to use a specific compiler.
 #
@@ -39,6 +40,7 @@ echo "==> Compiling app unit tests"
     "$APP_DIR/Sources/StatusPresenter.swift" \
     "$APP_DIR/Sources/StatusClient.swift" \
     "$APP_DIR/Sources/LoginItemPolicy.swift" \
+    "$APP_DIR/Sources/SingleInstancePolicy.swift" \
     "$APP_DIR/Sources/MenuModel.swift" \
     "$APP_DIR/Sources/APIClient.swift" \
     "$APP_DIR/Tests/main.swift"

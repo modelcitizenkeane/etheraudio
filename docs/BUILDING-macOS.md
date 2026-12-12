@@ -147,6 +147,12 @@ macos/app/build-app.sh --arch arm64 --warnings-as-errors
 SWIFTC="$(xcrun --find swiftc)" macos/app/run-tests.sh   # the app's unit tests (also run on Linux)
 ```
 
+The app runs one copy at a time: while `/Applications/EtherAudio.app` runs,
+opening `macos/app/build.noindex/EtherAudio.app` only brings up the running
+copy's routing window. Quit EtherAudio from its menu first to try a build.
+A copy outside `/Applications` never registers itself as a login item; its
+**Open at Login** item is greyed out.
+
 ### Tests that need no Mac
 
 These run on any machine with bash and python3 (the developers run them on
@@ -292,6 +298,12 @@ Engine logs are in `/Library/Logs/EtherAudio/etheraudiod.log`.
    An engine started by hand from a terminal cannot check in the Mach
    service, so the driver never connects. It free-runs: input is silent and
    output is discarded. Use `install-dev.sh`.
+   If the menu bar app says "Engine not running (check Login Items > Allow
+   in the Background)": `etheraudiod` is switched off under System Settings
+   > General > Login Items (Login Items & Extensions on some versions), in
+   the Allow in the Background (Background App Activity) list, and launchd
+   does not run it. Switch it on; if the engine does not start within about
+   10 seconds, `sudo launchctl kickstart -k system/church.thebarn.etheraudio.engine`.
 2. Look for `engine link:` messages in the driver log (see above).
    - `service not found`: the daemon plist is not loaded, or its
      `MachServices` key does not contain `church.thebarn.etheraudio.engine.shm`.

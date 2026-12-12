@@ -86,20 +86,40 @@ pub fn enable_rx_timestamps(sock: &Socket) -> io::Result<()> {
 }
 
 /// A non-blocking UDP socket for sending RTP from `iface_ip`: bound to
-/// `iface_ip:0`, `IP_MULTICAST_IF` = `iface_ip`, multicast TTL 16, loopback
-/// on, `IP_TOS` 0x88 (SPEC 5).
-pub fn tx_socket(iface_ip: Ipv4Addr) -> io::Result<Socket> {
+/// `iface_ip:0`, `IP_MULTICAST_IF` = `iface_ip`, multicast TTL 16,
+/// `IP_MULTICAST_LOOP` = `mcast_loop`, `IP_TOS` 0x88 (SPEC 5).
+///
+/// Multicast loopback costs a copy of every packet into this host's own
+/// receive path, so the engine turns it on only while this Mac receives
+/// the stream itself (a local route), see [`set_multicast_loop`].
+pub fn tx_socket(iface_ip: Ipv4Addr, mcast_loop: bool) -> io::Result<Socket> {
     let s = udp_socket()?;
     s.bind(&SockAddr::from(SocketAddrV4::new(iface_ip, 0)))?;
     s.set_multicast_if_v4(&iface_ip)?;
     s.set_multicast_ttl_v4(RTP_MULTICAST_TTL)?;
-    s.set_multicast_loop_v4(true)?;
+    s.set_multicast_loop_v4(mcast_loop)?;
     if let Err(e) = s.set_tos(RTP_IP_TOS) {
         log::warn!("tx socket: IP_TOS: {e}");
     }
     let _ = s.set_send_buffer_size(256 * 1024);
     s.set_nonblocking(true)?;
     Ok(s)
+}
+
+/// Connects a transmit socket to its destination, so the real-time thread
+/// sends with `send` and the kernel does not look up the route and
+/// destination for every packet (`sendto`). Must come after
+/// `IP_MULTICAST_IF` (set by [`tx_socket`]): for a multicast destination
+/// the kernel picks the outgoing interface at connect time. Control plane
+/// only.
+pub fn connect_tx(sock: &Socket, dest: SocketAddrV4) -> io::Result<()> {
+    sock.connect(&SockAddr::from(dest))
+}
+
+/// Turns `IP_MULTICAST_LOOP` on or off on a transmit socket. Safe while the
+/// real-time thread sends on it; takes effect for the next packet.
+pub fn set_multicast_loop(sock: &Socket, on: bool) -> io::Result<()> {
+    sock.set_multicast_loop_v4(on)
 }
 
 /// A non-blocking UDP socket with `SO_REUSEADDR` + `SO_REUSEPORT` and
@@ -325,7 +345,7 @@ mod tests {
         let group = Ipv4Addr::new(239, 69, 250, 7);
         let rx = rx_socket(0, Some(group), None, Ipv4Addr::LOCALHOST).unwrap();
         let port = rx.local_addr().unwrap().as_socket_ipv4().unwrap().port();
-        let tx = tx_socket(Ipv4Addr::LOCALHOST).unwrap();
+        let tx = tx_socket(Ipv4Addr::LOCALHOST, true).unwrap();
         tx.send_to(b"mc", &SockAddr::from(SocketAddrV4::new(group, port)))
             .unwrap();
         let mut buf = [0u8; 16];
@@ -378,7 +398,7 @@ mod tests {
         for s in &senders {
             s.send_to(b"u", ("127.0.0.1", port)).unwrap();
         }
-        let tx = tx_socket(Ipv4Addr::LOCALHOST).unwrap();
+        let tx = tx_socket(Ipv4Addr::LOCALHOST, true).unwrap();
         tx.send_to(b"m", &SockAddr::from(SocketAddrV4::new(group, port)))
             .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(50));

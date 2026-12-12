@@ -8,15 +8,22 @@
 // SMAppService.mainApp (macOS 13+).
 //
 // Behaviour:
-// - On the first launch of the installed copy (/Applications/EtherAudio.app)
-//   the app registers itself as a login item, so the status icon comes back
-//   after a reboot. A flag in user defaults records that this default was
-//   applied; later launches never register again, so a user who turns it
-//   off (in the menu or in System Settings) stays opted out.
-// - Copies run from anywhere else (a build directory) never register
-//   automatically.
+// - Only the installed copy (/Applications/EtherAudio.app) ever registers.
+//   SMAppService.mainApp registers the bundle that is running, so a copy in
+//   a build folder that registered would make macOS start that copy at
+//   login. Copies run from anywhere else never register, and their
+//   "Open at Login" menu item is disabled and says why.
+// - On the first launch of the installed copy the app registers itself as a
+//   login item, so the status icon comes back after a reboot. A flag in
+//   user defaults records that this default was applied; later launches
+//   never register again, so a user who turns it off (in the menu or in
+//   System Settings) stays opted out.
+// - Every registration records the registering bundle's path in user
+//   defaults. When the installed copy launches and finds the login item on
+//   but registered by another copy (or by a build before 0.0.2, which
+//   recorded no path), it registers again from /Applications, once.
 // - The "Open at Login" menu item toggles registration. When macOS needs the
-//   user's approval, the item opens System Settings → Login Items instead.
+//   user's approval, the item opens System Settings > Login Items instead.
 
 import Foundation
 
@@ -31,26 +38,37 @@ enum LoginItemStatus: Equatable {
 enum LoginItemPolicy {
     /// User defaults key: true once the first-launch default was applied.
     static let defaultAppliedKey = "LoginItemDefaultApplied"
+    /// User defaults key: bundle path of the copy that last registered the
+    /// login item (0.0.2 and later; absent before).
+    static let registeredPathKey = "LoginItemRegisteredPath"
     /// Where the installer puts the app (SPEC section 11).
     static let installedAppPath = "/Applications/EtherAudio.app"
     /// Menu item title.
     static let menuTitle = "Open at Login"
+    /// Menu item title in a copy outside /Applications (item disabled).
+    static let notInstalledMenuTitle = "Open at Login (only from /Applications/EtherAudio.app)"
 
-    enum FirstLaunchAction: Equatable {
+    enum LaunchAction: Equatable {
         /// Nothing to do (already applied, or not the installed copy).
         case none
         /// Register the login item, then record the default as applied.
         case register
-        /// Already registered (e.g. a reinstall): only record the flag.
+        /// Already registered by this copy (e.g. a reinstall): only record
+        /// the flag.
         case markApplied
+        /// Registered, but by another copy or by a build that did not
+        /// record its path: unregister, then register from this copy.
+        case reregister
     }
 
     enum ToggleAction: Equatable {
         case register
         case unregister
         /// Registered but disabled or waiting for approval: only the user
-        /// can change that, in System Settings → General → Login Items.
+        /// can change that, in System Settings > General > Login Items.
         case openSystemSettings
+        /// This copy is not in /Applications: never register it.
+        case none
     }
 
     enum MenuState: Equatable {
@@ -58,6 +76,14 @@ enum LoginItemPolicy {
         case off
         /// Registered, but macOS waits for the user's approval.
         case mixed
+    }
+
+    /// Everything the "Open at Login" menu item shows.
+    struct MenuItem: Equatable {
+        var title: String
+        var isEnabled: Bool
+        var state: MenuState
+        var toolTip: String
     }
 
     /// True when `bundlePath` is the installed app, ignoring a trailing
@@ -68,13 +94,26 @@ enum LoginItemPolicy {
         return standardized == installedAppPath
     }
 
-    static func firstLaunchAction(defaultApplied: Bool,
-                                  status: LoginItemStatus,
-                                  bundlePath: String) -> FirstLaunchAction {
-        if defaultApplied || !isInstalledCopy(bundlePath) { return .none }
+    /// What to do at launch. `registeredPath` is the value stored under
+    /// `registeredPathKey` (nil when absent).
+    static func launchAction(defaultApplied: Bool,
+                             status: LoginItemStatus,
+                             bundlePath: String,
+                             registeredPath: String?) -> LaunchAction {
+        guard isInstalledCopy(bundlePath) else { return .none }
         switch status {
-        case .notRegistered, .notFound: return .register
-        case .enabled, .requiresApproval: return .markApplied
+        case .enabled:
+            // On, but possibly pointing at a build folder copy: move it to
+            // this copy. Also runs when the user turned it on in an earlier
+            // build, which is what they want.
+            if !isInstalledCopy(registeredPath ?? "") { return .reregister }
+            return defaultApplied ? .none : .markApplied
+        case .requiresApproval:
+            // Waiting for the user in System Settings; registering again
+            // would not change that.
+            return defaultApplied ? .none : .markApplied
+        case .notRegistered, .notFound:
+            return defaultApplied ? .none : .register
         }
     }
 
@@ -85,7 +124,8 @@ enum LoginItemPolicy {
         statusAfter == .enabled || statusAfter == .requiresApproval
     }
 
-    static func toggleAction(for status: LoginItemStatus) -> ToggleAction {
+    static func toggleAction(for status: LoginItemStatus, bundlePath: String) -> ToggleAction {
+        guard isInstalledCopy(bundlePath) else { return .none }
         switch status {
         case .enabled: return .unregister
         case .requiresApproval: return .openSystemSettings
@@ -112,9 +152,25 @@ enum LoginItemPolicy {
         case .enabled:
             return "EtherAudio opens automatically when you log in."
         case .requiresApproval:
-            return "Allow EtherAudio in System Settings → General → Login Items."
+            return "Allow EtherAudio in System Settings > General > Login Items."
         case .notRegistered, .notFound:
             return "EtherAudio does not open at login."
         }
+    }
+
+    /// The menu item for `status` in the copy at `bundlePath`.
+    static func menuItem(status: LoginItemStatus, bundlePath: String) -> MenuItem {
+        guard isInstalledCopy(bundlePath) else {
+            let shown = bundlePath.isEmpty ? "outside /Applications" : "from \(bundlePath)"
+            return MenuItem(
+                title: notInstalledMenuTitle,
+                isEnabled: false,
+                state: .off,
+                toolTip: "This copy of EtherAudio runs \(shown). Only \(installedAppPath) "
+                    + "can open at login, so that a copy in a build folder never starts instead of it. "
+                    + "Install EtherAudio, then open it from the Applications folder.")
+        }
+        return MenuItem(title: menuTitle, isEnabled: true,
+                        state: menuState(for: status), toolTip: menuToolTip(for: status))
     }
 }

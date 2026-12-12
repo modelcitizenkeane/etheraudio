@@ -434,33 +434,48 @@ fn wait_for_interface(
     }
 }
 
-/// The netwatch thread: every few seconds checks whether the engine should
-/// select its interface again (see [`netif::reselect_reason`]); if so it
-/// records why and raises SIGTERM, so the engine shuts down cleanly and
-/// exits non-zero for launchd to restart it.
+/// The netwatch thread. Keeps the engine's interface list current
+/// ([`netif::NetifCache::poll`]: a cheap check every second, the full
+/// enumeration when that sees a change and otherwise every few seconds),
+/// so status and API requests never enumerate interfaces. Every few
+/// seconds it checks whether the engine should select its interface again
+/// (see [`netif::reselect_reason`]); if so it records why and raises
+/// SIGTERM, so the engine shuts down cleanly and exits non-zero for
+/// launchd to restart it.
 /// `started_wanted` is the configured name the interface was selected
 /// with, so a change of the setting since then is seen at the first check
 /// ([`netif::reselect_reason_after`]).
 fn watch_interface(engine: &Engine, current: &netif::NetInterface, started_wanted: String) {
     let mut last_wanted = started_wanted;
-    let mut next = hostclock::host_ns() + NETWATCH_PERIOD_NS;
+    let start = hostclock::host_ns();
+    let mut next_poll = start;
+    let mut next_check = start + NETWATCH_PERIOD_NS;
     while !engine.shutdown.load(Ordering::Relaxed) {
-        std::thread::sleep(std::time::Duration::from_millis(100));
         let now = hostclock::host_ns();
-        if now < next {
-            continue;
+        if now >= next_poll {
+            next_poll = now + netif::NETIF_POLL_NS;
+            if let Err(e) = engine.netifs.poll(now) {
+                log::warn!("listing network interfaces: {e}");
+            }
         }
-        next = now + NETWATCH_PERIOD_NS;
-        let Ok(list) = netif::list() else { continue };
-        let wanted = engine.wanted_interface();
-        let r = netif::reselect_reason_after(current, &last_wanted, &wanted, &list);
-        last_wanted = wanted;
-        if let Some(r) = r {
-            log::warn!("{r}; restarting the engine to select the network interface again");
-            engine.set_restart_reason(format!("{r}; exiting so the engine restarts"));
-            // SAFETY: sends a signal to our own process.
-            unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
-            return;
+        if now >= next_check {
+            next_check = now + NETWATCH_PERIOD_NS;
+            // On a listing error, check again next period (with the
+            // previous setting still as the reference).
+            let r = engine.netifs.get().ok().and_then(|list| {
+                let wanted = engine.wanted_interface();
+                let r = netif::reselect_reason_after(current, &last_wanted, &wanted, &list);
+                last_wanted = wanted;
+                r
+            });
+            if let Some(r) = r {
+                log::warn!("{r}; restarting the engine to select the network interface again");
+                engine.set_restart_reason(format!("{r}; exiting so the engine restarts"));
+                // SAFETY: sends a signal to our own process.
+                unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
+                return;
+            }
         }
+        std::thread::sleep(std::time::Duration::from_millis(100));
     }
 }

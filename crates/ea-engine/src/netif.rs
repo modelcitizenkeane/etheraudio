@@ -7,6 +7,7 @@
 use std::ffi::CStr;
 use std::io;
 use std::net::Ipv4Addr;
+use std::sync::{Arc, Mutex};
 
 /// One network interface with its first IPv4 address and MAC.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,15 +36,29 @@ impl NetInterface {
 }
 
 /// Enumerates interfaces with `getifaddrs`, merging the per-address entries
-/// by name, in the order the OS reports them.
+/// by name, in the order the OS reports them, and marks the wireless ones
+/// (on macOS this asks SystemConfiguration, which is slow: tens of ms).
+///
+/// The running engine calls this only from the netwatch thread, through
+/// [`NetifCache`]; API requests read the cache.
 pub fn list() -> io::Result<Vec<NetInterface>> {
+    list_with(&wireless_names())
+}
+
+/// Like [`list`] but without the wireless lookup (`wireless` is false
+/// everywhere): one `getifaddrs` call, cheap enough to poll every second to
+/// notice changes.
+pub fn list_quick() -> io::Result<Vec<NetInterface>> {
+    list_with(&WirelessNames::none())
+}
+
+fn list_with(wireless: &WirelessNames) -> io::Result<Vec<NetInterface>> {
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: valid out pointer; freed with freeifaddrs below.
     if unsafe { libc::getifaddrs(&mut head) } != 0 {
         return Err(io::Error::last_os_error());
     }
     let mut out: Vec<NetInterface> = Vec::new();
-    let wireless = wireless_names();
     let mut cur = head;
     while !cur.is_null() {
         // SAFETY: cur is a valid node of the list returned by getifaddrs.
@@ -141,18 +156,32 @@ fn link_address(_addr: *const libc::sockaddr, _family: libc::c_int) -> Option<[u
 /// Which interface names are wireless, looked up once per [`list`] call
 /// (outside any real-time path).
 struct WirelessNames {
+    /// False for [`list_quick`]: nothing is wireless.
+    lookup: bool,
     #[cfg(target_os = "macos")]
     names: Vec<String>,
 }
 
 impl WirelessNames {
-    #[cfg(target_os = "macos")]
+    fn none() -> WirelessNames {
+        WirelessNames {
+            lookup: false,
+            #[cfg(target_os = "macos")]
+            names: Vec::new(),
+        }
+    }
+
     fn is_wireless(&self, name: &str) -> bool {
+        self.lookup && self.lookup_wireless(name)
+    }
+
+    #[cfg(target_os = "macos")]
+    fn lookup_wireless(&self, name: &str) -> bool {
         self.names.iter().any(|n| n == name)
     }
 
     #[cfg(target_os = "linux")]
-    fn is_wireless(&self, name: &str) -> bool {
+    fn lookup_wireless(&self, name: &str) -> bool {
         // Interface names never contain '/'; guard anyway so the path stays
         // inside the interface's sysfs directory.
         if name.is_empty() || name.contains('/') || name.starts_with('.') {
@@ -163,14 +192,14 @@ impl WirelessNames {
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    fn is_wireless(&self, _name: &str) -> bool {
+    fn lookup_wireless(&self, _name: &str) -> bool {
         false
     }
 }
 
 #[cfg(not(target_os = "macos"))]
 fn wireless_names() -> WirelessNames {
-    WirelessNames {}
+    WirelessNames { lookup: true }
 }
 
 /// BSD names of the Wi-Fi interfaces known to SystemConfiguration
@@ -212,7 +241,10 @@ fn wireless_names() -> WirelessNames {
     unsafe {
         let all = SCNetworkInterfaceCopyAll();
         if all.is_null() {
-            return WirelessNames { names };
+            return WirelessNames {
+                lookup: true,
+                names,
+            };
         }
         for k in 0..CFArrayGetCount(all) {
             let itf = CFArrayGetValueAtIndex(all, k);
@@ -240,7 +272,10 @@ fn wireless_names() -> WirelessNames {
         }
         CFRelease(all);
     }
-    WirelessNames { names }
+    WirelessNames {
+        lookup: true,
+        names,
+    }
 }
 
 fn is_wired_name(name: &str) -> bool {
@@ -501,6 +536,107 @@ pub fn interfaces_json(list: &[NetInterface], selected: &str) -> serde_json::Val
     )
 }
 
+/// How often the netwatch thread checks the interface list with the cheap
+/// [`list_quick`].
+pub const NETIF_POLL_NS: u64 = 1_000_000_000;
+/// The full list (with the wireless lookup) is refreshed when the quick
+/// check sees a change, and otherwise at most this often.
+pub const NETIF_REFRESH_NS: u64 = 5_000_000_000;
+
+type Lister = fn() -> io::Result<Vec<NetInterface>>;
+
+struct CachedList {
+    list: Arc<Vec<NetInterface>>,
+    refreshed_ns: u64,
+}
+
+/// The interface list, kept current by the netwatch thread
+/// ([`NetifCache::poll`]), so status and API requests never enumerate
+/// interfaces themselves. On macOS the full enumeration goes through
+/// SystemConfiguration (`SCNetworkInterfaceCopyAll`), which a status poll
+/// several times a second made a visible share of the engine's CPU.
+pub struct NetifCache {
+    state: Mutex<Option<CachedList>>,
+    full: Lister,
+    quick: Lister,
+}
+
+impl Default for NetifCache {
+    fn default() -> Self {
+        NetifCache::with_listers(list, list_quick)
+    }
+}
+
+/// Equal apart from the wireless flag (which only the full list knows).
+fn same_ignoring_wireless(a: &[NetInterface], b: &[NetInterface]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(x, y)| {
+            NetInterface {
+                wireless: false,
+                ..x.clone()
+            } == NetInterface {
+                wireless: false,
+                ..y.clone()
+            }
+        })
+}
+
+impl NetifCache {
+    /// A cache using the given full and quick listers (tests).
+    pub fn with_listers(full: Lister, quick: Lister) -> NetifCache {
+        NetifCache {
+            state: Mutex::new(None),
+            full,
+            quick,
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Option<CachedList>> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn store(&self, list: Vec<NetInterface>, now_ns: u64) -> Arc<Vec<NetInterface>> {
+        let list = Arc::new(list);
+        *self.lock() = Some(CachedList {
+            list: Arc::clone(&list),
+            refreshed_ns: now_ns,
+        });
+        list
+    }
+
+    /// The cached list, for status and API requests. Enumerates only if
+    /// the cache was never filled (before the netwatch thread's first
+    /// poll, and in tests without one).
+    pub fn get(&self) -> io::Result<Arc<Vec<NetInterface>>> {
+        if let Some(c) = &*self.lock() {
+            return Ok(Arc::clone(&c.list));
+        }
+        let list = (self.full)()?;
+        Ok(self.store(list, ea_core::hostclock::host_ns()))
+    }
+
+    /// Netwatch thread, every [`NETIF_POLL_NS`]: a quick check, and a full
+    /// refresh if it differs from the cache or the cache is older than
+    /// [`NETIF_REFRESH_NS`]. Returns the current list and whether it
+    /// changed. Lists outside the lock, so requests never wait for it.
+    pub fn poll(&self, now_ns: u64) -> io::Result<(Arc<Vec<NetInterface>>, bool)> {
+        let cached = self
+            .lock()
+            .as_ref()
+            .map(|c| (Arc::clone(&c.list), c.refreshed_ns));
+        let quick = (self.quick)()?;
+        if let Some((list, at)) = &cached {
+            if same_ignoring_wireless(list, &quick) && now_ns.saturating_sub(*at) < NETIF_REFRESH_NS
+            {
+                return Ok((Arc::clone(list), false));
+            }
+        }
+        let full = (self.full)()?;
+        let changed = cached.as_ref().is_none_or(|(l, _)| **l != full);
+        Ok((self.store(full, now_ns), changed))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -522,6 +658,90 @@ mod tests {
         NetInterface {
             wireless: true,
             ..ni(name, Some(ip), true, false, true)
+        }
+    }
+
+    mod cache {
+        use super::*;
+        use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering::SeqCst};
+
+        /// Interfaces as a lister sees them; `last` varies en0's address
+        /// so a test can change the list. Only the full lister knows which
+        /// interface is wireless.
+        fn fake(last: u8, full: bool) -> Vec<NetInterface> {
+            vec![
+                ni("lo0", Some([127, 0, 0, 1]), true, true, false),
+                ni("en0", Some([10, 0, 0, last]), true, false, true),
+                NetInterface {
+                    wireless: full,
+                    ..wifi("en1", [10, 0, 1, 9])
+                },
+            ]
+        }
+
+        macro_rules! listers {
+            ($full:ident, $quick:ident, $nf:ident, $nq:ident, $v:ident) => {
+                static $nf: AtomicUsize = AtomicUsize::new(0);
+                static $nq: AtomicUsize = AtomicUsize::new(0);
+                static $v: AtomicU8 = AtomicU8::new(7);
+                fn $full() -> io::Result<Vec<NetInterface>> {
+                    $nf.fetch_add(1, SeqCst);
+                    Ok(fake($v.load(SeqCst), true))
+                }
+                fn $quick() -> io::Result<Vec<NetInterface>> {
+                    $nq.fetch_add(1, SeqCst);
+                    Ok(fake($v.load(SeqCst), false))
+                }
+            };
+        }
+
+        /// Status and API requests read the cache: one enumeration, however
+        /// many requests.
+        #[test]
+        fn requests_do_not_enumerate() {
+            listers!(full, quick, NF, NQ, V);
+            let c = NetifCache::with_listers(full, quick);
+            for _ in 0..100 {
+                let l = c.get().unwrap();
+                assert_eq!(l.len(), 3);
+                assert!(l[2].wireless);
+            }
+            assert_eq!((NF.load(SeqCst), NQ.load(SeqCst)), (1, 0));
+        }
+
+        /// The netwatch poll: cheap check each time, full list only on a
+        /// change or after NETIF_REFRESH_NS.
+        #[test]
+        fn poll_refreshes_on_change_and_periodically() {
+            listers!(full, quick, NF, NQ, V);
+            let c = NetifCache::with_listers(full, quick);
+            let t0 = 1_000_000_000_000u64;
+            let (l, changed) = c.poll(t0).unwrap();
+            assert!(changed);
+            assert_eq!(l[1].ipv4, Some(Ipv4Addr::new(10, 0, 0, 7)));
+            assert_eq!((NF.load(SeqCst), NQ.load(SeqCst)), (1, 1));
+            // Unchanged: no full enumeration (the wireless flag the quick
+            // list cannot know does not count as a change).
+            for k in 1..4 {
+                let (_, changed) = c.poll(t0 + k * NETIF_POLL_NS).unwrap();
+                assert!(!changed);
+            }
+            assert_eq!((NF.load(SeqCst), NQ.load(SeqCst)), (1, 4));
+            // en0 got another address: refreshed at once.
+            V.store(8, SeqCst);
+            let (l, changed) = c.poll(t0 + 4 * NETIF_POLL_NS).unwrap();
+            assert!(changed);
+            assert_eq!(NF.load(SeqCst), 2);
+            assert_eq!(l[1].ipv4, Some(Ipv4Addr::new(10, 0, 0, 8)));
+            assert!(l[2].wireless, "full list keeps the wireless flag");
+            assert_eq!(c.get().unwrap(), l);
+            // Nothing changes: one full refresh after NETIF_REFRESH_NS.
+            let t1 = t0 + 4 * NETIF_POLL_NS;
+            c.poll(t1 + NETIF_REFRESH_NS - 1).unwrap();
+            assert_eq!(NF.load(SeqCst), 2);
+            let (_, changed) = c.poll(t1 + NETIF_REFRESH_NS).unwrap();
+            assert!(!changed);
+            assert_eq!(NF.load(SeqCst), 3);
         }
     }
 

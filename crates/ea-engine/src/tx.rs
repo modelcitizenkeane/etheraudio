@@ -21,7 +21,8 @@
 //! so the engine cannot erase frames the driver wrote for later.
 //!
 //! REAL-TIME: the loop does not allocate, lock, log or block other than
-//! the periodic absolute sleep and non-blocking `sendto`. The packet buffer
+//! the periodic absolute sleep and a non-blocking `send` on a socket the
+//! control plane connected to the destination. The packet buffer
 //! lives on the stack; the stream table is read through RCU.
 
 use std::sync::atomic::Ordering::Relaxed;
@@ -192,19 +193,20 @@ pub fn service_stream(e: &TxEntry, play: &PlaySource<'_>, m_now: u64, epoch: u32
         next = current;
         rt.epoch.store(epoch, Relaxed);
     }
+    // Due packets are usually one per wake; the counters are added once per
+    // wake, not per packet, and only the send itself sits between packets.
+    let mut seq = rt.seq.load(Relaxed) as u16;
+    let (mut packets, mut bytes, mut errors) = (0u64, 0u64, 0u64);
     let mut sent = 0;
     while next + n <= m_now && sent < MAX_PACKETS_PER_WAKE {
-        let seq = rt.seq.load(Relaxed) as u16;
         let (len, fill) = build_tx_packet(e, play, next, seq, buf);
         if len > 0 {
-            match rt.socket.send_to(&buf[..len], &e.dest) {
+            match e.sock.send(&buf[..len], &e.dest) {
                 Ok(_) => {
-                    c.packets.fetch_add(1, Relaxed);
-                    c.bytes.fetch_add(len as u64, Relaxed);
+                    packets += 1;
+                    bytes += len as u64;
                 }
-                Err(_) => {
-                    c.send_errors.fetch_add(1, Relaxed);
-                }
+                Err(_) => errors += 1,
             }
             match fill {
                 PacketFill::Full => {}
@@ -216,9 +218,19 @@ pub fn service_stream(e: &TxEntry, play: &PlaySource<'_>, m_now: u64, epoch: u32
                 }
             }
         }
-        rt.seq.store(seq.wrapping_add(1) as u32, Relaxed);
+        seq = seq.wrapping_add(1);
         next += n;
         sent += 1;
+    }
+    if sent > 0 {
+        rt.seq.store(seq as u32, Relaxed);
+        if packets > 0 {
+            c.packets.fetch_add(packets, Relaxed);
+            c.bytes.fetch_add(bytes, Relaxed);
+        }
+        if errors > 0 {
+            c.send_errors.fetch_add(errors, Relaxed);
+        }
     }
     rt.next_sample.store(next, Relaxed);
 }
@@ -284,7 +296,7 @@ mod tests {
         DRIVER_STATE_IDLE, DRIVER_STATE_IO_RUNNING, EA_MAX_IO_FRAMES, EA_PLAY_VALID_FRAMES,
         EA_PLAY_WINDOW_CLOSED, EA_RING_FRAMES,
     };
-    use std::net::{Ipv4Addr, UdpSocket};
+    use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
     use std::sync::atomic::Ordering::Release;
     use std::sync::Arc;
 
@@ -293,8 +305,13 @@ mod tests {
         for (j, s) in slots.iter_mut().enumerate().take(channels) {
             *s = (first_ch + j) as i16;
         }
+        let rt = Arc::new(TxRuntime::new(Ipv4Addr::LOCALHOST).unwrap());
+        let sock = rt
+            .prepare(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port), false)
+            .unwrap();
         TxEntry {
-            rt: Arc::new(TxRuntime::new(Ipv4Addr::LOCALHOST).unwrap()),
+            rt,
+            sock,
             dest: tx_dest(Ipv4Addr::LOCALHOST, port),
             channels,
             slots,
@@ -701,6 +718,44 @@ mod tests {
         assert_eq!(ts[0] as u64, (base / 48) * 48);
         assert_eq!(ts[1], ts[0] + 48);
         assert_eq!(e.rt.counters.underruns.load(Relaxed), 0);
+    }
+
+    /// SPEC 7.7 through the send path: packets before a play timeline
+    /// starts count as start silence, a real gap while playing as an
+    /// underrun, an idle driver as neither; every packet is still sent
+    /// (counted per wake, not per packet).
+    #[test]
+    fn service_counts_start_silence_apart_from_underruns() {
+        let sink = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let e = entry(0, 2, sink.local_addr().unwrap().port());
+        let owned = OwnedRing::new(16384, 64);
+        let ring = owned.ring();
+        let c = &e.rt.counters;
+        let counts = || {
+            (
+                c.packets.load(Relaxed),
+                c.start_silence.load(Relaxed),
+                c.underruns.load(Relaxed),
+            )
+        };
+        let base = 48 * 1000u64;
+        let mut buf = [0u8; TX_BUF_LEN];
+        // Timeline starts 10 frames into the third packet; the driver has
+        // written up to the start of packet 10.
+        let playing = bare(&ring, win(true, base + 96 + 10, base + 480));
+        service_stream(&e, &playing, base, 1, &mut buf); // arms
+        assert_eq!(counts(), (0, 0, 0));
+        service_stream(&e, &playing, base + 48 * 4, 1, &mut buf);
+        assert_eq!(counts(), (4, 3, 0), "playback start is not an underrun");
+        // Packets 4..=9 are written, 10 and 11 are a gap while playing.
+        service_stream(&e, &playing, base + 48 * 12, 1, &mut buf);
+        assert_eq!(counts(), (12, 3, 2));
+        // Driver idle: sent silent, counted in neither.
+        let idle = bare(&ring, win(false, base, base + 480));
+        service_stream(&e, &idle, base + 48 * 14, 1, &mut buf);
+        assert_eq!(counts(), (14, 3, 2));
+        assert_eq!(c.send_errors.load(Relaxed), 0);
+        assert_eq!(c.bytes.load(Relaxed), 14 * (12 + 48 * 2 * 3));
     }
 
     #[test]

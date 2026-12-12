@@ -27,7 +27,8 @@
 //   Open Audio MIDI Setup
 //   View Log
 //   ---
-//   Open at Login                         (check mark; LoginItemController)
+//   Open at Login                         (check mark; LoginItemController;
+//                                          disabled outside /Applications)
 //   ---
 //   About EtherAudio
 //   Quit EtherAudio                       Cmd-Q
@@ -97,10 +98,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // MARK: - NSApplicationDelegate
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // One copy at a time: if another EtherAudio.app (any path, same
+        // bundle id) was launched earlier, switch to it and quit before
+        // adding a second menu bar icon (SingleInstancePolicy.swift).
+        if SingleInstanceGuard.handOverToRunningCopy() {
+            NSApp.terminate(nil)
+            return
+        }
+        DistributedNotificationCenter.default().addObserver(
+            self, selector: #selector(reopenRequested(_:)),
+            name: Notification.Name(SingleInstancePolicy.reopenNotificationName), object: nil)
+
         installMainMenu()
         // Register as a login item on the first launch of the installed
-        // copy, so the status icon comes back after a reboot (SPEC 10).
-        LoginItemController.applyFirstLaunchDefault()
+        // copy, so the status icon comes back after a reboot (SPEC 10), and
+        // move a login item registered by another copy to this one.
+        LoginItemController.applyLaunchPolicy()
         buildStatusItem()
 
         client.onUpdate = { [weak self] connection in
@@ -111,6 +124,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        DistributedNotificationCenter.default().removeObserver(self)
         client.stop()
     }
 
@@ -126,6 +140,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             openRouting(nil)
         }
         return true
+    }
+
+    /// Another copy of the app was opened and quit in favour of this one
+    /// (SingleInstanceGuard): answer like a reopen from Finder.
+    @objc func reopenRequested(_ notification: Notification) {
+        openRouting(nil)
     }
 
     // MARK: - Status item and menu

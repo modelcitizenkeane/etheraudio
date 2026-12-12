@@ -111,9 +111,10 @@ if pkill -x EtherAudio >/dev/null 2>&1; then
 fi
 
 # forget_app_prefs: deletes the app's preferences domain
-# (church.thebarn.etheraudio.app: routing window frame and
-# LoginItemDefaultApplied) of the user logged in at the console, so a later
-# reinstall registers the login item again on first launch. Goes through
+# (church.thebarn.etheraudio.app: routing window frame,
+# LoginItemDefaultApplied and LoginItemRegisteredPath) of the user logged in
+# at the console, so a later reinstall registers the login item again on
+# first launch. Goes through
 # `defaults` as that user (cfprefsd caches the domain, so the plist must not
 # simply be deleted). $USER and $UID are root here, so the console user is
 # looked up as in postinstall. Other accounts keep their preferences. Never

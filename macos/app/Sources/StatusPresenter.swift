@@ -53,6 +53,11 @@ enum StatusPresenter {
     /// settings 15 s after the driver connected (SPEC 3.3, 10).
     static let notInSyncLine = "Audio device has not picked up the change"
     static let lockedLine = "Routing is locked"
+    /// First menu line when nothing answers on the API port. The usual
+    /// cause on a working install: etheraudiod was switched off under
+    /// System Settings > General > Login Items > Allow in the Background,
+    /// so launchd does not start it.
+    static let engineNotRunningLine = "Engine not running (check Login Items > Allow in the Background)"
     static let nodeConflictLine = "Another Mac uses this Mac's EtherAudio identity. See Settings."
 
     /// - Parameter deviceNotInSync: true when `DeviceSyncWatch` says the
@@ -69,14 +74,19 @@ enum StatusPresenter {
 
         case .offline(let reason, let since):
             let downFor = max(0, now.timeIntervalSince(since))
-            var lines = ["Engine: not reachable", reason]
+            // Connection refused: the engine process is not running (the
+            // reason would only repeat the first line). Other failures
+            // (timeout, HTTP error, bad answer) mean it runs but does not
+            // answer properly: show the reason.
+            let notRunning = reason == StatusClient.notRunningMessage
+            var lines = notRunning ? [engineNotRunningLine] : ["Engine: not reachable", reason]
             if downFor >= 10 {
                 lines.append("Unreachable for \(formatDuration(downFor))")
             }
             return StatusPresentation(
                 health: .unreachable,
                 symbolName: warningSymbol,
-                tooltip: "EtherAudio: engine not reachable",
+                tooltip: notRunning ? "EtherAudio: engine not running" : "EtherAudio: engine not reachable",
                 lines: lines)
 
         case .online(let status, _):

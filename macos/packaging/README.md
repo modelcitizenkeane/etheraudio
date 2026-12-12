@@ -171,15 +171,17 @@ runs `pkgutil --forget` for every `church.thebarn.etheraudio.*` receipt and
 restarts coreaudiod. `--purge` also deletes
 `/Library/Application Support/EtherAudio` (configuration), `/Library/Logs/EtherAudio`
 and the app's preferences (`defaults` domain `church.thebarn.etheraudio.app`:
-routing window frame and the Open at Login first-launch flag) of the user
+routing window frame, the Open at Login first-launch flag and the path of
+the copy that registered the login item) of the user
 logged in at the console. Other accounts keep their app preferences; remove
 them with `defaults delete church.thebarn.etheraudio.app` as that user.
 
 The app's "Open at Login" entry is a per-user login item that root cannot
 remove; with the app gone it does nothing, and it can be removed under
 System Settings > General > Login Items. The app registers that item only
-on its first launch for a user, and remembers that it did in its
-preferences. After an uninstall without `--purge` (or for another account),
+on its first launch for a user, only from `/Applications/EtherAudio.app`
+(a copy in a build folder never registers, and its menu item is greyed
+out), and remembers that it did in its preferences. After an uninstall without `--purge` (or for another account),
 a reinstall therefore does not create the login item again: turn on
 **Open at Login** in the EtherAudio menu.
 
@@ -190,6 +192,15 @@ EtherAudio may be listed twice and keep opening at login after **Open at
 Login** is turned off in the menu (the menu only controls its own entry).
 
 ## Troubleshooting
+
+macOS lists the engine, `etheraudiod`, under System Settings > General >
+Login Items (Login Items & Extensions on some versions), in the Allow in the
+Background (Background App Activity) list. If it is switched off, launchd
+does not run the engine, the EtherAudio device is silent, and the menu bar
+app says "Engine not running (check Login Items > Allow in the Background)".
+Keep it on. After switching it back on, start the engine with
+`sudo launchctl kickstart -k system/church.thebarn.etheraudio.engine` if it
+does not start by itself within about 10 seconds.
 
 ```sh
 sudo launchctl print system/church.thebarn.etheraudio.engine | head -n 40

@@ -453,10 +453,43 @@ test("present offline shows warning and outage duration") {
                                      now: since.addingTimeInterval(4))
     checkEqual(p1.health, .unreachable)
     checkEqual(p1.symbolName, "exclamationmark.triangle")
-    checkEqual(p1.lines, ["Engine: not reachable", "Engine is not running (connection refused)"])
+    checkEqual(p1.lines, ["Engine not running (check Login Items > Allow in the Background)"])
+    checkEqual(p1.tooltip, "EtherAudio: engine not running")
 
     let p2 = StatusPresenter.present(.offline(reason: "x", since: since), now: since.addingTimeInterval(75))
-    checkEqual(p2.lines.last, "Unreachable for 1m 15s")
+    checkEqual(p2.lines, ["Engine: not reachable", "x", "Unreachable for 1m 15s"])
+    checkEqual(p2.tooltip, "EtherAudio: engine not reachable")
+}
+
+test("engine not running points at Allow in the Background (Mac mini test)") {
+    // What the poller reports when nothing listens on port 47800 (launchd
+    // does not run etheraudiod, e.g. it is switched off under System
+    // Settings > General > Login Items > Allow in the Background).
+    let since = Date(timeIntervalSince1970: 5_000)
+    guard case .failure(let refused) = StatusClient.interpret(
+        data: nil, response: nil, error: URLError(.cannotConnectToHost)) else {
+        check(false, "connection refused must fail")
+        return
+    }
+    checkEqual(refused.message, StatusClient.notRunningMessage)
+    let p = StatusPresenter.present(.offline(reason: refused.message, since: since),
+                                    now: since.addingTimeInterval(30))
+    checkEqual(p.lines, [StatusPresenter.engineNotRunningLine, "Unreachable for 30s"])
+    checkEqual(StatusPresenter.engineNotRunningLine,
+               "Engine not running (check Login Items > Allow in the Background)")
+    // A timeout means the engine runs but is stuck: no Login Items hint.
+    guard case .failure(let slow) = StatusClient.interpret(
+        data: nil, response: nil, error: URLError(.timedOut)) else {
+        check(false, "timeout must fail")
+        return
+    }
+    let t = StatusPresenter.present(.offline(reason: slow.message, since: since), now: since)
+    checkEqual(t.lines, ["Engine: not reachable", "Engine did not answer in time"])
+    check(!t.lines.contains(StatusPresenter.engineNotRunningLine), "no hint on timeout")
+    // Menu alerts from the control menus say the same.
+    let down = APIClient.interpret(data: nil, response: nil, error: URLError(.cannotConnectToHost))
+    check(down.errorMessage?.contains("Login Items > Allow in the Background") == true,
+          "alert hint: \(down.errorMessage ?? "nil")")
 }
 
 test("present connecting") {
@@ -489,31 +522,80 @@ test("nanosecond formatting") {
 
 test("login item: first launch of installed copy registers once") {
     let installed = "/Applications/EtherAudio.app"
-    checkEqual(LoginItemPolicy.firstLaunchAction(defaultApplied: false, status: .notRegistered,
-                                                 bundlePath: installed), .register)
-    checkEqual(LoginItemPolicy.firstLaunchAction(defaultApplied: false, status: .notFound,
-                                                 bundlePath: installed + "/"), .register)
-    // Already registered (reinstall): only record the flag.
-    checkEqual(LoginItemPolicy.firstLaunchAction(defaultApplied: false, status: .enabled,
-                                                 bundlePath: installed), .markApplied)
-    checkEqual(LoginItemPolicy.firstLaunchAction(defaultApplied: false, status: .requiresApproval,
-                                                 bundlePath: installed), .markApplied)
+    func action(_ applied: Bool, _ st: LoginItemStatus, _ path: String = installed,
+                _ registered: String? = installed) -> LoginItemPolicy.LaunchAction {
+        LoginItemPolicy.launchAction(defaultApplied: applied, status: st, bundlePath: path,
+                                     registeredPath: registered)
+    }
+    checkEqual(action(false, .notRegistered, installed, nil), .register)
+    checkEqual(action(false, .notFound, installed + "/", nil), .register)
+    // Already registered by this copy (reinstall): only record the flag.
+    checkEqual(action(false, .enabled), .markApplied)
+    checkEqual(action(false, .requiresApproval), .markApplied)
+    checkEqual(action(false, .requiresApproval, installed, nil), .markApplied)
     // Default applied before: a later opt-out is respected.
     for st in [LoginItemStatus.notRegistered, .notFound, .enabled, .requiresApproval] {
-        checkEqual(LoginItemPolicy.firstLaunchAction(defaultApplied: true, status: st,
-                                                     bundlePath: installed), .none)
+        checkEqual(action(true, st), .none, "\(st)")
     }
 }
 
-test("login item: copies outside /Applications never auto-register") {
-    for path in ["", "/Users/me/etheraudio/macos/app/build/EtherAudio.app",
+test("login item: copies outside /Applications never register") {
+    let paths = ["", "/Users/me/etheraudio/macos/app/build.noindex/EtherAudio.app",
+                 "/Users/me/etheraudio/dist/root/Applications/EtherAudio.app",
+                 "/Users/me/etheraudio/dist/root.noindex/Applications/EtherAudio.app",
                  "/Applications/Utilities/EtherAudio.app", "/Applications/EtherAudio 2.app",
-                 "/Volumes/X/Applications/EtherAudio.app"] {
-        checkEqual(LoginItemPolicy.firstLaunchAction(defaultApplied: false, status: .notRegistered,
-                                                     bundlePath: path), .none, path)
+                 "/Volumes/X/Applications/EtherAudio.app", "/Applications/../tmp/EtherAudio.app"]
+    for path in paths {
+        for st in [LoginItemStatus.notRegistered, .notFound, .enabled, .requiresApproval] {
+            for applied in [false, true] {
+                for registered in [nil, path, "/Applications/EtherAudio.app"] {
+                    checkEqual(LoginItemPolicy.launchAction(defaultApplied: applied, status: st,
+                                                            bundlePath: path, registeredPath: registered),
+                               .none, "launch \(path) \(st)")
+                }
+            }
+            // The menu never registers or unregisters from such a copy.
+            checkEqual(LoginItemPolicy.toggleAction(for: st, bundlePath: path), .none, "toggle \(path) \(st)")
+            // The item is disabled, unchecked, and says why.
+            let item = LoginItemPolicy.menuItem(status: st, bundlePath: path)
+            check(!item.isEnabled, "disabled in \(path)")
+            checkEqual(item.state, .off)
+            checkEqual(item.title, "Open at Login (only from /Applications/EtherAudio.app)")
+            check(item.toolTip.contains("/Applications/EtherAudio.app"), "tooltip names the installed copy")
+            if !path.isEmpty {
+                check(item.toolTip.contains(path), "tooltip names the running copy: \(item.toolTip)")
+            }
+        }
     }
     check(LoginItemPolicy.isInstalledCopy("/Applications/./EtherAudio.app"), "dot component")
     check(LoginItemPolicy.isInstalledCopy("/Applications/EtherAudio.app/"), "trailing slash")
+    check(!LoginItemPolicy.isInstalledCopy("/Applications/../tmp/EtherAudio.app"), "dot-dot component")
+}
+
+test("login item: installed copy takes over a login item registered elsewhere") {
+    // Mac mini test: a copy in ~/etheraudio/dist/root/Applications had
+    // registered itself (0.0.1 allowed that from the menu), so macOS would
+    // start that copy at login. 0.0.1 recorded no path at all.
+    let installed = "/Applications/EtherAudio.app"
+    for registered in [nil, "", "/Users/me/etheraudio/dist/root/Applications/EtherAudio.app",
+                       "/Users/me/etheraudio/macos/app/build/EtherAudio.app"] as [String?] {
+        for applied in [false, true] {
+            checkEqual(LoginItemPolicy.launchAction(defaultApplied: applied, status: .enabled,
+                                                    bundlePath: installed, registeredPath: registered),
+                       .reregister, "registered by \(registered ?? "nil")")
+        }
+        // Off, or waiting for approval: nothing to move (and an opt-out
+        // stays an opt-out).
+        checkEqual(LoginItemPolicy.launchAction(defaultApplied: true, status: .notRegistered,
+                                                bundlePath: installed, registeredPath: registered), .none)
+        checkEqual(LoginItemPolicy.launchAction(defaultApplied: true, status: .requiresApproval,
+                                                bundlePath: installed, registeredPath: registered), .none)
+    }
+    // Once moved, later launches leave it alone.
+    checkEqual(LoginItemPolicy.launchAction(defaultApplied: true, status: .enabled,
+                                            bundlePath: installed, registeredPath: installed + "/"), .none)
+    checkEqual(LoginItemPolicy.registeredPathKey, "LoginItemRegisteredPath")
+    checkEqual(LoginItemPolicy.defaultAppliedKey, "LoginItemDefaultApplied")
 }
 
 test("login item: failed registration is retried next launch") {
@@ -524,10 +606,11 @@ test("login item: failed registration is retried next launch") {
 }
 
 test("login item: menu toggle and state") {
-    checkEqual(LoginItemPolicy.toggleAction(for: .enabled), .unregister)
-    checkEqual(LoginItemPolicy.toggleAction(for: .notRegistered), .register)
-    checkEqual(LoginItemPolicy.toggleAction(for: .notFound), .register)
-    checkEqual(LoginItemPolicy.toggleAction(for: .requiresApproval), .openSystemSettings)
+    let installed = "/Applications/EtherAudio.app"
+    checkEqual(LoginItemPolicy.toggleAction(for: .enabled, bundlePath: installed), .unregister)
+    checkEqual(LoginItemPolicy.toggleAction(for: .notRegistered, bundlePath: installed), .register)
+    checkEqual(LoginItemPolicy.toggleAction(for: .notFound, bundlePath: installed), .register)
+    checkEqual(LoginItemPolicy.toggleAction(for: .requiresApproval, bundlePath: installed), .openSystemSettings)
     check(LoginItemPolicy.shouldOpenSystemSettings(afterRegister: .requiresApproval), "approval")
     check(!LoginItemPolicy.shouldOpenSystemSettings(afterRegister: .enabled), "enabled")
     checkEqual(LoginItemPolicy.menuState(for: .enabled), .on)
@@ -536,6 +619,65 @@ test("login item: menu toggle and state") {
     checkEqual(LoginItemPolicy.menuState(for: .notFound), .off)
     checkEqual(LoginItemPolicy.menuTitle, "Open at Login")
     check(LoginItemPolicy.menuToolTip(for: .requiresApproval).contains("Login Items"), "tooltip")
+    checkEqual(LoginItemPolicy.menuItem(status: .enabled, bundlePath: installed),
+               LoginItemPolicy.MenuItem(title: "Open at Login", isEnabled: true, state: .on,
+                                        toolTip: "EtherAudio opens automatically when you log in."))
+    let pending = LoginItemPolicy.menuItem(status: .requiresApproval, bundlePath: installed)
+    check(pending.isEnabled, "enabled in /Applications")
+    checkEqual(pending.state, .mixed)
+    checkEqual(LoginItemPolicy.menuItem(status: .notFound, bundlePath: installed).state, .off)
+}
+
+// MARK: - Single instance (Mac mini test: a second copy ran from dist/root)
+
+test("single instance: a later launch hands over to the running copy") {
+    let t0 = Date(timeIntervalSince1970: 1_000)
+    let running = AppInstance(pid: 400, launchDate: t0,
+                              bundlePath: "/Users/me/etheraudio/dist/root/Applications/EtherAudio.app")
+    let me = AppInstance(pid: 900, launchDate: t0.addingTimeInterval(3600),
+                         bundlePath: "/Applications/EtherAudio.app")
+    // NSRunningApplication lists this process too.
+    checkEqual(SingleInstancePolicy.instanceToActivate(own: me, others: [running, me]), running)
+    // The running copy keeps running when it looks at the same list.
+    checkEqual(SingleInstancePolicy.instanceToActivate(own: running, others: [running, me]), nil)
+    // Alone: keep running.
+    checkEqual(SingleInstancePolicy.instanceToActivate(own: me, others: [me]), nil)
+    checkEqual(SingleInstancePolicy.instanceToActivate(own: me, others: []), nil)
+    // A copy that is already quitting does not count.
+    var quitting = running
+    quitting.isTerminated = true
+    checkEqual(SingleInstancePolicy.instanceToActivate(own: me, others: [quitting, me]), nil)
+}
+
+test("single instance: two copies started together, exactly one survives") {
+    let t = Date(timeIntervalSince1970: 2_000)
+    let cases: [(AppInstance, AppInstance)] = [
+        (AppInstance(pid: 10, launchDate: t, bundlePath: "a"), AppInstance(pid: 11, launchDate: t, bundlePath: "b")),
+        (AppInstance(pid: 10, launchDate: nil, bundlePath: "a"), AppInstance(pid: 11, launchDate: nil, bundlePath: "b")),
+        (AppInstance(pid: 10, launchDate: t, bundlePath: "a"), AppInstance(pid: 11, launchDate: nil, bundlePath: "b")),
+        (AppInstance(pid: 50, launchDate: t, bundlePath: "a"),
+         AppInstance(pid: 11, launchDate: t.addingTimeInterval(0.01), bundlePath: "b")),
+    ]
+    for (a, b) in cases {
+        let aQuits = SingleInstancePolicy.instanceToActivate(own: a, others: [a, b]) != nil
+        let bQuits = SingleInstancePolicy.instanceToActivate(own: b, others: [a, b]) != nil
+        check(aQuits != bQuits, "exactly one quits: \(a.pid) \(b.pid)")
+    }
+    // The earlier launch date wins over a lower pid.
+    let early = AppInstance(pid: 50, launchDate: t, bundlePath: "a")
+    let late = AppInstance(pid: 11, launchDate: t.addingTimeInterval(1), bundlePath: "b")
+    checkEqual(SingleInstancePolicy.instanceToActivate(own: late, others: [early, late]), early)
+}
+
+test("single instance: three copies hand over to the oldest") {
+    let t = Date(timeIntervalSince1970: 3_000)
+    let a = AppInstance(pid: 300, launchDate: t, bundlePath: "a")
+    let b = AppInstance(pid: 200, launchDate: t.addingTimeInterval(5), bundlePath: "b")
+    let c = AppInstance(pid: 100, launchDate: t.addingTimeInterval(9), bundlePath: "c")
+    checkEqual(SingleInstancePolicy.instanceToActivate(own: c, others: [c, b, a]), a)
+    checkEqual(SingleInstancePolicy.instanceToActivate(own: b, others: [c, b, a]), a)
+    checkEqual(SingleInstancePolicy.instanceToActivate(own: a, others: [c, b, a]), nil)
+    checkEqual(SingleInstancePolicy.reopenNotificationName, "church.thebarn.etheraudio.app.reopen")
 }
 
 // MARK: - 0.0.2 status (SPEC 7.8)
@@ -1003,7 +1145,8 @@ test("responses: engine errors verbatim, 423 included") {
 
     let down = APIClient.interpret(data: nil, response: nil, error: URLError(.cannotConnectToHost))
     checkEqual(down.status, 0)
-    checkEqual(down.errorMessage, "The EtherAudio engine is not running.")
+    checkEqual(down.errorMessage, "The EtherAudio engine is not running. Check that etheraudiod is allowed "
+               + "under System Settings > General > Login Items > Allow in the Background.")
     let slow = APIClient.interpret(data: nil, response: nil, error: URLError(.timedOut))
     checkEqual(slow.errorMessage, "The EtherAudio engine did not answer in time.")
 }

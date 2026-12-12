@@ -499,12 +499,14 @@ pub fn status_json(engine: &Engine, snap: &Snapshot) -> Value {
         }
     }
     let wanted = engine.info.wanted_interface(c);
-    let list = crate::netif::list().ok();
+    // The netwatch thread's cached list: a status poll never enumerates
+    // interfaces (on macOS that is a SystemConfiguration call).
+    let list = engine.netifs.get().ok();
     let interface_error = crate::netif::selection_warning(
         &engine.info.iface,
         engine.info.loopback_fallback,
         &wanted,
-        list.as_deref(),
+        list.as_ref().map(|l| l.as_slice()),
     );
     let conflict = engine
         .discovery
