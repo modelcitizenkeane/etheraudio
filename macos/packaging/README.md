@@ -13,13 +13,14 @@ x86_64-apple-darwin`) and CMake.
 
 | File | Purpose |
 | --- | --- |
-| `build.sh` | builds engine, driver and app, stages, signs, makes `dist/EtherAudio-0.0.1.pkg` |
+| `build.sh` | builds engine, driver and app, stages, signs, makes `dist/EtherAudio-<version>.pkg` (version from `Cargo.toml`, e.g. `0.0.2-alpha.1`) |
 | `install-dev.sh` | installs the staged build without a pkg (developer machines) |
 | `uninstall.sh` | removes EtherAudio (also installed to `/Library/Application Support/EtherAudio/uninstall.sh`) |
 | `church.thebarn.etheraudio.engine.plist` | launchd daemon for `etheraudiod` |
 | `distribution.xml` | productbuild distribution (title, MPL license, macOS 15+, arm64/x86_64) |
 | `scripts/preinstall` | stops the old daemon and app, removes the old driver bundle |
 | `scripts/postinstall` | fixes permissions, creates the log dir, loads the daemon, restarts coreaudiod, launches the app |
+| `tests/` | `run-all.sh` runs `bash -n`, shellcheck (when installed) and every `test-*.sh`; runs on Linux and macOS |
 
 ## Installed layout
 
@@ -29,6 +30,7 @@ x86_64-apple-darwin`) and CMake.
 /Library/Application Support/EtherAudio/etheraudiod
 /Library/Application Support/EtherAudio/uninstall.sh
 /Library/Application Support/EtherAudio/config.json     (created by the engine)
+/Library/Application Support/EtherAudio/config.json.v1-backup  (0.0.1 config, when the engine migrated it)
 /Library/LaunchDaemons/church.thebarn.etheraudio.engine.plist
 /Library/Logs/EtherAudio/etheraudiod.log                (launchd stdout/stderr)
 ```
@@ -43,7 +45,22 @@ Steps: `cargo build --release` for both Apple targets + `lipo`; CMake
 configure/build of `macos/driver` into `macos/driver/build` (universal,
 deployment target 15.0); `macos/app/build-app.sh`; staging into `dist/root.noindex`;
 `codesign`; `pkgbuild` (scripts, every bundle non-relocatable) and
-`productbuild`. Output: `dist/EtherAudio-0.0.1.pkg`.
+`productbuild`. Output: `dist/EtherAudio-0.0.2-alpha.1.pkg` on the 0.0.2
+branch. The version is read from `Cargo.toml` (`[workspace.package]
+version`); `build.sh` stops if the app's or the driver's
+`CFBundleShortVersionString` differs. Installer receipts use the numeric
+part (`0.0.2`). The driver build makes `DeviceIcon.icns` and the app build
+makes `AppIcon.icns`, both from `EtherAudio-Brand-Kit/AppIcon.appiconset`
+with `iconutil` (see docs/BUILDING-macOS.md, "Icons").
+
+Upgrading from 0.0.1 needs nothing special: install over it. The engine
+migrates the 0.0.1 config on its first start (sends keep their names,
+addresses and session ids, so Dante subscriptions survive; receive streams
+become routes) and keeps the original as `config.json.v1-backup`.
+
+Changing the device size (outputs and inputs, 1 to 256 each) or the
+receive buffer needs no reinstall: use the menu bar app, the web UI
+(Settings) or `etheraudio device channels` / `etheraudio latency set`.
 
 Signing and notarization are controlled by environment variables:
 
@@ -53,6 +70,7 @@ Signing and notarization are controlled by environment variables:
 | `INSTALLER_SIGN_ID` | optional `Developer ID Installer: …` identity for `productbuild --sign`. |
 | `NOTARY_PROFILE` | optional keychain profile created with `xcrun notarytool store-credentials`. Submits with `notarytool submit --wait`, checks the status is `Accepted`, then staples. Needs both identities above. |
 | `DIST_DIR` | output directory (default `dist/`). |
+| `EA_WARNINGS_AS_ERRORS` | `ON`: the driver's own sources are built with `-Werror` (CMake option of the same name) and the app with `swiftc -warnings-as-errors`. Default `OFF`. libASPL's warnings are silenced in its own target either way. |
 
 Example of a fully signed and notarized build:
 
@@ -70,23 +88,28 @@ not notarized.
 Partial rebuilds: `--skip-engine`, `--skip-driver`, `--skip-app` reuse the
 previous outputs.
 
+Tests (bash and python3, run on any OS; `tests/run-all.sh` runs them all):
 `tests/test-gatekeeper-note.sh` checks the not-notarized reminder that
-`build.sh` prints, and `tests/test-uninstall-prefs.sh` checks how
-`uninstall.sh --purge` deletes the app preferences (bash only, run on any OS).
+`build.sh` prints; `tests/test-uninstall-prefs.sh` checks how
+`uninstall.sh --purge` deletes the app preferences; `tests/test-versions.sh`
+checks the version reading, the app `Info.plist` and launchd plist, and the
+`distribution.xml` substitution; `tests/test-app-build.sh` checks how
+`build-app.sh` stages the brand kit icons for `iconutil` and that it stops
+cleanly on a system other than macOS.
 
 ## Installing on other Macs (pkg not notarized)
 
 Gatekeeper blocks any pkg that is not notarized (unsigned, or signed with a
 Developer ID Installer identity but not notarized) when it carries the
 quarantine flag. AirDrop, web browsers and mail add that flag. Double-clicking
-it then shows "EtherAudio-0.0.1.pkg" Not Opened with only Done and Move to
+it then shows "EtherAudio-0.0.2-alpha.1.pkg" Not Opened with only Done and Move to
 Trash. Since macOS 15 (Sequoia), Control-click > Open no longer bypasses
 this. Use one of these, as an administrator on the target Mac:
 
 1. **Command line (simplest):** in Terminal, in the folder with the pkg:
 
    ```sh
-   sudo installer -pkg EtherAudio-0.0.1.pkg -target /
+   sudo installer -pkg EtherAudio-0.0.2-alpha.1.pkg -target /
    ```
 
    The `installer` tool installs without the Gatekeeper prompt.
@@ -94,7 +117,7 @@ this. Use one of these, as an administrator on the target Mac:
 2. **Remove the quarantine flag, then double-click:**
 
    ```sh
-   xattr -d com.apple.quarantine EtherAudio-0.0.1.pkg
+   xattr -d com.apple.quarantine EtherAudio-0.0.2-alpha.1.pkg
    ```
 
    ("No such xattr" means the file was not quarantined; just open it.)
@@ -102,13 +125,13 @@ this. Use one of these, as an administrator on the target Mac:
 3. **System Settings:** double-click the pkg and click Done in the "Not
    Opened" dialog. Then open System Settings > Privacy & Security, scroll to
    the Security section, click **Open Anyway** next to the message about
-   EtherAudio-0.0.1.pkg and authenticate. The button appears only after a
+   EtherAudio-0.0.2-alpha.1.pkg and authenticate. The button appears only after a
    blocked attempt and only for a limited time; if it is gone, double-click
    the pkg again.
 
 4. **Copy it by USB stick** (Finder copy from the stick): this normally adds
    no quarantine flag, so the pkg opens with a double-click. Check with
-   `xattr -l EtherAudio-0.0.1.pkg` if in doubt.
+   `xattr -l EtherAudio-0.0.2-alpha.1.pkg` if in doubt.
 
 Files installed by the pkg are not quarantined, so the ad-hoc signed app and
 engine then run. Whether coreaudiod loads an ad-hoc signed HAL plug-in on

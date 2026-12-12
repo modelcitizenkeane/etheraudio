@@ -4,7 +4,369 @@
   file, You can obtain one at https://mozilla.org/MPL/2.0/.
 -->
 
-# EtherAudio 0.0.1: first Mac test checklist
+# EtherAudio: first Mac test checklists
+
+Part A is the 0.0.2 check, to run now. Part B is the 0.0.1 checklist, which
+passed on the Mac mini; it stays here for first installs on other Macs.
+
+Record every Part A item as **passed**, **failed** or **measured** (with the
+number) in the table at the end of Part A (A9).
+
+## Part A. 0.0.2 checks (about 3 hours, plus 1 hour with Dante)
+
+What 0.0.2 changes, and what has been tested so far:
+
+- New: channel-level routing (a crosspoint matrix, like Dante Controller),
+  sends of any size packed into 8-channel streams, device size 1 to 256
+  outputs and inputs set separately, a receive buffer setting, latency
+  reported to Core Audio, presets, a routing lock, the brand icons, and the
+  `start silence` counter (silence when playback starts is no longer counted
+  as an underrun).
+- Tested on Linux: the engine, the routing, the API, the CLI, the web UI,
+  the driver's settings logic (unit tests), the menu bar app's logic (unit
+  tests against JSON captured from the real engine), and the packaging
+  scripts' logic.
+- Never run on a Mac yet: the driver's channel-count and latency changes
+  inside Core Audio, the device icon, the app icon, the new menus, the
+  upgrade from 0.0.1. Expect problems in A3 to A6 first.
+
+Work top to bottom. Use the Mac mini with 0.0.1 still installed (A2 checks
+the upgrade). Keep a Terminal open in the `etheraudio` folder.
+
+### A1. Get the code, run the tests, build with warnings as errors (about 30 minutes)
+
+- [ ] Update the checkout to the 0.0.2 branch:
+
+  ```bash
+  cd ~/etheraudio && git fetch && git checkout v0.0.2 && git pull
+  ```
+
+- [ ] Before the upgrade, keep a copy of the 0.0.1 state (for A2):
+
+  ```bash
+  etheraudio status --json > ~/Desktop/ea-001-status.json; sudo cp "/Library/Application Support/EtherAudio/config.json" ~/Desktop/ea-001-config.json
+  ```
+
+- [ ] Rust tests, then the load test (prints CPU and wake times; record
+      them):
+
+  ```bash
+  cargo test --workspace
+  ```
+
+  ```bash
+  cargo test --release -p ea-engine --test engine_load -- --ignored --nocapture load_
+  ```
+
+  Pass: every line ends in `0 failed`; the load test reports 0 lost and 0
+  late. Record the printed CPU time / wall time and the max rx and tx wake.
+
+- [ ] Driver with warnings as errors (spec item 1). Use a fresh build folder:
+
+  ```bash
+  cmake -S macos/driver -B macos/driver/build-werror -DCMAKE_BUILD_TYPE=Release -DEA_WARNINGS_AS_ERRORS=ON 2>&1 | tee ~/Desktop/ea-cmake.log
+  ```
+
+  ```bash
+  cmake --build macos/driver/build-werror -j 2>&1 | tee ~/Desktop/ea-driver-build.log; ctest --test-dir macos/driver/build-werror --output-on-failure
+  ```
+
+  Pass: the build succeeds and `100% tests passed`. Then list every warning:
+
+  ```bash
+  grep -i -n "warning" ~/Desktop/ea-cmake.log ~/Desktop/ea-driver-build.log
+  ```
+
+  Pass: no line from the compiler (`warning:` with a file name, for example
+  under `_deps/libaspl-src`) and no CMake policy warning (CMP0175). Git
+  messages during the libASPL download do not count. If anything else is
+  listed: send both log files.
+
+- [ ] App and packaging tests:
+
+  ```bash
+  macos/app/run-tests.sh && macos/packaging/tests/run-all.sh
+  ```
+
+  Pass: `0 failures` and `packaging tests: all passed`.
+
+### A2. Upgrade install over 0.0.1 (spec item 2)
+
+- [ ] Build with warnings as errors and install (asks for your password):
+
+  ```bash
+  EA_WARNINGS_AS_ERRORS=ON macos/packaging/install-dev.sh --build
+  ```
+
+  Then install the new CLI (the 0.0.1 one does not know the new commands):
+
+  ```bash
+  cargo build --release -p ea-cli && sudo cp target/release/etheraudio /usr/local/bin/ && etheraudio version
+  ```
+
+  Pass: `etheraudio version` and `curl -s http://127.0.0.1:47800/api/v1/status | head -c 60`
+  both show `0.0.2-alpha.1`.
+
+- [ ] The old config was migrated and backed up:
+
+  ```bash
+  ls "/Library/Application Support/EtherAudio/"; grep -i -E "migrat|v1" /Library/Logs/EtherAudio/etheraudiod.log | tail -n 20
+  ```
+
+  Pass: `config.json.v1-backup` exists, and the log lists the migration
+  notes.
+
+- [ ] The old send kept its name and address (Dante subscriptions survive):
+
+  ```bash
+  etheraudio sends
+  ```
+
+  Pass: a send named after this Mac whose stream is still called
+  "`<name>` 1-8" with the same `239.69.x.1:5004` address as in
+  `~/Desktop/ea-001-status.json`.
+
+- [ ] The 0.0.1 loop (outputs 1-8 sent, received on inputs 9-16) is now a
+      route from This Mac. Play music into EtherAudio (System Settings >
+      Sound > Output > EtherAudio), then:
+
+  ```bash
+  etheraudio routes | sed -n 9,16p
+  ```
+
+  Pass: inputs 9 to 16 show `This Mac` (or the Mac's name) channels 1 to 8,
+  state `receiving`. In the routing window (menu bar > Open Routing…), the
+  Receive tab shows the same 8 crosspoints filled.
+
+- [ ] If another Mac still runs 0.0.1 and this Mac received from it: its
+      routes still play now, and still play after that Mac is upgraded too
+      (they switch to the new identity by themselves).
+
+### A3. Icons and the menu bar app (spec item 3)
+
+- [ ] Audio MIDI Setup (`open -a "Audio MIDI Setup"`): **EtherAudio** shows
+      64 outputs and 64 inputs at 48,000 Hz, with the EtherAudio icon (not
+      the generic one).
+- [ ] `/Applications/EtherAudio.app` shows the EtherAudio icon in Finder and
+      in "About EtherAudio" (menu bar menu), which reads "EtherAudio",
+      "0.0.2-alpha.1" and mentions The Barn Church and MPL-2.0.
+- [ ] The menu bar icon is the braid (a figure eight lying down), not a
+      waveform or a warning triangle. Check it in a light and a dark menu
+      bar (System Settings > Appearance: Light, then Dark) and when the menu
+      is open (highlighted).
+- [ ] The menu shows, under the version: Engine, Clock, Driver lines, then
+      `Device: 64 outputs, 64 inputs`,
+      `Receive buffer: 5 ms (apps see 6.0 ms in, 6.0 ms out)` and a
+      `Routes: …` line. It has: Open Routing… (Cmd-R), Send from this Mac…,
+      Lock Routing, Presets, Device Channels, Receive Buffer, Restart Core
+      Audio…, Open in Browser, Open Audio MIDI Setup, View Log, Open at
+      Login, About EtherAudio, Quit EtherAudio.
+- [ ] "Send from this Mac…" opens the routing window on the Send tab;
+      "Device Channels > Custom…" opens it on Settings.
+
+### A4. Channel counts (spec item 4)
+
+- [ ] Menu bar > Device Channels shows a check mark on `64 x 64 (default)`.
+      Open Audio MIDI Setup next to it.
+- [ ] Choose a custom size from Terminal (the menu has only square presets):
+
+  ```bash
+  etheraudio device channels 128 32
+  ```
+
+  Answer `y`. Pass, within about 10 seconds and **without** restarting
+  coreaudiod: the menu shows `Device: 128 outputs, 32 inputs` (it says
+  "restarting…" for a few seconds first) and the submenu title reads
+  `Device Channels (custom: 128 x 32)`; Audio MIDI Setup shows 128 output
+  and 32 input channels; "Configure Speakers…" offers 128 output and 32
+  input channels; and
+
+  ```bash
+  etheraudio device
+  ```
+
+  shows `Core Audio: 128 outputs, 32 inputs, …` and `In sync:    yes`.
+  Record how long the change took. (If routes, send channels or channel
+  names use inputs above 32 or outputs above 128, the command lists them
+  and stops; run it again with `--prune` to remove them, or choose larger
+  counts.)
+- [ ] Back to the default from the menu bar: Device Channels > `64 x 64
+      (default)` > Change. Pass: same as above with 64 and 64.
+- [ ] Restart the engine with unchanged counts:
+
+  ```bash
+  sudo launchctl kickstart -k system/church.thebarn.etheraudio.engine
+  ```
+
+  Pass: no "Audio device has not picked up the change" line in the menu
+  (watch it for 30 seconds), and no dropout beyond the restart itself in
+  playing audio.
+- [ ] Your production app: with it open on EtherAudio, change to `32 x 32`
+      and back. Note whether it follows the new size by itself or needs a
+      restart (both are acceptable; we want to know which).
+- [ ] Reboot. Pass: after login Audio MIDI Setup shows the last size you
+      chose, before you open any app.
+
+### A5. Latency and the receive buffer (spec item 5)
+
+- [ ] Menu bar > Receive Buffer shows a check mark on `5 ms (default)` and
+      the note "Larger survives a busier network; smaller cuts delay."
+- [ ] With music playing through the loop of A2, choose `10 ms`. Pass: a
+      short dropout only (under a second); then
+
+  ```bash
+  etheraudio device; etheraudio latency
+  ```
+
+  shows Core Audio `input latency 480 frames` and "Apps see input 11.0 ms".
+  The menu line reads `Receive buffer: 10 ms (apps see 11.0 ms in, 6.0 ms out)`.
+- [ ] In your production app or a DAW that shows device latency, the input
+      latency of EtherAudio changes with the setting (record what it shows
+      at 5 and 10 ms).
+- [ ] Set 1 ms:
+
+  ```bash
+  etheraudio latency set 1
+  ```
+
+  Pass: it warns that below 3 ms EtherAudio and Dante audio cannot arrive in
+  time; within a few seconds the routed inputs show "Out of time" in the
+  Receive tab with "Receive buffer too small for this source (needs at least
+  3 ms)", and the menu's Routes line counts them as "out of time". Then
+  choose `5 ms (default)` in the menu: routes go back to Receiving.
+- [ ] Settings tab of the routing window: the receive buffer field, the
+      presets 3, 5, 10, 20 and 50, the trade-off note, and "Delay at the
+      receiving device" are there.
+
+### A6. Routing 32 channels (spec items 6 to 8)
+
+- [ ] Send 32 channels from this Mac. In the routing window, Send tab, make a
+      new send named `Stage Mix` with outputs `1-32` (or
+      `etheraudio send add "Stage Mix" 1-32`). Pass: it shows 4 streams
+      named "Stage Mix 1-8" to "Stage Mix 25-32" and about 38.6 Mbit/s.
+- [ ] Route it back into this Mac (local loopback): in the Receive tab,
+      find "Stage Mix" under This Mac, then Shift+click the crosspoint of
+      its channel 1 and input 33 (or `etheraudio route map "Stage Mix" 33 --count 32`).
+      Pass: inputs 33 to 64 fill diagonally and show Receiving; with
+      outputs 1-32 playing, record a few of inputs 33-64 and listen.
+- [ ] Single clicks: route Stage Mix channel 5 to input 1 and also to input
+      2 (fan-out). Click input 1's crosspoint again: it clears. Undo
+      (Cmd-Z, outside a text field) brings it back.
+- [ ] Add 8 channels to the send (`etheraudio send add-channels <id> 33-40`;
+      the id is in `etheraudio sends`). Pass: a 5th stream "Stage Mix
+      33-40" appears; streams 1-4 keep their names and addresses; audio on
+      inputs 33-64 does not drop out.
+- [ ] With the Dante network (after A7's network setup): Dante Controller
+      lists the 4 (or 5) Stage Mix flows as AES67 transmitters; subscribe a
+      Dante device to "Stage Mix 1-8", then add channels again: no dropout
+      on the Dante device and no re-subscription in Dante Controller.
+- [ ] Route a Dante device's flows: if one device announces several AES67
+      flows (for example a console's "CL5 : 1" to "CL5 : 4"), collapse its
+      device header in the Receive tab, click it, and route all of them to
+      inputs 1-32 in one action. Pass: channel names from Dante appear in
+      the matrix (if they do not, note it and send the capture below).
+- [ ] Capture the Dante SDP for the developers (it confirms the channel-name
+      format): `etheraudio streams --json > ~/Desktop/ea-dante-streams.json`.
+- [ ] Unplug the network cable for 10 seconds and plug it back; reboot a
+      sender (another Mac or the Dante device). Pass: routes show "Waiting
+      for source" while it is gone and return to Receiving by themselves.
+- [ ] Put the Dante device on another clock leader (or turn PTP off on it):
+      its column shows "Different clock" and its routes "Out of time".
+
+### A7. Playback start and stop, presets, lock (spec items 9 and 10)
+
+- [ ] Note the counters, then start and stop playback 10 times (any app,
+      a few seconds each), then look again:
+
+  ```bash
+  etheraudio status | grep -E "underruns|start silence"
+  ```
+
+  Pass: `underruns` stays 0 on every send stream; `start silence` grows.
+- [ ] Presets: menu bar > Presets > Save Current Routing as Preset…, name
+      `Sunday`. Change a few routes. Presets > Sunday: the question says how
+      many routes change ("Load preset Sunday? 3 routes change."); Load.
+      Pass: the routes are back. Saving `Sunday` again asks "Replace preset
+      Sunday?".
+- [ ] Lock: menu bar > Lock Routing (check mark appears, the menu shows
+      "Routing is locked"). Pass: the matrix is read-only, `etheraudio route
+      clear 1` refuses with "Routing is locked…" (exit code 3), and Receive
+      Buffer or Device Channels changes from the menu show the same message.
+      Unlock from the menu.
+- [ ] Restart Core Audio… (menu bar): the explanation, then the password
+      prompt; Cancel shows "The password prompt was cancelled, so Core Audio
+      was not restarted."; with the password, audio stops for a few seconds
+      and comes back by itself.
+
+### A8. Load: engine CPU with top (spec item 11)
+
+Measure on the Mac mini and on one M1 Pro. Note whether the switch does
+IGMP snooping: without it, the 256-channel send below (about 318 Mbit/s of
+multicast) reaches every port, so do this on a test switch, not during a
+service.
+
+- [ ] Default load: 64 x 64, the default send, and 8 routes (the A2 loop).
+      With music playing:
+
+  ```bash
+  top -l 7 -s 5 -pid "$(pgrep -x etheraudiod)" -stats pid,command,cpu,th,mem | grep etheraudiod
+  ```
+
+  Ignore the first line (top's first sample has no CPU figure). Record the
+  CPU % of the other lines and the memory.
+- [ ] Heavy load: 256 x 256, a 256-channel send (32 streams) received back
+      on all 256 inputs (32 received streams):
+
+  ```bash
+  etheraudio device channels 256 256 --prune --yes; sleep 15; etheraudio device
+  ```
+
+  ```bash
+  etheraudio send add Load 1-256 --yes && etheraudio route map Load 1 --count 256
+  ```
+
+  Wait 30 seconds, check `etheraudio status | head -n 8` (`Routes: 256
+  total, 256 receiving`), then run the same `top` command with music
+  playing and record CPU % and memory. Also record
+  `ps -o time,etime -p "$(pgrep -x etheraudiod)"` (CPU time and wall time).
+- [ ] Clean up: `etheraudio send rm <id of Load> --yes` (id from
+      `etheraudio sends`), `etheraudio device channels 64 64 --prune --yes`.
+
+### A9. Results
+
+Copy this table into your reply and fill it in.
+
+| Item | Result (passed / failed / measured) | Notes |
+| --- | --- | --- |
+| A1 tests, load test numbers | | |
+| A1 driver build, warnings as errors, libASPL warnings | | |
+| A2 upgrade: send kept, loop route Receiving | | |
+| A3 icons (device, app, menu bar light/dark), menu | | |
+| A4 128 x 32 without restarting coreaudiod, time taken | | |
+| A4 engine restart, no "not picked up" warning | | |
+| A4 production app follows size change | | |
+| A5 10 ms: input latency 480, dropout length | | |
+| A5 1 ms: Out of time with the buffer message | | |
+| A6 32-channel send, 1:1 drag, fan-out, add channels | | |
+| A6 Dante: flows, subscription kept, names, clock | | |
+| A6 reconnect after cable and sender reboot | | |
+| A7 underruns 0, start silence grows | | |
+| A7 presets, lock, Restart Core Audio | | |
+| A8 CPU / memory at 64 x 64 (Mac mini, M1 Pro) | | |
+| A8 CPU / memory at 256 x 256 (Mac mini, M1 Pro) | | |
+| A8 IGMP snooping on the switch? | | |
+
+Send back with the table: `~/Desktop/ea-cmake.log`,
+`~/Desktop/ea-driver-build.log`, `~/Desktop/ea-dante-streams.json`, and the
+section B9 files (status JSON, driver log, engine log).
+
+## Part B. 0.0.1 checklist (passed)
+
+Passed on the Mac mini (Apple silicon, macOS 27.0.1): every Rust, driver and
+app test, the install, the driver in Core Audio (64 x 64, 48 kHz), the Mach
+link to the engine, and the loop test (outputs 1-8 sent, received on inputs
+9-16, 0 lost and 0 late over 160,000 packets). Kept for reference and for
+first installs on other Macs; Part A replaces its stages 6 and 7 for 0.0.2.
 
 Work top to bottom. Each stage depends on the one before it. If a step fails,
 stop, save what the "If it fails" line asks for, and send it back. Do not
@@ -21,7 +383,7 @@ What has been tested so far, and what has not:
 
 Stages 2 to 5 are the first time any of that runs. Expect problems there.
 
-## 0. What you need
+### B0. What you need
 
 - [ ] A ministry Mac on macOS 15 or later, with an admin account. Use a
       machine that is not needed for a service in the next few days: the test
@@ -33,7 +395,7 @@ Stages 2 to 5 are the first time any of that runs. Expect problems there.
       libASPL from GitHub).
 - [ ] Your GitHub login (the repository is private).
 
-## 1. Install the tools (about 20 minutes)
+### B1. Install the tools (about 20 minutes)
 
 Open Terminal and run these one at a time.
 
@@ -70,7 +432,7 @@ Open Terminal and run these one at a time.
   cmake --version && cargo --version && xcrun swiftc --version
   ```
 
-## 2. Get the code and run the tests (about 15 minutes)
+### B2. Get the code and run the tests (about 15 minutes)
 
 - [ ] Log in to GitHub and clone:
 
@@ -113,7 +475,7 @@ Open Terminal and run these one at a time.
 
   Pass: `0 failures`.
 
-## 3. Build and install (about 15 minutes)
+### B3. Build and install (about 15 minutes)
 
 - [ ] Build everything and install it (asks for your password):
 
@@ -139,7 +501,8 @@ Open Terminal and run these one at a time.
   curl -s http://127.0.0.1:47800/api/v1/status
   ```
 
-  Pass: JSON that starts with `{"version":"0.0.1"`. If it fails: send
+  Pass: JSON that includes `"version":"` and the version you built
+  (0.0.1, or 0.0.2-alpha.1 for the 0.0.2 branch). If it fails: send
   `/Library/Logs/EtherAudio/etheraudiod.log`.
 
 - [ ] Build the CLI (the installer does not include it yet):
@@ -152,7 +515,7 @@ Open Terminal and run these one at a time.
   etheraudio status
   ```
 
-## 4. Is the driver loaded? (the biggest unknown)
+### B4. Is the driver loaded? (the biggest unknown)
 
 - [ ] Open Audio MIDI Setup:
 
@@ -185,11 +548,12 @@ Open Terminal and run these one at a time.
 
   Pass: `engine link: connected to engine region`.
 
-- [ ] `etheraudio status` shows `Driver: connected yes, IO running no`.
+- [ ] `etheraudio status` shows `Driver: connected yes, IO running no` (0.0.2: `Driver:  connected yes, in use no, in sync yes`).
 
-## 5. Menu bar app and web UI
+### B5. Menu bar app and web UI
 
-- [ ] A waveform icon is in the menu bar (no warning triangle). If not, open
+- [ ] The EtherAudio icon (0.0.1: a waveform; 0.0.2: the braid, a figure
+      eight lying down) is in the menu bar (no warning triangle). If not, open
       it once with `open /Applications/EtherAudio.app`.
 - [ ] The menu shows the engine as running, the clock as free-run, and
       "Driver: idle".
@@ -197,7 +561,7 @@ Open Terminal and run these one at a time.
       error banner.
 - [ ] Quit the app, log out and back in. The icon comes back (Open at Login).
 
-## 6. Audio on one Mac, no network gear (about 20 minutes)
+### B6. Audio on one Mac, no network gear (about 20 minutes)
 
 This sends audio out of the driver, over the network stack, and back in.
 
@@ -225,7 +589,7 @@ This sends audio out of the driver, over the network stack, and back in.
       `underruns`.
 - [ ] Set the Mac's output back to the speakers when done.
 
-## 6b. Daily-use checks on macOS (about 45 minutes)
+### B6b. Daily-use checks on macOS (about 45 minutes)
 
 These matter more than Dante right now. Keep the stage 6 loop running (music
 into EtherAudio, `Test` stream received back on inputs 9 to 16) and watch the
@@ -260,7 +624,7 @@ EtherAudio and no reselecting the device in any app.
 For any step that fails, write down which step, what you heard, and how long
 until it recovered (or that it never did), then run the section 9 commands.
 
-## 7. With the Dante network (about 1 hour, after 6b passes)
+### B7. With the Dante network (about 1 hour, after 6b passes)
 
 Do this on the Ethernet adapter, not Wi-Fi.
 
@@ -297,7 +661,7 @@ Do this on the Ethernet adapter, not Wi-Fi.
       in. EtherAudio should drop the lock and re-lock without needing a
       restart. Note whether the audio comes back.
 
-## 8. If the driver will not load ad-hoc signed
+### B8. If the driver will not load ad-hoc signed
 
 Sign with the church's Apple Developer account. Do this on the build Mac only,
 with the certificate in that Mac's keychain. Never paste the certificate,
@@ -318,7 +682,7 @@ its password or an app-specific password into chat, email or the repository.
   SIGN_ID="Developer ID Application: <name from the list above>" macos/packaging/install-dev.sh --build
   ```
 
-## 9. What to send back
+### B9. What to send back
 
 For each stage: pass or fail, and for any failure the output the step asked
 for. Always include:
@@ -338,7 +702,7 @@ cp /Library/Logs/EtherAudio/etheraudiod.log ~/Desktop/
 Before you send the logs anywhere, look through them once. They contain the
 Mac's host name and IP addresses but no passwords.
 
-## 10. Remove everything (if needed)
+### B10. Remove everything (if needed)
 
 ```bash
 sudo "/Library/Application Support/EtherAudio/uninstall.sh" --purge

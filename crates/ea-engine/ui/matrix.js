@@ -323,7 +323,8 @@ function renderHead(v) {
     if (e.dataset.sig !== sig) {
       e.dataset.sig = sig;
       setAttr(e, 'title', label + (full ? ': ' + plural(hs.col.srcs.reduce((n, s) => n + s.channels, 0), 'channel') + ' (collapsed)' : ''));
-      const kids = [full || hs.end > hs.start ? collapseBtn(h.key, label, !full) : null];
+      // Collapsing a device of one or two columns saves nothing worth the room its name needs.
+      const kids = [full || hs.end - hs.start >= 2 ? collapseBtn(h.key, label, !full) : null];
       if (full) kids.push(el('span', { class: 'vt', text: label }));
       else kids.push(el('span', { class: 'lbl', text: label }));
       kids.push(clockBadge(h), warnBadge(h.warning));

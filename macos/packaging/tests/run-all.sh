@@ -23,6 +23,7 @@ SCRIPTS=(
     "$PACKAGING_DIR/scripts/postinstall"
     "$APP_DIR/build-app.sh"
     "$APP_DIR/run-tests.sh"
+    "$APP_DIR/Tests/capture-fixtures.sh"
 )
 for t in "$HERE"/*.sh; do
     SCRIPTS+=("$t")

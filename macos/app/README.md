@@ -14,13 +14,17 @@ is closed.
 - Swift 5.9+, AppKit and WebKit only. No third-party packages and no Xcode
   project: `build-app.sh` compiles with `swiftc`.
 - macOS 15.0 or later, universal binary (arm64 + x86_64).
-- Bundle id `church.thebarn.etheraudio.app`, version `0.0.1`, `LSUIElement`
-  (no Dock icon), installed as `/Applications/EtherAudio.app`.
+- Bundle id `church.thebarn.etheraudio.app`, version `0.0.2-alpha.1` (the
+  workspace version; `CFBundleVersion` `0.0.2`), `LSUIElement` (no Dock
+  icon), installed as `/Applications/EtherAudio.app`. App icon `AppIcon.icns`
+  (built from the brand kit by `build-app.sh`).
 
 ## What it does
 
-- Adds a status item with the `waveform` SF Symbol (template image, so it
-  follows light/dark menu bars). The icon changes to
+- Adds a status item with the brand's braid as a template image
+  (`Resources/StatusIconTemplate.png` and `@2x`, made by
+  `Resources/make-icons.py`; it follows light/dark menu bars), or the
+  `infinity` SF Symbol if those files are missing. The icon changes to
   `exclamationmark.triangle` when the engine is unreachable or stopped, when
   it reports an `interface_error` (loopback fallback, configured interface
   missing; shown as a "Network problem:" line), or when a stream reports an
@@ -36,15 +40,37 @@ is closed.
 - Menu:
   - status lines: engine state, version and uptime; PTP clock role, lock,
     grandmaster and offset; driver connection and IO; network interface and
-    IP; stream counts
+    IP; `Device: 64 outputs, 64 inputs` ("(restarting…)" during a size
+    change); `Receive buffer: 5 ms (apps see 6.0 ms in, 6.0 ms out)`;
+    sending; `Routes: 22 receiving, 2 waiting for source` (other states only
+    when nonzero); "Routing is locked"; a warning when another Mac uses this
+    Mac's identity; "Audio device has not picked up the change" when Core
+    Audio has been out of step with the engine for 15 s
   - **Open Routing…** (Cmd-R): a window with a `WKWebView` showing
     `http://127.0.0.1:47800/`. Links to other hosts open in the default
     browser. If the engine is down, the window shows a Retry page.
+  - **Send from this Mac…**: the routing window on the Send tab.
+  - **Lock Routing** (check mark): `PUT /api/v1/lock`.
+  - **Presets**: one item per preset (a dry run first: "Load preset Sunday?
+    3 routes change."), and **Save Current Routing as Preset…** (asks before
+    replacing an existing preset).
+  - **Device Channels**: 2 x 2 to 256 x 256 (check mark on the current size;
+    the title says "custom: 128 x 32" for other sizes), **Custom…** opens
+    Settings. Asks before changing; if routes or sends use channels that
+    would disappear, a second alert offers to remove them.
+  - **Receive Buffer**: 3, 5 (default), 10, 20, 50 ms, with the trade-off
+    note, **Custom…** opens Settings. No confirmation (a short dropout).
+  - **Restart Core Audio…**: explains, then runs `killall coreaudiod` with an
+    administrator prompt (`NSAppleScript`).
   - **Open in Browser**: the same UI in the default browser.
   - **Open Audio MIDI Setup**
   - **View Log**: `/Library/Logs/EtherAudio/etheraudiod.log` in Console.
   - **Open at Login** (check mark): see below.
+  - **About EtherAudio**: the standard About panel with the app icon.
   - **Quit EtherAudio**
+- Errors from the engine (for example "Routing is locked…") are shown
+  verbatim in an alert. API calls send `Content-Type: application/json` and
+  no `Origin` header.
 - `Info.plist` sets `NSAppTransportSecurity` → `NSAllowsLocalNetworking`, so
   plain HTTP to 127.0.0.1 is allowed.
 
@@ -58,10 +84,15 @@ is closed.
 | `Sources/StatusModels.swift` | Codable models for `/api/v1/status` (SPEC 7), lenient decoding |
 | `Sources/StatusPresenter.swift` | pure status → menu text/icon mapping (unit tested) |
 | `Sources/RoutingWindowController.swift` | routing window with `WKWebView` |
-| `Sources/SystemActions.swift` | open Audio MIDI Setup, the log file, the browser |
+| `Sources/SystemActions.swift` | open Audio MIDI Setup, the log file, the browser; Restart Core Audio; About panel; alerts |
+| `Sources/APIClient.swift` | API calls for the control menus (lock, presets, channels, receive buffer), request bodies and answers (unit tested) |
+| `Sources/MenuModel.swift` | pure logic of the control menus: presets, check marks, alert texts, the 15 s sync watch (unit tested) |
+| `Sources/LoginItemController.swift`, `LoginItemPolicy.swift` | Open at Login (SMAppService) |
+| `Resources/` | menu bar template images and `make-icons.py` |
+| `Tests/fixtures/`, `Tests/capture-fixtures.sh` | JSON captured from a real engine, decoded by the tests; the script refreshes it |
 | `Info.plist` | bundle metadata |
 | `build-app.sh` | builds `EtherAudio.app` |
-| `Tests/main.swift`, `run-tests.sh` | unit tests for the Foundation-only code |
+| `Tests/main.swift`, `run-tests.sh` | unit tests for the Foundation-only code (`run-tests.sh` also checks for em dashes and runs `Tests/test_icons.py`) |
 
 ## Build
 

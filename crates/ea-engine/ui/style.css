@@ -379,6 +379,11 @@ dialog.pop { max-width: 24rem; margin: 0; position: fixed; }
 dialog::backdrop { background: rgba(8, 11, 29, .45); }
 .dlg { padding: 1rem 1.1rem; display: flex; flex-direction: column; gap: .6rem; max-height: calc(100vh - 3rem); overflow: auto; }
 .dlg h2 { font-size: 1.0625rem; }
+/* .grow and .search are for rows; in the dialog's column nothing stretches
+ * vertically except a scrolling list. */
+.dlg > * { flex: none; }
+.dlg > .picklist { flex: 0 1 auto; min-height: 6rem; }
+.dlg > .search { max-width: none; }
 .dlg-actions { display: flex; justify-content: flex-end; gap: .5rem; margin-top: .25rem; flex-wrap: wrap; }
 .dlg p { margin: 0; }
 .dlg ul.plan { margin: 0; padding-left: 1.2rem; }
