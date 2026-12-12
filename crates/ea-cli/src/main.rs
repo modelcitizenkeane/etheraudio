@@ -24,7 +24,8 @@ commands:
                                              change the audio device size (the engine restarts)
   device name [TEXT]                         show or set the name of this Mac on the network
   latency                                    receive buffer, playout delay, latency apps see
-  latency set MS                             receive buffer (3 to 100 ms; 5 is the default)
+  latency set MS                             receive buffer (0.25 to 100 ms; 5 is the default,
+                                             at least 3 for EtherAudio and Dante sources)
   latency playout MS                         delay at the receiving device (output latency)
   names [outputs|inputs]                     channel names
   name output|input N TEXT                   name a channel (\"\" clears)

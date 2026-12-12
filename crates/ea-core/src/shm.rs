@@ -1036,7 +1036,10 @@ mod posix {
 
         /// Client side: opens an existing region read/write, maps it (the
         /// object's size, at most [`EA_SHM_MAX_TOTAL_SIZE`]) and validates
-        /// magic, version, geometry and size.
+        /// magic, version, geometry and size. The returned view is exactly
+        /// the header's `total_size` long: macOS rounds POSIX shm objects
+        /// up to its 16 KiB page size, so `st_size` can be larger than the
+        /// region (the extra tail is mapped but never part of the view).
         pub fn open(name: &str) -> Result<PosixShm, ShmError> {
             let cname = c_name(name)?;
             let fd = shm_open(&cname, libc::O_RDWR, 0);
@@ -1063,7 +1066,7 @@ mod posix {
             // SAFETY: valid fd; mapping survives close.
             unsafe { libc::close(fd) };
             let (ptr, size) = result?;
-            let shm = PosixShm {
+            let mut shm = PosixShm {
                 // SAFETY: ptr maps `size` bytes until Drop.
                 view: match unsafe { ShmView::from_raw(ptr, size) } {
                     Ok(v) => v,
@@ -1078,6 +1081,12 @@ mod posix {
             };
             // On error `shm` is dropped and unmapped.
             shm.view.validate()?;
+            let total = shm.view.header().total_size.load(Ordering::Relaxed) as usize;
+            if total < shm.view.len() {
+                // SAFETY: validate() checked total <= the mapped length; the
+                // mapping (map_len bytes) lives until Drop.
+                shm.view = unsafe { ShmView::from_raw(ptr, total) }?;
+            }
             Ok(shm)
         }
 

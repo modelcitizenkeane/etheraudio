@@ -38,6 +38,29 @@ pub enum RealtimeError {
     Unsupported,
 }
 
+/// Moves the calling thread to the utility QoS class on macOS
+/// (`pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0)`), so the
+/// scheduler prefers the efficiency cores for it. For the engine's
+/// non-real-time threads (SAP, API, network watch, heartbeat, Mach shm
+/// server); the tx/rx threads keep their time-constraint policy. Call once
+/// at thread start. Returns true if the class was applied; a no-op that
+/// returns false on other platforms.
+pub fn lower_current_thread_to_utility_qos() -> bool {
+    #[cfg(target_vendor = "apple")]
+    {
+        // SAFETY: plain call on the current thread; int
+        // pthread_set_qos_class_self_np(qos_class_t, int) from
+        // <pthread/qos.h>, bound by the libc crate.
+        let rc =
+            unsafe { libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_UTILITY, 0) };
+        rc == 0
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        false
+    }
+}
+
 /// Initialises cached clock state (macOS timebase). Call once from a normal
 /// thread at startup. Cheap and idempotent.
 pub fn init() {
@@ -336,6 +359,17 @@ mod imp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn utility_qos_applies_on_macos_only() {
+        let applied = std::thread::spawn(lower_current_thread_to_utility_qos)
+            .join()
+            .unwrap();
+        #[cfg(target_vendor = "apple")]
+        assert!(applied, "pthread_set_qos_class_self_np failed");
+        #[cfg(not(target_vendor = "apple"))]
+        assert!(!applied);
+    }
 
     #[test]
     fn host_clock_is_monotonic_and_ticks() {

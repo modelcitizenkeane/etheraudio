@@ -44,9 +44,12 @@ is closed.
   on every IO cycle while an app plays or records. The menu shows
   "Driver: running" during IO, "Driver: idle" when connected with no app
   using it, and "Driver: not loaded" when the engine has no live driver.
-- Polls `GET http://127.0.0.1:47800/api/v1/status` every 2 s (and again when
-  the menu opens). Requests run on a background URLSession queue; the menu is
-  updated on the main thread with the finished result, so it never blocks.
+- Polls `GET http://127.0.0.1:47800/api/v1/status` every 2 s while the menu
+  or the routing window is open (and at once when the menu opens), and every
+  10 s otherwise, which is enough to keep the menu bar icon current.
+  Requests and decoding run on a utility-QoS queue (efficiency cores); the
+  menu is updated on the main thread with the finished result, so it never
+  blocks.
 - Menu:
   - status lines: engine state, version and uptime; PTP clock role, lock,
     grandmaster and offset; driver connection and IO; network interface and
@@ -92,7 +95,7 @@ is closed.
 | --- | --- |
 | `Sources/EtherAudioApp.swift` | `@main` entry point; accessory activation policy |
 | `Sources/AppDelegate.swift` | status item, menu, actions, hidden main menu (Edit/Window shortcuts) |
-| `Sources/StatusClient.swift` | 2 s poller, URLSession, result → main thread |
+| `Sources/StatusClient.swift` | status poller (2 s while open, 10 s in the background), URLSession on a utility queue, result → main thread |
 | `Sources/StatusModels.swift` | Codable models for `/api/v1/status` (SPEC 7), lenient decoding |
 | `Sources/StatusPresenter.swift` | pure status → menu text/icon mapping (unit tested) |
 | `Sources/RoutingWindowController.swift` | routing window with `WKWebView` |

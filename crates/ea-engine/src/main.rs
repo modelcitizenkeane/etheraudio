@@ -111,6 +111,19 @@ fn spawn<F: FnOnce() + Send + 'static>(name: &str, f: F) -> Result<JoinHandle<()
         .map_err(|e| format!("spawning thread {name}: {e}"))
 }
 
+/// Spawns a non-real-time thread at the utility QoS class on macOS, so it
+/// runs on the efficiency cores and never competes with audio or with the
+/// production apps (ea-sap, ea-heartbeat, ea-api, ea-netwatch). The tx and
+/// rx threads promote themselves to the time-constraint policy instead,
+/// and ea-ptp stays at the default class (its receive timestamps are
+/// software timestamps, so its wake-up latency matters).
+fn spawn_utility<F: FnOnce() + Send + 'static>(name: &str, f: F) -> Result<JoinHandle<()>, String> {
+    spawn(name, move || {
+        hostclock::lower_current_thread_to_utility_qos();
+        f()
+    })
+}
+
 fn run(args: args::Args) -> Result<(), String> {
     hostclock::init();
     let signals = block_signals();
@@ -308,7 +321,7 @@ fn run(args: args::Args) -> Result<(), String> {
     })?);
 
     let e = Arc::clone(&engine);
-    let sap_thread = spawn("ea-sap", move || {
+    let sap_thread = spawn_utility("ea-sap", move || {
         let wanted = || e.local_announcements();
         sap::run(
             sap_socket,
@@ -321,24 +334,31 @@ fn run(args: args::Args) -> Result<(), String> {
     })?;
 
     let e = Arc::clone(&engine);
-    threads.push(spawn("ea-heartbeat", move || heartbeat::run(&e))?);
+    threads.push(spawn_utility("ea-heartbeat", move || heartbeat::run(&e))?);
 
     let e = Arc::clone(&engine);
-    threads.push(spawn("ea-api", move || api::run(server, api_port, e))?);
+    threads.push(spawn_utility("ea-api", move || {
+        api::run(server, api_port, e)
+    })?);
 
     let e = Arc::clone(&engine);
     let current = iface.clone();
-    threads.push(spawn("ea-netwatch", move || {
+    threads.push(spawn_utility("ea-netwatch", move || {
         watch_interface(&e, &current, started_wanted)
     })?);
 
     log::info!(
         "etheraudiod {} running: interface {} ({ip}), API http://{api_bound}/, {} \
-         (instance {:016x}), clock identity {clock_identity}, PTP {}",
+         (instance {:016x}, {}), clock identity {clock_identity}, PTP {}",
         ea_core::VERSION,
         iface.name,
         engine.shm.description(),
         engine.shm.engine_instance(),
+        if engine.shm.locked_in_ram() {
+            "locked in RAM"
+        } else {
+            "not locked in RAM"
+        },
         if ptp_enabled { "on" } else { "off" },
     );
 

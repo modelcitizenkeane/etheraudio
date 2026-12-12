@@ -2,7 +2,7 @@
 
 This file is the contract between components. Code must match it. If code and spec disagree, fix the code, or change the spec in the same commit and say why.
 
-Version string everywhere: `0.0.2` (Cargo workspace, `ea_core::VERSION`, driver `kVersion` and CMake project version, app `CFBundleShortVersionString`/`CFBundleVersion`, package `EtherAudio-0.0.2.pkg`). License: MPL-2.0 for everything in this repo except third-party code fetched at build time (libASPL, MIT). Every new source file starts with the MPL-2.0 header used by the existing files.
+Version string everywhere: the workspace version, `0.0.2-alpha.1` on this development branch (1.1): Cargo workspace, `ea_core::VERSION`, driver `kVersion` and `CFBundleShortVersionString`, app `CFBundleShortVersionString`, package `EtherAudio-0.0.2-alpha.1.pkg`. Fields that only take numbers (CMake project version, `CFBundleVersion`) use the numeric part `0.0.2`. License: MPL-2.0 for everything in this repo except third-party code fetched at build time (libASPL, MIT). Every new source file starts with the MPL-2.0 header used by the existing files.
 
 Text rule: no em dash (U+2014) in any user-facing text: web UI strings, CLI output, menu bar app strings, error messages returned by the API, docs/ROUTING.md. Use a hyphen, a colon or a new sentence. An empty value is shown as `-` or as words ("not set"). A test greps the UI, CLI and app sources for U+2014 (section 13).
 
@@ -61,7 +61,7 @@ Out of scope for 0.0.2: Windows, WAN profile, Opus, NMOS, redundancy, encryption
 ## 2. Repository layout and ownership
 
 ```
-Cargo.toml                 workspace (version 0.0.2)
+Cargo.toml                 workspace (version 0.0.2-alpha.1, 1.1)
 EtherAudio-Brand-Kit/      brand kit (read-only for builders): brand-guide.md (usage rules for the app), app-icon-1024.png (1024 x 1024 RGBA master, transparent outside the tile), AppIcon.appiconset/ (10 macOS sizes, iconutil names, plus Contents.json), wordmark.svg, horizontal-lockup.svg, braided-signal.png (reference only, unused)
 crates/ea-core/            library: shm layout, clock math, rings, RTP, L24/L16, SDP (+ EtherAudio metadata, Dante i= labels), SAP, PTP, mach IPC (macOS)
 crates/ea-engine/          binary `etheraudiod`, plus ui/ (web UI, embedded with include_str!/include_bytes!)
@@ -262,7 +262,7 @@ Unchanged message layout; the protocol version is the shm version.
 launchd plist declares `MachServices = { "church.thebarn.etheraudio.engine.shm" = true }`. The driver's Info.plist lists the same name under `AudioServerPlugIn_MachServices`.
 
 Engine (Rust, `ea_core::mach_ipc`, `cfg(target_os = "macos")`):
-1. Allocate the region with `mach_vm_allocate` (page-aligned, zero-filled), size total_size(P, R) rounded up to the page size, initialise the header.
+1. Allocate the region with `mach_vm_allocate` (page-aligned, zero-filled), size total_size(P, R) rounded up to the page size, initialise the header, then `mlock` exactly total_size(P, R) bytes so memory pressure cannot page the region out under a real-time thread (the POSIX region on Linux is locked the same way). If `mlock` fails, log one warning and continue. The driver `mlock`s its mapping after validating it, best effort (the coreaudiod helper may refuse; the failure is ignored and not logged).
 2. `mach_make_memory_entry_64(mach_task_self(), &size, addr, VM_PROT_READ | VM_PROT_WRITE, &entry, MACH_PORT_NULL)`.
 3. `bootstrap_check_in(bootstrap_port, "church.thebarn.etheraudio.engine.shm", &service_port)`. If the check-in fails (engine not started by launchd, e.g. run by hand), log a warning and keep running without driver IPC. Developers test the driver through `install-dev.sh`, which runs the engine under launchd.
 4. Serve loop on its own thread: `mach_msg` receive `ea_shm_request_t`; reply with `ea_shm_reply_t` to `msgh_remote_port` using `MACH_MSG_TYPE_MOVE_SEND_ONCE` for the reply header and `MACH_MSG_TYPE_COPY_SEND` for the entry descriptor. A request whose `proto_version` is not EA_SHM_VERSION (2) gets status 2 BAD_VERSION and MACH_PORT_NULL.
@@ -432,12 +432,12 @@ Threads:
 | --- | --- | --- |
 | tx | real-time (macOS: `thread_policy_set` TIME_CONSTRAINT, period 1 ms; Linux: SCHED_FIFO 70 if permitted, else normal) | wake each 1 ms on an absolute deadline; for every enabled send stream send all due packets |
 | rx | real-time | poll all subscribed sockets (1 ms timeout), write samples into the rec ring through each stream's channel map, zero future rec frames, clear released inputs, update counters |
-| ptp | normal | PTP follower/leader, publishes clock anchor ≥ every 100 ms |
-| sap | normal | announce + discovery |
-| api | normal | HTTP server (tiny_http), config changes, RCU reclaim, failed-stream retry, routing refresh (7.6) |
-| mach (macOS) | normal | shm IPC server |
-| heartbeat | normal | engine_heartbeat_ns every 50 ms, meters |
-| netwatch | normal | interface checks, restart on interface change |
+| ptp | normal (default QoS: its receive timestamps are software timestamps) | PTP follower/leader, publishes clock anchor ≥ every 100 ms |
+| sap | normal; macOS: utility QoS (efficiency cores) | announce + discovery |
+| api | normal; macOS: utility QoS | HTTP server (tiny_http), config changes, RCU reclaim, failed-stream retry, routing refresh (7.6) |
+| mach (macOS) | utility QoS | shm IPC server |
+| heartbeat | normal; macOS: utility QoS | engine_heartbeat_ns every 50 ms, meters |
+| netwatch | normal; macOS: utility QoS | interface checks, restart on interface change |
 
 Real-time rules (tx, rx): no allocation, no locks, no logging, no syscalls other than socket send/recv/poll and clock reads. Streams and channel maps are preallocated; config and routing changes publish a new immutable stream table through an atomic pointer swap (RCU style: old table freed by the api thread after a 100 ms grace period). Counters are atomics.
 
@@ -814,7 +814,7 @@ Status (`GET /api/v1/status`):
 
 ```json
 {
-  "version": "0.0.2", "hostname": "foh-mac", "device_name": "foh-mac", "node_id": "3f9c2a1b7d4e6f80",
+  "version": "0.0.2-alpha.1", "hostname": "foh-mac", "device_name": "foh-mac", "node_id": "3f9c2a1b7d4e6f80",
   "node_id_conflict": null,
   "interface": "en0", "ip": "192.168.1.20", "interface_error": null, "interface_wireless": false,
   "engine_state": 2, "sample_rate": 48000,
@@ -954,6 +954,8 @@ etheraudio send remove-channels ID CHANNELS
 etheraudio send rename ID NAME
 etheraudio send enable|disable ID
 etheraudio send compact ID [--yes]
+etheraudio send per-stream ID K [--yes]           # channels per network stream (1-8); later parts may need re-routing
+etheraudio send stream ID PART [--dest IP] [--port P] [--name TEXT | --auto-name]
 etheraudio send rm ID [--yes]
 etheraudio sources                                 # key, host, name, channels, state, clock
 etheraudio source add --sdp-file F [--label L]
@@ -966,6 +968,7 @@ etheraudio route INPUT SOURCE CHANNEL              # SOURCE = key, or a unique s
 etheraudio route map SOURCE[:FIRST] INPUT [--count N]
 etheraudio route map-host HOST INPUT               # all sources of a device, in order
 etheraudio route clear INPUT[-LAST]
+etheraudio route clear-source SOURCE               # every route from one source
 etheraudio route clear-all --yes
 etheraudio presets
 etheraudio preset save NAME [--replace]
@@ -1062,10 +1065,10 @@ New option `EA_WARNINGS_AS_ERRORS` (default OFF) adds `-Werror` to `EA_WARNINGS`
 ## 10. macOS app
 
 - `EtherAudio.app`, LSUIElement (menu bar only), Swift + AppKit + WebKit, macOS 15+. Info.plist `NSAppTransportSecurity` → `NSAllowsLocalNetworking = true`; `CFBundleIconFile` = `AppIcon` (12.9).
-- Polls `/api/v1/status` every 2 s; shows a warning symbol when the engine is unreachable. Decoding stays lenient (unknown and missing fields fall back to defaults; the new fields are decoded, `first_channel` is optional, a 0.0.1 status still decodes).
+- Polls `/api/v1/status` every 2 s while the menu or the routing window is open, otherwise every 10 s (enough for the icon), with the requests and decoding on a utility-QoS queue (efficiency cores); shows a warning symbol when the engine is unreachable. Decoding stays lenient (unknown and missing fields fall back to defaults; the new fields are decoded, `first_channel` is optional, a 0.0.1 status still decodes).
 - Status item image: `StatusIconTemplate.png` / `@2x` (template image, 12.9) from Resources when present, else the current SF Symbol. A lock badge is not drawn on the icon; the lock shows in the menu.
 - Menu, top to bottom:
-  - "EtherAudio 0.0.2" (disabled), status lines (engine, clock, driver), plus: `Device: 64 outputs, 64 inputs` (with "(restarting…)" while `restart_pending`), `Receive buffer: 5 ms (apps see 6.0 ms in, 6.0 ms out)`, `Routes: 22 receiving, 2 waiting for source` (only when there are routes; the `out_of_time`, `no_audio`, `waiting` and `error` counts only when nonzero, as "2 out of time", "1 no audio", "2 waiting for source", "1 error"), a line "Routing is locked" when `routing_locked`, a warning line when `node_id_conflict` is set ("Another Mac uses this Mac's EtherAudio identity. See Settings."), and a warning line when `driver.connected` and not `driver.in_sync` for 15 s: "Audio device has not picked up the change".
+  - "EtherAudio {version}" (disabled; "EtherAudio 0.0.2-alpha.1" on this branch), status lines (engine, clock, driver), plus: `Device: 64 outputs, 64 inputs` (with "(restarting…)" while `restart_pending`), `Receive buffer: 5 ms (apps see 6.0 ms in, 6.0 ms out)`, `Routes: 22 receiving, 2 waiting for source` (only when there are routes; the `out_of_time`, `no_audio`, `waiting` and `error` counts only when nonzero, as "2 out of time", "1 no audio", "2 waiting for source", "1 error"), a line "Routing is locked" when `routing_locked`, a warning line when `node_id_conflict` is set ("Another Mac uses this Mac's EtherAudio identity. See Settings."), and a warning line when `driver.connected` and not `driver.in_sync` for 15 s: "Audio device has not picked up the change".
   - "Open Routing…" (⌘R, opens the window at `#receive`), "Send from this Mac…" (opens `#send`).
   - "Lock Routing" (check mark when locked): toggles `PUT /api/v1/lock`. Unlocking needs no confirmation; locking none either.
   - "Presets" submenu: one item per preset (`GET /api/v1/presets`, fetched when the menu opens), then separator, "Save Current Routing as Preset…" (NSAlert with a text field; `POST /api/v1/presets`; on 409 asks "Replace preset Sunday?" and resends with `replace: true`). Choosing a preset runs a dry run and shows "Load preset Sunday? 12 routes change, 3 are removed, 2 sources are missing." [Load] [Cancel], then applies (423 shown as an alert).
@@ -1074,7 +1077,7 @@ New option `EA_WARNINGS_AS_ERRORS` (default OFF) adds `-Werror` to `EA_WARNINGS`
   - "Restart Core Audio…": NSAlert explaining "This restarts the macOS audio system. All apps lose audio for a few seconds. You will be asked for an administrator password.", then runs `/usr/bin/killall coreaudiod` through `NSAppleScript` with `do shell script "/usr/bin/killall coreaudiod" with administrator privileges`; errors (cancelled password prompt) are shown in an alert.
   - "Open in Browser", "Open Audio MIDI Setup", "View Log", open at login, "Quit EtherAudio" (unchanged).
 - API calls from the app send `Content-Type: application/json` and no `Origin`; errors from the engine (`error` field) are shown verbatim in an alert (423 included).
-- About panel (`NSApp.orderFrontStandardAboutPanel`) uses the app icon and shows "EtherAudio 0.0.2", "The Barn Church", "MPL-2.0".
+- About panel (`NSApp.orderFrontStandardAboutPanel`) uses the app icon and shows "EtherAudio {version}", "The Barn Church", "MPL-2.0".
 
 ## 11. Packaging
 
@@ -1125,8 +1128,8 @@ Layout (Dante Controller convention, so Dante users feel at home): **columns are
 
 ### 12.3 Send tab
 
-- One card per send: name (rename inline), an on/off switch ("Sending" / "Off"), summary "Outputs 1-32 · 32 channels · 4 network streams · about 39 Mbit/s", the streams table (name, the outputs it carries in words ("Outputs 1-2, 4-8; place 3 silent"), address:port, status: Sending / Error / Warning text), and buttons "Edit channels", "Advanced", "Delete" (confirm: "Delete Stage Mix? Receivers lose these 32 channels." plus "3 routes on this Mac use it and are removed." when the send has local routes). Above the cards: "Total sent from this Mac: about 49 Mbit/s".
-- "New send" dialog: Name (default: `device_name` for the first send, else "Send N" with the smallest N not used as a name); channel picker: the Mac's outputs as a grid of toggle buttons (number, name, live meter; click toggles, Shift+click selects a range, keyboard: arrows and Space), a text field accepting "1-32, 40" kept in sync with the grid, quick buttons "1-8", "1-16", "1-32", "1-64", "All", "None"; preview: "Sent as 4 network streams: Stage Mix 1-8, Stage Mix 9-16, Stage Mix 17-24, Stage Mix 25-32 (about 39 Mbit/s)" and the note "Dante and AES67 devices receive at most 8 channels per stream, so EtherAudio splits sends automatically." Create. A 409 with `confirm` shows the API message in a dialog [Send anyway] [Cancel] and resends with `confirm: true`.
+- One card per send: name (rename inline), an on/off switch ("Sending" / "Off"), summary "Outputs 1-32 · 32 channels · 4 network streams · about 38.6 Mbit/s", the streams table (name, the outputs it carries in words ("Outputs 1-2, 4-8; place 3 silent"), address:port, status: Sending / Error / Warning text), and buttons "Edit channels", "Advanced", "Delete" (confirm: "Delete Stage Mix? Receivers lose these 32 channels." plus "3 routes on this Mac use it and are removed." when the send has local routes). Above the cards: "Total sent from this Mac: about 48.2 Mbit/s".
+- "New send" dialog: Name (default: `device_name` for the first send, else "Send N" with the smallest N not used as a name); channel picker: the Mac's outputs as a grid of toggle buttons (number, name, live meter; click toggles, Shift+click selects a range, keyboard: arrows and Space), a text field accepting "1-32, 40" kept in sync with the grid, quick buttons "1-8", "1-16", "1-32", "1-64", "All", "None"; preview: "Sent as 4 network streams: Stage Mix 1-8, Stage Mix 9-16, Stage Mix 17-24, Stage Mix 25-32 (about 38.6 Mbit/s)" and the note "Dante and AES67 devices receive at most 8 channels per stream, so EtherAudio splits sends automatically." Create. A 409 with `confirm` shows the API message in a dialog [Send anyway] [Cancel] and resends with `confirm: true`.
 - "Edit channels": the same picker with the current selection. Added outputs always go at the end ("New channels are added at the end, so everything already being received stays where it is"). Removed outputs become silent places ("so the other channels do not move"). The preview lists every place whose content changes ("Place 3 (Stage Mix 1-8 channel 3): Output 3 becomes silent", "Place 33 (new stream Stage Mix 33-40): Output 40"). Empty places are listed under "Empty places" with a "Fill…" button each, which asks "Put Output N in empty place 5? Devices receiving Stage Mix 1-8 channel 5 will hear it." and sends `place`.
 - "Advanced": channels per stream (1-8, warns that receivers of later streams may need re-routing), "Tidy up" (compact, same warning), per-stream name, address and port.
 - Output names can be edited in the picker (pencil per output) and appear on receivers as channel labels.

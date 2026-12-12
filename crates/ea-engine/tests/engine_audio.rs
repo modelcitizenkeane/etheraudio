@@ -300,11 +300,28 @@ fn stale_subscription_rejects_foreign_and_malformed_packets() {
     let port = common::free_udp_port();
     let mut cfg = base_config("auto");
     cfg["channels"] = json!({ "outputs": 8, "inputs": 8 });
+    // The remembered sender is 127.0.0.9 so that a second loopback address
+    // (127.0.0.1) can play the foreign sender. Linux routes all of
+    // 127.0.0.0/8 to lo; macOS lo0 only has 127.0.0.1 unless an alias was
+    // added (`sudo ifconfig lo0 alias 127.0.0.9`). Without it the sender is
+    // 127.0.0.1 (its own ephemeral port) and the foreign-address part is
+    // skipped; rx.rs unit tests cover the origin filter on every platform.
+    let sender_ip = match UdpSocket::bind("127.0.0.9:0") {
+        Ok(_) => "127.0.0.9",
+        Err(err) => {
+            eprintln!(
+                "note: cannot bind 127.0.0.9 ({err}); skipping the foreign-address part of \
+                 this test (macOS: sudo ifconfig lo0 alias 127.0.0.9 to run it)"
+            );
+            "127.0.0.1"
+        }
+    };
+    let foreign_check = sender_ip != "127.0.0.1";
     let e = EngineProc::start("stale", cfg, &["--no-ptp"]);
     // An 8-channel source remembered from an SDP, not announced (stale):
-    // origin 127.0.0.9, unicast to us.
+    // origin `sender_ip`, unicast to us.
     let sdp = format!(
-        "v=0\r\no=- 4242 1 IN IP4 127.0.0.9\r\ns=Desk\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n\
+        "v=0\r\no=- 4242 1 IN IP4 {sender_ip}\r\ns=Desk\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n\
          m=audio {port} RTP/AVP 98\r\na=rtpmap:98 L24/48000/8\r\na=ptime:1\r\na=framecount:48\r\n"
     );
     let (code, s) = e.request(
@@ -335,14 +352,16 @@ fn stale_subscription_rejects_foreign_and_malformed_packets() {
             .media_at_u64(hostclock::host_ns()) as u32
     };
     // A 2-channel sender from another address (127.0.0.1): foreign.
-    let other = UdpSocket::bind("127.0.0.1:0").unwrap();
-    for i in 0..20u16 {
-        let p = packet(i, now_ts().wrapping_sub(48), 7, 2, 48);
-        other.send_to(&p, ("127.0.0.1", port)).unwrap();
-        std::thread::sleep(Duration::from_millis(1));
+    if foreign_check {
+        let other = UdpSocket::bind("127.0.0.1:0").unwrap();
+        for i in 0..20u16 {
+            let p = packet(i, now_ts().wrapping_sub(48), 7, 2, 48);
+            other.send_to(&p, ("127.0.0.1", port)).unwrap();
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
     // From the right address but 2-channel packets: malformed.
-    let right = UdpSocket::bind("127.0.0.9:0").unwrap();
+    let right = UdpSocket::bind((sender_ip, 0)).unwrap();
     for i in 0..20u16 {
         let p = packet(i, now_ts().wrapping_sub(48), 8, 2, 48);
         right.send_to(&p, ("127.0.0.1", port)).unwrap();
@@ -351,7 +370,7 @@ fn stale_subscription_rejects_foreign_and_malformed_packets() {
     std::thread::sleep(Duration::from_millis(100));
     let st = e.get("status");
     let r = &st["rx"][0];
-    assert_eq!(r["foreign"], 20, "{r}");
+    assert_eq!(r["foreign"], if foreign_check { 20 } else { 0 }, "{r}");
     assert_eq!(r["malformed"], 20, "{r}");
     assert_eq!(r["written"], 0, "{r}");
     let ring = shm.rec_ring();

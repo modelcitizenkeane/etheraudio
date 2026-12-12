@@ -351,6 +351,8 @@ pub fn spawn_shm_server(
     std::thread::Builder::new()
         .name("ea-mach-shm".into())
         .spawn(move || {
+            // Not real-time: let macOS run it on the efficiency cores.
+            crate::hostclock::lower_current_thread_to_utility_qos();
             log::info!("mach shm server: serving {service}");
             serve(port, &shm);
             log::warn!("mach shm server: {service} stopped");

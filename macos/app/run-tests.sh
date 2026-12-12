@@ -13,7 +13,8 @@
 #   - no em dash (U+2014) in the app's sources, Info.plist and README;
 #   - the menu bar template images are black with alpha only, and the brand
 #     kit's AppIcon.appiconset has all 10 sizes with alpha
-#     (Tests/test_icons.py; skipped when Python 3 with Pillow is missing).
+#     (Tests/test_icons.py; skipped with a message when Python 3 with Pillow
+#     is missing: see docs/BUILDING-macOS.md, Prerequisites, for the venv).
 #
 # The Swift tests also decode JSON captured from a real engine
 # (Tests/fixtures/engine-*.json, refreshed with Tests/capture-fixtures.sh).
@@ -61,5 +62,6 @@ echo "==> Checking icons"
 if command -v python3 >/dev/null 2>&1 && python3 -c 'import PIL' >/dev/null 2>&1; then
     python3 "$APP_DIR/Tests/test_icons.py"
 else
-    echo "skipped: Python 3 with Pillow not available"
+    echo "skipped: Pillow not found, see docs/BUILDING-macOS.md (Prerequisites: a venv with"
+    echo "  Pillow, then run with PATH=\"\$HOME/.venvs/etheraudio-tools/bin:\$PATH\")"
 fi

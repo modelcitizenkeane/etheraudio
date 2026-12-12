@@ -19,7 +19,14 @@ import json
 import os
 import sys
 
-from PIL import Image
+try:
+    from PIL import Image
+except ImportError:
+    print("skipped: Pillow not found, see docs/BUILDING-macOS.md (Prerequisites: "
+          "python3 -m venv ~/.venvs/etheraudio-tools && "
+          "~/.venvs/etheraudio-tools/bin/pip install Pillow, then run with "
+          "PATH=\"$HOME/.venvs/etheraudio-tools/bin:$PATH\")")
+    sys.exit(0)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 APP_DIR = os.path.dirname(HERE)

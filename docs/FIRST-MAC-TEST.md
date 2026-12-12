@@ -47,6 +47,24 @@ the upgrade). Keep a Terminal open in the `etheraudio` folder.
   cd ~/etheraudio && git fetch && git checkout v0.0.2 && git pull
   ```
 
+- [ ] Test tools, once per Mac (docs/BUILDING-macOS.md, Prerequisites,
+      item 5). shellcheck for the packaging tests, and Pillow for the icon
+      checks in a venv (Homebrew's Python refuses a plain `pip install`, and
+      `brew install pillow` targets a different Python version):
+
+  ```bash
+  brew install shellcheck
+  ```
+
+  ```bash
+  python3 -m venv ~/.venvs/etheraudio-tools && ~/.venvs/etheraudio-tools/bin/pip install Pillow
+  ```
+
+  Pass: both finish without errors. Use
+  `PATH="$HOME/.venvs/etheraudio-tools/bin:$PATH"` in front of the app and
+  packaging tests below. If you see `skipped: Pillow not found` there, the
+  venv is not on the `PATH`.
+
 - [ ] Before the upgrade, keep a copy of the 0.0.1 state (for A2):
 
   ```bash
@@ -91,10 +109,12 @@ the upgrade). Keep a Terminal open in the `etheraudio` folder.
 - [ ] App and packaging tests:
 
   ```bash
-  macos/app/run-tests.sh && macos/packaging/tests/run-all.sh
+  export PATH="$HOME/.venvs/etheraudio-tools/bin:$PATH"; macos/app/run-tests.sh && macos/packaging/tests/run-all.sh
   ```
 
-  Pass: `0 failures` and `packaging tests: all passed`.
+  Pass: `0 failures`, the icon checks run (no `skipped: Pillow not found`
+  line), shellcheck runs (no `skipped: shellcheck not installed` line) and
+  `packaging tests: all passed`.
 
 ### A2. Upgrade install over 0.0.1 (spec item 2)
 
@@ -392,6 +412,20 @@ service.
   `etheraudio sends`), `etheraudio device channels 64 64 --prune --yes`,
   then put the A2 loop back (`etheraudio route map "<send name>" 9 --count 8`,
   with the name of this Mac's default send from `etheraudio sends`).
+- [ ] Memory lock and efficiency cores (new in 0.0.2-alpha.1). The engine
+      locks the shared audio region in RAM and runs its non-audio threads at
+      the utility QoS class:
+
+  ```bash
+  grep -E "locked in RAM|could not lock" /Library/Logs/EtherAudio/etheraudiod.log | tail -n 3
+  ```
+
+  Pass: a line `shared audio region locked in RAM (8392704 bytes)` at
+  64 x 64 (the size follows the device size: 33554432 bytes at
+  256 x 256). If it says `could not lock`, record the message. Then record
+  the engine's resident memory (`top` below, column `mem`) and compare it
+  with 0.0.1's 12 MB: it should be about 8 MB higher at 64 x 64, because
+  the whole region is now resident.
 - [ ] Default load: 64 x 64, the default send, and 8 routes (the A2 loop).
       With music playing:
 

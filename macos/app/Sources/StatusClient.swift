@@ -3,12 +3,15 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // Polls the engine's local HTTP API (`GET /api/v1/status`, SPEC section 7)
-// every two seconds and reports the result on the main thread.
+// and reports the result on the main thread: every two seconds while the
+// menu or the routing window is open (`setActive(true)`), otherwise one slow
+// check every ten seconds that keeps the menu bar icon current.
 //
-// Threading: `start()`, `stop()` and `refreshNow()` must be called on the main
-// thread. Network IO and JSON decoding happen on URLSession's background
-// delegate queue; only the finished, immutable result hops to the main queue,
-// so the menu never blocks on the network.
+// Threading: `start()`, `stop()`, `setActive(_:)` and `refreshNow()` must be
+// called on the main thread. Network IO and JSON decoding happen on a
+// utility-QoS serial queue (URLSession's delegate queue), so macOS can run
+// them on the efficiency cores; only the finished, immutable result hops to
+// the main queue, so the menu never blocks on the network.
 
 import Foundation
 
@@ -27,7 +30,7 @@ enum EngineConnection: Equatable {
     case offline(reason: String, since: Date)
 }
 
-/// Polls `/api/v1/status` on a fixed interval.
+/// Polls `/api/v1/status`: fast while active, slowly in the background.
 ///
 /// `@unchecked Sendable`: the background closures only call the pure static
 /// `interpret` function and then hop to the main queue; every mutable
@@ -36,12 +39,35 @@ final class StatusClient: @unchecked Sendable {
     /// Base URL of the engine API and web UI (SPEC section 2/7).
     static let defaultBaseURL = URL(string: "http://127.0.0.1:47800/")!
 
-    /// Default poll interval, seconds (SPEC section 10).
+    /// Poll interval while the menu or the routing window is open, seconds
+    /// (SPEC section 10).
     static let defaultInterval: TimeInterval = 2.0
+
+    /// Poll interval while nothing is open: only the menu bar icon needs
+    /// the state, seconds.
+    static let defaultBackgroundInterval: TimeInterval = 10.0
 
     let baseURL: URL
     let statusURL: URL
+    /// Interval while active (menu or routing window open).
     let interval: TimeInterval
+    /// Interval while inactive (the slow background check for the icon).
+    let backgroundInterval: TimeInterval
+
+    /// True while the menu or the routing window is open. Main thread only.
+    private(set) var isActive = false
+
+    /// The interval polling uses now.
+    var currentInterval: TimeInterval {
+        StatusClient.pollInterval(active: isActive, interval: interval,
+                                  backgroundInterval: backgroundInterval)
+    }
+
+    /// Pure: the poll interval for a given activity state.
+    static func pollInterval(active: Bool, interval: TimeInterval,
+                             backgroundInterval: TimeInterval) -> TimeInterval {
+        active ? interval : max(interval, backgroundInterval)
+    }
 
     /// Called on the main thread after every poll with the new state.
     var onUpdate: ((EngineConnection) -> Void)?
@@ -57,10 +83,12 @@ final class StatusClient: @unchecked Sendable {
     private var inFlight: URLSessionDataTask?
 
     init(baseURL: URL = StatusClient.defaultBaseURL,
-         interval: TimeInterval = StatusClient.defaultInterval) {
+         interval: TimeInterval = StatusClient.defaultInterval,
+         backgroundInterval: TimeInterval = StatusClient.defaultBackgroundInterval) {
         self.baseURL = baseURL
         self.statusURL = baseURL.appendingPathComponent("api/v1/status")
         self.interval = interval
+        self.backgroundInterval = backgroundInterval
 
         let config = URLSessionConfiguration.ephemeral
         // Shorter than the poll interval so a stuck request never delays the
@@ -73,7 +101,12 @@ final class StatusClient: @unchecked Sendable {
         config.httpMaximumConnectionsPerHost = 1
         // waitsForConnectivity defaults to false: fail fast when the engine
         // is down instead of waiting for "connectivity".
-        session = URLSession(configuration: config)
+        // Completion handlers (decoding) run on a serial utility-QoS queue.
+        let queue = OperationQueue()
+        queue.name = "church.thebarn.etheraudio.status"
+        queue.maxConcurrentOperationCount = 1
+        queue.qualityOfService = .utility
+        session = URLSession(configuration: config, delegate: nil, delegateQueue: queue)
     }
 
     deinit {
@@ -81,17 +114,11 @@ final class StatusClient: @unchecked Sendable {
         session.invalidateAndCancel()
     }
 
-    /// Starts polling: one request immediately, then every `interval` seconds.
-    /// The timer runs in the common run loop modes so it keeps firing while
-    /// the status menu is open (menu tracking uses its own run loop mode).
+    /// Starts polling: one request immediately, then every
+    /// `currentInterval` seconds.
     func start() {
         guard timer == nil else { return }
-        let t = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
-            self?.poll()
-        }
-        t.tolerance = interval * 0.1
-        RunLoop.main.add(t, forMode: .common)
-        timer = t
+        scheduleTimer()
         poll()
     }
 
@@ -103,6 +130,21 @@ final class StatusClient: @unchecked Sendable {
         inFlight = nil
     }
 
+    /// Switches between the fast rate (menu or routing window open) and
+    /// the slow background check. Becoming active polls at once. Before
+    /// `start()` (and after `stop()`) only the state is recorded.
+    func setActive(_ active: Bool) {
+        guard active != isActive else { return }
+        isActive = active
+        guard timer != nil else { return }
+        timer?.invalidate()
+        timer = nil
+        scheduleTimer()
+        if active {
+            poll()
+        }
+    }
+
     /// Polls right away (e.g. when the menu opens), unless a request is
     /// already outstanding.
     func refreshNow() {
@@ -111,6 +153,19 @@ final class StatusClient: @unchecked Sendable {
 
     // MARK: - Private
 
+    /// The timer runs in the common run loop modes so it keeps firing while
+    /// the status menu is open (menu tracking uses its own run loop mode).
+    /// Its tolerance lets macOS coalesce the wake-ups.
+    private func scheduleTimer() {
+        let every = currentInterval
+        let t = Timer(timeInterval: every, repeats: true) { [weak self] _ in
+            self?.poll()
+        }
+        t.tolerance = every * (isActive ? 0.1 : 0.2)
+        RunLoop.main.add(t, forMode: .common)
+        timer = t
+    }
+
     private func poll() {
         guard inFlight == nil else { return }
 
@@ -118,8 +173,8 @@ final class StatusClient: @unchecked Sendable {
         request.httpMethod = "GET"
         request.setValue("application/json", forHTTPHeaderField: "Accept")
 
-        // The completion handler runs on URLSession's own background queue:
-        // decode there, then publish on main.
+        // The completion handler runs on the utility delegate queue: decode
+        // there, then publish on main.
         let task = session.dataTask(with: request) { [weak self] data, response, error in
             let result = StatusClient.interpret(data: data, response: response, error: error)
             guard let client = self else { return }

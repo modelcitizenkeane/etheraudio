@@ -66,6 +66,35 @@ What changed for builders in 0.0.2:
    both Apple targets:
    `rustup target add aarch64-apple-darwin x86_64-apple-darwin`.
 
+5. **Test tools** (only for the tests, not for building):
+
+   - `shellcheck`, used by `macos/packaging/tests/run-all.sh`:
+
+     ```sh
+     brew install shellcheck
+     ```
+
+   - **Pillow** for the icon checks (`macos/app/Tests/test_icons.py`, run by
+     `macos/app/run-tests.sh`). Homebrew's Python refuses `pip install`
+     outside a virtual environment (PEP 668), and `brew install pillow`
+     installs it for a different Python version than `python3`, so put it
+     in a venv once:
+
+     ```sh
+     python3 -m venv ~/.venvs/etheraudio-tools && ~/.venvs/etheraudio-tools/bin/pip install Pillow
+     ```
+
+     Then run the tests with that venv first on the `PATH`:
+
+     ```sh
+     PATH="$HOME/.venvs/etheraudio-tools/bin:$PATH" macos/app/run-tests.sh
+     PATH="$HOME/.venvs/etheraudio-tools/bin:$PATH" macos/packaging/tests/run-all.sh
+     ```
+
+     Without Pillow the icon checks print
+     `skipped: Pillow not found, see docs/BUILDING-macOS.md` and the other
+     tests still run.
+
 ## 2. Build the driver
 
 From the repository root:
@@ -160,8 +189,11 @@ Linux before every hand-over):
 
 ```sh
 macos/packaging/tests/run-all.sh       # bash -n, shellcheck (if installed), version, icon and script tests
-macos/app/run-tests.sh                 # Swift unit tests, needs swiftc
+macos/app/run-tests.sh                 # Swift unit tests, needs swiftc; icon checks need Pillow
 ```
+
+On a Mac, prefix both with `PATH="$HOME/.venvs/etheraudio-tools/bin:$PATH"`
+so the icon checks find Pillow (Prerequisites, item 5).
 
 `macos/app/Tests/capture-fixtures.sh` refreshes the JSON the Swift tests
 decode from a real engine (`cargo build -p ea-engine` first).

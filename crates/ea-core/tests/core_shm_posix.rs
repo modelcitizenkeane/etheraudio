@@ -72,8 +72,15 @@ fn recreate_replaces_stale_region() {
     let client = PosixShm::open(&name).unwrap();
     assert_eq!(client.header().engine_instance.load(Ordering::Relaxed), 2);
     // The new region has its own (smaller) geometry; the client maps it whole.
+    // macOS rounds POSIX shm objects up to 16 KiB pages, so the object can
+    // be larger than the region; the view is still exactly the region.
     assert_eq!(client.geometry(), (8, 4));
-    assert_eq!(client.len(), total_size(8, 4));
+    assert_eq!(
+        client.header().total_size.load(Ordering::Relaxed),
+        total_size(8, 4) as u64
+    );
+    assert!(client.len() >= total_size(8, 4));
+    assert_eq!(client.len(), total_size(8, 4), "view uses total_size");
     assert_eq!(client.rec_ring().read_sample(0, 0), 0.0);
     // The old mapping still works but is detached from the name.
     assert_eq!(first.rec_ring().read_sample(0, 0), 0.5);

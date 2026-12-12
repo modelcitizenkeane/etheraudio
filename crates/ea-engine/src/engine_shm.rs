@@ -12,6 +12,7 @@
 //!   server thread. If the check-in fails (engine not started by launchd)
 //!   the engine keeps running without driver IPC.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "macos")]
 use std::sync::Arc;
 
@@ -35,6 +36,36 @@ pub struct EngineShm {
     backing: Backing,
     engine_instance: u64,
     description: String,
+    /// Whether [`lock_in_ram`] succeeded (the region is unlocked on drop).
+    locked: bool,
+}
+
+/// Set after the first "could not lock" warning, so it is logged once.
+static LOCK_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// Locks `len` bytes at `ptr` in RAM (`mlock`), so heavy memory pressure
+/// (video apps on a 16 GB Mac) cannot page the audio region out and make a
+/// real-time thread (ours or the driver's IO callback) take a page fault.
+/// Locks exactly the region (8 MiB at 64 x 64, 32 MiB at 256 x 256).
+/// Called once at creation, never on a real-time path. On failure (for
+/// example `RLIMIT_MEMLOCK` on Linux) logs one warning per process and
+/// returns false; the region still works.
+fn lock_in_ram(ptr: *mut u8, len: usize) -> bool {
+    // SAFETY: `ptr..ptr+len` is a live mapping owned by the caller; mlock
+    // only changes residency, never contents.
+    let rc = unsafe { libc::mlock(ptr.cast_const().cast(), len) };
+    if rc == 0 {
+        log::info!("shared audio region locked in RAM ({len} bytes)");
+        return true;
+    }
+    let err = std::io::Error::last_os_error();
+    if !LOCK_WARNED.swap(true, Ordering::Relaxed) {
+        log::warn!(
+            "could not lock the shared audio region in RAM ({len} bytes): {err}; \
+             continuing (it can be paged out under heavy memory pressure)"
+        );
+    }
+    false
 }
 
 impl EngineShm {
@@ -57,10 +88,12 @@ impl EngineShm {
         let name = posix_name.unwrap_or(ea_core::shm::EA_SHM_DEFAULT_NAME);
         let shm = PosixShm::create(name, instance, p, r, rec_latency, play_latency)
             .map_err(|e| format!("creating POSIX shared memory {name}: {e}"))?;
+        let locked = lock_in_ram(shm.as_ptr(), ea_core::shm::total_size(p, r));
         Ok(EngineShm {
             backing: Backing::Posix(shm),
             engine_instance: instance,
             description: format!("POSIX shm {name}"),
+            locked,
         })
     }
 
@@ -81,6 +114,9 @@ impl EngineShm {
         let mut view = unsafe { ShmView::from_raw(shm.as_ptr(), shm.len()) }
             .map_err(|e| format!("mapping shared memory: {e}"))?;
         view.init_header(instance, p, r, rec_latency, play_latency);
+        // Exactly the region (`size`), right after creation, before the
+        // driver can map it.
+        let locked = lock_in_ram(shm.as_ptr(), size);
         let shm = Arc::new(shm);
         let server = match spawn_shm_server(Arc::clone(&shm), EA_MACH_SERVICE) {
             Ok(h) => Some(h),
@@ -100,6 +136,7 @@ impl EngineShm {
             },
             engine_instance: instance,
             description: format!("Mach shm ({EA_MACH_SERVICE})"),
+            locked,
         })
     }
 
@@ -128,6 +165,11 @@ impl EngineShm {
         &self.description
     }
 
+    /// Whether the region is locked in RAM (see [`lock_in_ram`]).
+    pub fn locked_in_ram(&self) -> bool {
+        self.locked
+    }
+
     /// Removes the POSIX name at clean shutdown (mappings stay valid).
     pub fn unlink(&self) {
         match &self.backing {
@@ -139,6 +181,18 @@ impl EngineShm {
             }
             #[cfg(target_os = "macos")]
             Backing::Mach { .. } => {}
+        }
+    }
+}
+
+impl Drop for EngineShm {
+    fn drop(&mut self) {
+        if self.locked {
+            let v = self.view();
+            let len = ea_core::shm::total_size(v.geometry().0, v.geometry().1);
+            // SAFETY: the mapping is still alive (the backing drops after
+            // this); munlock only changes residency.
+            unsafe { libc::munlock(v.as_ptr().cast_const().cast(), len) };
         }
     }
 }
@@ -168,5 +222,45 @@ mod tests {
         assert_eq!(h.driver_state.load(Ordering::Acquire), 1);
         shm.unlink();
         assert!(PosixShm::open(&name).is_err());
+    }
+
+    /// The region is locked in RAM when the process may lock that much
+    /// (root, or `RLIMIT_MEMLOCK` large enough); otherwise creation still
+    /// succeeds without the lock.
+    #[test]
+    fn region_is_locked_in_ram_when_allowed() {
+        let name = format!("/ea-ut-lk-{}", std::process::id());
+        let size = ea_core::shm::total_size(8, 4);
+        let mut lim = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: valid out pointer.
+        assert_eq!(
+            unsafe { libc::getrlimit(libc::RLIMIT_MEMLOCK, &mut lim) },
+            0
+        );
+        // SAFETY: trivial libc call.
+        let root = unsafe { libc::geteuid() } == 0;
+        let allowed =
+            root || lim.rlim_cur == libc::RLIM_INFINITY || lim.rlim_cur as u128 >= 4 * size as u128;
+        let shm = EngineShm::create(Some(&name), 8, 4, 240, 240).unwrap();
+        if allowed {
+            assert!(shm.locked_in_ram(), "mlock should succeed here");
+        }
+        #[cfg(target_os = "linux")]
+        if shm.locked_in_ram() {
+            // VmLck covers at least our region (other tests can only add).
+            let status = std::fs::read_to_string("/proc/self/status").unwrap();
+            let kb: usize = status
+                .lines()
+                .find_map(|l| l.strip_prefix("VmLck:"))
+                .and_then(|v| v.trim().trim_end_matches("kB").trim().parse().ok())
+                .unwrap();
+            assert!(kb * 1024 >= size, "VmLck {kb} kB < {size} bytes");
+        }
+        // Still a working region either way.
+        assert_eq!(shm.view().geometry(), (8, 4));
+        shm.unlink();
     }
 }

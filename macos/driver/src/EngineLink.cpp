@@ -10,6 +10,7 @@
 #include <mach/mach_vm.h>
 #include <pthread.h>
 #include <servers/bootstrap.h>
+#include <sys/mman.h>
 
 #include <chrono>
 #include <cstring>
@@ -254,6 +255,8 @@ void EngineLink::Unmap(const Mapping* m)
     if (!m) {
         return;
     }
+    // Undo the best-effort mlock from Connect (harmless if it never took).
+    (void)munlock(m->base, (size_t)m->size);
     mach_vm_deallocate(mach_task_self(), (mach_vm_address_t)(uintptr_t)m->base, m->size);
     delete m;
 }
@@ -401,6 +404,13 @@ EngineLink::ConnectResult EngineLink::Connect(Mapping** out)
         mach_vm_deallocate(task, addr, size);
         return ConnectResult::BadHeader;
     }
+
+    // 8. Keep the region resident (best effort): heavy memory pressure from
+    //    video apps must not page it out and fault inside an IO callback.
+    //    The coreaudiod helper's sandbox or RLIMIT_MEMLOCK may refuse; the
+    //    failure is ignored (the region still works, it can just be paged).
+    //    int mlock(const void* addr, size_t len);  (sys/mman.h)
+    (void)mlock(reinterpret_cast<const void*>((uintptr_t)addr), (size_t)size);
 
     *out = new Mapping(described);
     return ConnectResult::Ok;

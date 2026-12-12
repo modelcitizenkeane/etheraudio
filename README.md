@@ -9,7 +9,7 @@
 | Channel | Where | Version | State |
 | --- | --- | --- | --- |
 | Latest tested release | `main` branch, tag `v0.0.1-alpha.1` | 0.0.1-alpha.1 | **Alpha.** Builds, installs and passes audio on a Mac mini (Apple silicon, macOS 27.0.1). Not yet used in a service. |
-| Development | `v0.0.2` branch | 0.0.2 development alpha | **Do not install on a service machine.** Channel-level routing, selectable channel counts, latency reporting, brand applied. Work in progress. |
+| Development | `v0.0.2` branch | 0.0.2-alpha.1 (development alpha) | **Ready for Mac testing** (`docs/FIRST-MAC-TEST.md`, Part A). **Do not install on a service machine.** Channel-level routing (Dante Controller style matrix, sends of any size packed into 8-channel streams), selectable channel counts, latency reporting, brand applied. Passes every test on Linux; not yet run on a Mac. See `CHANGELOG.md`. |
 
 Rules for this repository:
 

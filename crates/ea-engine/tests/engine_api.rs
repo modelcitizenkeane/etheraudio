@@ -1141,11 +1141,19 @@ fn invalid_config_file_is_moved_aside_and_args_checked() {
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
+    // A non-127.0.0.1 API address is refused as a usage error (exit 2)
+    // before anything binds, so this works on macOS, whose lo0 has no
+    // 127.0.0.2.
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_etheraudiod"))
         .args(["--api-bind", "127.0.0.2:47815"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("must be 127.0.0.1:PORT"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_etheraudiod"))
         .arg("--version")
         .output()

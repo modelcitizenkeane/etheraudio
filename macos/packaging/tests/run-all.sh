@@ -46,7 +46,7 @@ if command -v shellcheck >/dev/null 2>&1; then
         failed=1
     fi
 else
-    echo "skipped: shellcheck not installed"
+    echo "skipped: shellcheck not installed (brew install shellcheck, see docs/BUILDING-macOS.md)"
 fi
 
 for t in "$HERE"/test-*.sh; do

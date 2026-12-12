@@ -256,6 +256,24 @@ test("status URL is built from base URL") {
     checkEqual(client.current, .connecting)
 }
 
+test("status polling is fast only while the menu or routing window is open") {
+    let client = StatusClient()
+    checkEqual(client.backgroundInterval, 10.0)
+    checkEqual(client.isActive, false)
+    checkEqual(client.currentInterval, 10.0)
+    // Not started: only the state changes, no request is made.
+    client.setActive(true)
+    checkEqual(client.isActive, true)
+    checkEqual(client.currentInterval, 2.0)
+    client.setActive(false)
+    checkEqual(client.currentInterval, 10.0)
+    checkEqual(client.current, .connecting)
+    checkEqual(StatusClient.pollInterval(active: true, interval: 2, backgroundInterval: 10), 2.0)
+    checkEqual(StatusClient.pollInterval(active: false, interval: 2, backgroundInterval: 10), 10.0)
+    // A background interval shorter than the active one never speeds up.
+    checkEqual(StatusClient.pollInterval(active: false, interval: 2, backgroundInterval: 1), 2.0)
+}
+
 // MARK: - Presentation
 
 test("present online, locked follower") {

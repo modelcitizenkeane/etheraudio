@@ -7,7 +7,7 @@
 //
 // Menu layout:
 //   EtherAudio 0.0.2-alpha.1              (disabled header)
-//   Engine: running · v0.0.2 · …          (disabled status lines, updated live:
+//   Engine: running · v0.0.2-alpha.1 · …  (disabled status lines, updated live:
 //   Clock: …                               engine, clock, driver, network,
 //   Driver: …                              device size, receive buffer,
 //   Device: 64 outputs, 64 inputs          sending, routes, lock, warnings)
@@ -45,7 +45,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// App version from Info.plist (CFBundleShortVersionString), e.g.
     /// "0.0.2-alpha.1".
     static var appVersion: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.2"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.2-alpha.1"
     }
 
     private let client = StatusClient()
@@ -67,6 +67,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var connection: EngineConnection = .connecting
     /// Tracks how long the audio device has been out of step (SPEC 10).
     private var syncWatch = DeviceSyncWatch()
+    /// The status menu is open (between menuWillOpen and menuDidClose).
+    private var menuIsOpen = false
+    /// The routing window is open.
+    private var routingWindowIsOpen = false
 
     // Control menus (SPEC 10).
     private var lockItem: NSMenuItem?
@@ -323,13 +327,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func menuWillOpen(_ menu: NSMenu) {
         guard menu === self.menu else { return }
-        // Fresh data while the user looks at the menu; the result arrives
-        // asynchronously and updates the open menu.
+        // Fresh data while the user looks at the menu (fast polling until
+        // it closes); the result arrives asynchronously and updates the
+        // open menu.
+        menuIsOpen = true
+        updatePollingRate()
         client.refreshNow()
         // The user may have changed it in System Settings meanwhile.
         if let item = loginItemMenuItem {
             LoginItemController.update(item)
         }
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        guard menu === self.menu else { return }
+        menuIsOpen = false
+        updatePollingRate()
+    }
+
+    /// Polls every 2 s only while the menu or the routing window is open;
+    /// otherwise one check every 10 s keeps the menu bar icon current.
+    private func updatePollingRate() {
+        client.setActive(menuIsOpen || routingWindowIsOpen)
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) {
@@ -395,7 +414,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private func showRouting(_ tab: MenuModel.Tab) {
         if routingWindow == nil {
-            routingWindow = RoutingWindowController(homeURL: client.baseURL)
+            let controller = RoutingWindowController(homeURL: client.baseURL)
+            controller.onVisibilityChange = { [weak self] isOpen in
+                guard let self = self else { return }
+                self.routingWindowIsOpen = isOpen
+                self.updatePollingRate()
+            }
+            routingWindow = controller
         }
         routingWindow?.present(tab: tab)
     }

@@ -24,6 +24,9 @@ final class RoutingWindowController: NSWindowController, NSWindowDelegate, WKNav
     private var hasLoadedHome = false
     /// The tab the window was last asked to show.
     private var currentTab: MenuModel.Tab = .receive
+    /// Called on the main thread with true when the window is shown and
+    /// false when it closes (the app polls fast only while it is open).
+    var onVisibilityChange: ((Bool) -> Void)?
 
     init(homeURL: URL) {
         self.homeURL = homeURL
@@ -79,6 +82,7 @@ final class RoutingWindowController: NSWindowController, NSWindowDelegate, WKNav
         showWindow(nil)
         window?.makeKeyAndOrderFront(nil)
         NSApp.activate()
+        onVisibilityChange?(true)
     }
 
     /// Menu / keyboard action (Cmd-R): reload the web UI.
@@ -104,6 +108,7 @@ final class RoutingWindowController: NSWindowController, NSWindowDelegate, WKNav
         // the window is closed; it is reloaded on the next present().
         webView.loadHTMLString("<!DOCTYPE html><html><body></body></html>", baseURL: nil)
         hasLoadedHome = false
+        onVisibilityChange?(false)
     }
 
     // MARK: - WKNavigationDelegate
