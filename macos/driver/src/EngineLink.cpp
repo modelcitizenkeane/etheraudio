@@ -19,7 +19,7 @@ namespace etheraudio {
 namespace {
 
 /// Upper bound accepted for the region size in a reply (sanity check against
-/// a malicious or broken peer; the real region is ~8 MB).
+/// a malicious or broken peer; the largest real region, 256 x 256, is 32 MiB).
 constexpr uint64_t kMaxRegionSize = 64ull * 1024 * 1024;
 
 /// Releases a send / send-once / dead-name right, ignoring invalid names.
@@ -59,6 +59,12 @@ EngineLink::~EngineLink()
         ClosePlayWindow(m->Header());
         Unmap(m);
     }
+}
+
+void EngineLink::SetListener(std::weak_ptr<EngineLinkListener> listener)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    listener_ = std::move(listener);
 }
 
 void EngineLink::Start()
@@ -131,6 +137,10 @@ void EngineLink::Run()
             Step();
         }
         RefreshHeartbeat();
+        // SPEC 9.3: report the device's settings into the region (right
+        // after a new mapping was published, then every tick) and apply the
+        // region's settings to the device when they differ.
+        TickListener();
         lock.lock();
         cv_.wait_for(
             lock, std::chrono::milliseconds(kHeartbeatIntervalMs), [this] { return stop_; });
@@ -143,6 +153,21 @@ void EngineLink::RefreshHeartbeat()
     // it stays valid here without the mutex.
     if (const Mapping* m = current_.load(std::memory_order_acquire)) {
         m->Header()->driver_heartbeat_ns.store(clock_.NowNs(), std::memory_order_release);
+    }
+}
+
+void EngineLink::TickListener()
+{
+    std::shared_ptr<EngineLinkListener> listener;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        listener = listener_.lock();
+    }
+    // Only this thread replaces or unmaps the current mapping (Publish), so
+    // it stays valid during the call.
+    const Mapping* m = current_.load(std::memory_order_acquire);
+    if (listener && m) {
+        listener->OnRegionTick(*m);
     }
 }
 
@@ -185,9 +210,12 @@ void EngineLink::Step()
         return;
     }
 
-    EA_LOG("engine link: %{public}s engine region, instance %016llx, %llu bytes",
+    EA_LOG("engine link: %{public}s engine region, instance %016llx, %u outputs x %u inputs, "
+           "%llu bytes",
         cur ? "switched to new" : (everConnected_ ? "reconnected to" : "connected to"),
         (unsigned long long)fresh->instance,
+        (unsigned)fresh->channelsPlay,
+        (unsigned)fresh->channelsRec,
         (unsigned long long)fresh->size);
     everConnected_ = true;
     Publish(fresh);
@@ -330,7 +358,9 @@ EngineLink::ConnectResult EngineLink::Connect(Mapping** out)
         mach_msg_destroy(&rcv.msg.header);
         return ConnectResult::BadReply;
     }
-    if (msg.size < EA_SHM_TOTAL_SIZE || msg.size > kMaxRegionSize) {
+    // SPEC 4: EA_SHM_MIN_TOTAL_SIZE <= size <= EA_SHM_MAX_TOTAL_SIZE, and the
+    // 64 MiB sanity bound.
+    if (!ReplySizePlausible(msg.size, kMaxRegionSize)) {
         mach_msg_destroy(&rcv.msg.header);
         return ConnectResult::BadReply;
     }
@@ -361,20 +391,18 @@ EngineLink::ConnectResult EngineLink::Connect(Mapping** out)
         return ConnectResult::MapFailed;
     }
 
-    // 7. Validate the header before publishing.
-    auto* header = reinterpret_cast<ea_shm_header_t*>((uintptr_t)addr);
-    const HeaderStatus hs = ValidateHeader(header, size);
+    // 7. Validate the header before publishing and record the region's
+    //    immutable geometry (P, R, rec ring offset) in the Mapping.
+    Mapping described;
+    const HeaderStatus hs =
+        DescribeMapping(reinterpret_cast<void*>((uintptr_t)addr), size, &described);
     if (hs != HeaderStatus::Ok) {
         EA_LOG_ERROR("engine link: rejecting engine region: %{public}s", HeaderStatusName(hs));
         mach_vm_deallocate(task, addr, size);
         return ConnectResult::BadHeader;
     }
 
-    auto* m = new Mapping;
-    m->base = reinterpret_cast<void*>((uintptr_t)addr);
-    m->size = size;
-    m->instance = header->engine_instance;
-    *out = m;
+    *out = new Mapping(described);
     return ConnectResult::Ok;
 }
 

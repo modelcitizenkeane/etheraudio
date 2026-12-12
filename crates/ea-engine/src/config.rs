@@ -2,11 +2,11 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! Engine configuration file (SPEC 7): serde model, defaults, validation,
-//! atomic save, default paths, hostname and automatic multicast
-//! destinations.
+//! Engine configuration file, version 2 (SPEC 7.1): serde model, defaults,
+//! validation, loading (with migration of 0.0.1 files, SPEC 7.2), atomic
+//! save, default paths, hostname and automatic multicast destinations.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddr};
@@ -16,30 +16,56 @@ use ea_core::l24::Encoding;
 use ea_core::ptp::PtpMode;
 use ea_core::sdp::SdpStream;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use thiserror::Error;
 
 /// Config file format version.
-pub const CONFIG_VERSION: u32 = 1;
+pub const CONFIG_VERSION: u32 = 2;
 /// Default API listen address.
 pub const DEFAULT_API_BIND: &str = "127.0.0.1:47800";
 /// Default RTP port for transmit streams.
 pub const DEFAULT_RTP_PORT: u16 = 5004;
-/// Maximum channels per transmit stream (SPEC 1/5).
+/// Maximum channels per transmit stream (SPEC 1.1, 5).
 pub const MAX_TX_CHANNELS: u32 = 8;
-/// Device channel count (both directions).
-pub const DEVICE_CHANNELS: u32 = 64;
-/// Maximum number of transmit streams.
-pub const MAX_TX_STREAMS: usize = 64;
-/// Maximum number of receive streams.
-pub const MAX_RX_STREAMS: usize = 64;
-/// Accepted range for `rx_latency_ms`. The upper bound keeps every packet
-/// well inside the clean half of the rec ring (16384 / 2 frames = 170 ms).
+/// Device channel counts per direction (SPEC 3).
+pub const MIN_CHANNELS: u32 = 1;
+/// See [`MIN_CHANNELS`].
+pub const MAX_CHANNELS: u32 = 256;
+/// Default device channel count per direction.
+pub const DEFAULT_CHANNELS: u32 = 64;
+/// Most sends.
+pub const MAX_SENDS: usize = 64;
+/// Most send streams (parts) across all sends.
+pub const MAX_SEND_STREAMS: usize = 256;
+/// Most entries in `retired_streams`.
+pub const MAX_RETIRED: usize = 64;
+/// Most remembered sources.
+pub const MAX_SOURCES: usize = 512;
+/// Most host labels.
+pub const MAX_HOST_LABELS: usize = 512;
+/// Most presets.
+pub const MAX_PRESETS: usize = 32;
+/// Most receive subscriptions (SPEC 7.6).
+pub const MAX_RX_STREAMS: usize = 256;
+/// Most channels a received stream may have (SPEC 5).
+pub const MAX_RX_STREAM_CHANNELS: u32 = 64;
+/// Accepted range for `rx_latency_ms` (SPEC 3.4).
 pub const RX_LATENCY_MS_MIN: f64 = 0.25;
 /// See [`RX_LATENCY_MS_MIN`].
 pub const RX_LATENCY_MS_MAX: f64 = 100.0;
-/// Longest stream name, in characters (not bytes).
+/// Below this `rx_latency_ms` EtherAudio and Dante sources are always late.
+pub const RX_LATENCY_MS_RECOMMENDED_MIN: f64 = 3.0;
+/// Accepted range for `playout_latency_ms`.
+pub const PLAYOUT_LATENCY_MS_MAX: f64 = 100.0;
+/// Longest stream (part) name, in characters (not bytes).
 pub const MAX_NAME_CHARS: usize = 128;
-/// The only API listen address accepted in 0.0.1 (SPEC 7).
+/// Longest send name.
+pub const MAX_SEND_NAME_CHARS: usize = 100;
+/// Longest channel name or label.
+pub const MAX_CHANNEL_NAME_CHARS: usize = 32;
+/// Longest device name, host label or preset name.
+pub const MAX_SHORT_NAME_CHARS: usize = 64;
+/// The only API listen address accepted (SPEC 7).
 pub const API_BIND_IP: Ipv4Addr = Ipv4Addr::LOCALHOST;
 /// UDP ports a stream must not use: PTP event/general and SAP.
 pub const RESERVED_UDP_PORTS: [u16; 3] = [319, 320, 9875];
@@ -62,7 +88,7 @@ pub enum ConfigError {
     },
 }
 
-fn invalid(msg: impl Into<String>) -> ConfigError {
+pub(crate) fn invalid(msg: impl Into<String>) -> ConfigError {
     ConfigError::Invalid(msg.into())
 }
 
@@ -103,107 +129,291 @@ impl Default for ApiSection {
     }
 }
 
-/// One transmit stream.
+/// Device channel counts (SPEC 3.3).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Channels {
+    /// P: device output channels (apps play into, the engine sends).
+    pub outputs: u32,
+    /// R: device input channels (apps record from, the engine receives).
+    pub inputs: u32,
+}
+
+impl Default for Channels {
+    fn default() -> Self {
+        Channels {
+            outputs: DEFAULT_CHANNELS,
+            inputs: DEFAULT_CHANNELS,
+        }
+    }
+}
+
+/// User names of device channels: keys are decimal channel numbers.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ChannelNames {
+    pub outputs: BTreeMap<String, String>,
+    pub inputs: BTreeMap<String, String>,
+}
+
+impl ChannelNames {
+    /// Name of output `n` (1-based), if set.
+    pub fn output(&self, n: u32) -> Option<&str> {
+        self.outputs.get(&n.to_string()).map(String::as_str)
+    }
+    /// Name of input `n` (1-based), if set.
+    pub fn input(&self, n: u32) -> Option<&str> {
+        self.inputs.get(&n.to_string()).map(String::as_str)
+    }
+}
+
+/// One stream (part) of a send (SPEC 7.1).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct TxStreamConfig {
+pub struct SendStream {
+    pub part: u32,
     pub id: String,
-    pub name: String,
-    pub enabled: bool,
-    /// 1-based first play ring channel.
-    pub first_channel: u32,
-    pub channels: u32,
-    /// Destination IPv4 address; empty = automatic multicast address.
+    /// None = computed name (SPEC 7.3).
+    pub name: Option<String>,
+    /// IPv4 address; empty only until the automatic address is assigned.
     pub dest: String,
     pub port: u16,
 }
 
-impl Default for TxStreamConfig {
+impl Default for SendStream {
     fn default() -> Self {
-        TxStreamConfig {
+        SendStream {
+            part: 1,
             id: String::new(),
-            name: String::new(),
-            enabled: true,
-            first_channel: 1,
-            channels: MAX_TX_CHANNELS,
+            name: None,
             dest: String::new(),
             port: DEFAULT_RTP_PORT,
         }
     }
 }
 
-/// One receive stream.
+/// A send: an ordered list of places packed into streams (SPEC 7.3).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct RxStreamConfig {
+pub struct SendConfig {
     pub id: String,
     pub name: String,
     pub enabled: bool,
-    /// 1-based first rec ring channel.
-    pub first_channel: u32,
-    /// SDP of the stream to receive.
-    pub sdp: String,
+    pub channels_per_stream: u32,
+    pub port: u16,
+    /// The places: device outputs (1-based) or empty.
+    pub slots: Vec<Option<u32>>,
+    pub streams: Vec<SendStream>,
 }
 
-impl Default for RxStreamConfig {
+impl Default for SendConfig {
     fn default() -> Self {
-        RxStreamConfig {
+        SendConfig {
             id: String::new(),
             name: String::new(),
             enabled: true,
-            first_channel: 1,
-            sdp: String::new(),
+            channels_per_stream: MAX_TX_CHANNELS,
+            port: DEFAULT_RTP_PORT,
+            slots: Vec::new(),
+            streams: Vec::new(),
         }
     }
 }
 
-/// The whole config file (SPEC 7).
+/// A removed send stream whose address is kept out of reuse (SPEC 7.3).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RetiredStream {
+    pub id: String,
+    pub dest: String,
+    pub port: u16,
+    pub retired_unix_ms: u64,
+}
+
+/// Kind of a source (SPEC 7.4).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Hash)]
+#[serde(rename_all = "lowercase")]
+pub enum SourceKind {
+    #[default]
+    Aes67,
+    Etheraudio,
+}
+
+impl SourceKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            SourceKind::Aes67 => "aes67",
+            SourceKind::Etheraudio => "etheraudio",
+        }
+    }
+}
+
+/// Last known SDP of one part of a remembered source.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StoredPart {
+    pub part: u32,
+    pub sdp: String,
+}
+
+/// A remembered source (config `sources[]`, SPEC 7.4).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RememberedSource {
+    pub key: String,
+    pub kind: SourceKind,
+    pub name: String,
+    pub label: Option<String>,
+    pub host: String,
+    pub node_id: Option<String>,
+    pub send_id: Option<String>,
+    pub origin_ip: String,
+    pub session: Option<String>,
+    pub channels: u32,
+    pub labels: Vec<String>,
+    pub channel_labels: BTreeMap<String, String>,
+    pub unused: Vec<u32>,
+    pub manual: bool,
+    pub last_seen_unix_ms: Option<u64>,
+    pub streams: Vec<StoredPart>,
+}
+
+/// A route: device input `input` takes channel `channel` of `source`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, Hash)]
+#[serde(deny_unknown_fields)]
+pub struct Route {
+    pub input: u32,
+    pub source: String,
+    pub channel: u32,
+}
+
+/// A named copy of the routes (SPEC 7.5).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Preset {
+    pub name: String,
+    pub saved_unix_ms: u64,
+    pub routes: Vec<Route>,
+}
+
+/// The whole config file, version 2 (SPEC 7.1).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
     pub version: u32,
+    pub node_id: String,
     pub device_name: String,
-    /// Network interface name; empty = automatic selection.
+    pub channels: Channels,
     pub interface: String,
     pub rx_latency_ms: f64,
+    pub playout_latency_ms: f64,
     pub ptp: PtpSection,
     pub api: ApiSection,
-    pub tx_streams: Vec<TxStreamConfig>,
-    pub rx_streams: Vec<RxStreamConfig>,
+    pub routing_locked: bool,
+    pub next_send_seq: u64,
+    pub channel_names: ChannelNames,
+    pub sends: Vec<SendConfig>,
+    pub retired_streams: Vec<RetiredStream>,
+    pub sources: Vec<RememberedSource>,
+    pub host_labels: BTreeMap<String, String>,
+    pub routes: Vec<Route>,
+    pub presets: Vec<Preset>,
 }
 
 impl Default for Config {
-    /// Defaults for every field, with no streams. Missing fields in a file
-    /// or API body take these values.
+    /// Defaults for every field, with no sends. `node_id` and
+    /// `device_name` are empty here and filled in by
+    /// [`Config::fill_identity`] (they need the OS RNG and the hostname).
     fn default() -> Self {
         Config {
             version: CONFIG_VERSION,
-            device_name: "EtherAudio".into(),
+            node_id: String::new(),
+            device_name: String::new(),
+            channels: Channels::default(),
             interface: String::new(),
             rx_latency_ms: 5.0,
+            playout_latency_ms: 5.0,
             ptp: PtpSection::default(),
             api: ApiSection::default(),
-            tx_streams: Vec::new(),
-            rx_streams: Vec::new(),
+            routing_locked: false,
+            next_send_seq: 1,
+            channel_names: ChannelNames::default(),
+            sends: Vec::new(),
+            retired_streams: Vec::new(),
+            sources: Vec::new(),
+            host_labels: BTreeMap::new(),
+            routes: Vec::new(),
+            presets: Vec::new(),
         }
     }
 }
 
+/// A fresh random node id: 16 lowercase hex digits from the OS RNG.
+pub fn random_node_id() -> String {
+    let mut b = [0u8; 8];
+    if getrandom::getrandom(&mut b).is_err() {
+        // Practically unreachable; fall back to time and pid entropy.
+        let t = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(1);
+        b = (t ^ ((std::process::id() as u64) << 32)).to_le_bytes();
+    }
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// True if `s` is a valid node id (16 lowercase hex digits).
+pub fn valid_node_id(s: &str) -> bool {
+    s.len() == 16 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// The current wall clock in ms since the Unix epoch.
+pub fn unix_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
 impl Config {
-    /// The config written when no file exists: defaults plus one 8-channel
-    /// transmit stream named "{hostname} 1-8".
+    /// The config written when no file exists (SPEC 7.1): defaults, a fresh
+    /// `node_id`, `device_name` = the hostname, and one 8-channel send
+    /// `send-1` named after the device.
     pub fn initial(hostname: &str) -> Config {
-        Config {
-            tx_streams: vec![TxStreamConfig {
-                id: "tx-1".into(),
-                name: format!("{hostname} 1-8"),
-                ..TxStreamConfig::default()
+        let mut c = Config::default();
+        c.fill_identity(hostname);
+        c.next_send_seq = 2;
+        c.sends.push(SendConfig {
+            id: "send-1".into(),
+            name: c.device_name.clone(),
+            slots: (1..=8).map(Some).collect(),
+            streams: vec![SendStream {
+                part: 1,
+                id: "send-1.1".into(),
+                ..SendStream::default()
             }],
-            ..Config::default()
-        }
+            ..SendConfig::default()
+        });
+        c
     }
 
-    /// Parses JSON text; missing fields take defaults.
+    /// Fills `node_id` (random) when missing or invalid and `device_name`
+    /// (the cleaned hostname) when blank. Returns whether anything changed.
+    pub fn fill_identity(&mut self, hostname: &str) -> bool {
+        let mut changed = false;
+        if !valid_node_id(&self.node_id) {
+            self.node_id = random_node_id();
+            changed = true;
+        }
+        if self.device_name.trim().is_empty() {
+            self.device_name = default_device_name(hostname);
+            changed = true;
+        }
+        changed
+    }
+
+    /// Parses JSON text; missing fields take defaults, unknown ones are
+    /// ignored (see [`unknown_fields`]).
     pub fn from_json(text: &str) -> Result<Config, ConfigError> {
         serde_json::from_str(text).map_err(|e| ConfigError::Parse(e.to_string()))
     }
@@ -225,14 +435,62 @@ impl Config {
         parse_api_bind(&self.api.bind).ok()
     }
 
-    /// Receive latency in samples at 48 kHz (rounded).
-    pub fn rx_latency_samples(&self) -> u64 {
-        (self.rx_latency_ms * 48.0).round().max(1.0) as u64
+    /// The receive buffer in frames: `max(12, round(ms × 48))` (SPEC 3).
+    pub fn rec_latency_frames(&self) -> u32 {
+        rec_latency_frames(self.rx_latency_ms)
     }
 
-    /// Validates everything SPEC 7 requires: channel ranges inside 1..64,
-    /// TX channels 1..8, unique ids, valid IPv4 addresses, ports 1..65535,
-    /// parsable receive SDPs within the device channel range.
+    /// The output stream latency in frames: `round(ms × 48)` (SPEC 3).
+    pub fn play_latency_frames(&self) -> u32 {
+        (self.playout_latency_ms * 48.0).round().clamp(0.0, 4800.0) as u32
+    }
+
+    /// The local source key of send `send_id` (SPEC 7.4).
+    pub fn local_key(&self, send_id: &str) -> String {
+        format!("ea-{}-{send_id}", self.node_id)
+    }
+
+    /// The send whose local source key is `key`, if any.
+    pub fn local_send_by_key(&self, key: &str) -> Option<&SendConfig> {
+        let rest = key.strip_prefix("ea-")?.strip_prefix(self.node_id.as_str())?;
+        let id = rest.strip_prefix('-')?;
+        self.sends.iter().find(|s| s.id == id)
+    }
+
+    /// The remembered source with this key.
+    pub fn source(&self, key: &str) -> Option<&RememberedSource> {
+        self.sources.iter().find(|s| s.key == key)
+    }
+
+    /// Normalizes user-editable text the file format defines as trimmed:
+    /// empty channel names are removed, names and labels trimmed.
+    pub fn normalize(&mut self) {
+        for map in [
+            &mut self.channel_names.outputs,
+            &mut self.channel_names.inputs,
+        ] {
+            for v in map.values_mut() {
+                *v = v.trim().to_owned();
+            }
+            map.retain(|_, v| !v.is_empty());
+        }
+        self.device_name = self.device_name.trim().to_owned();
+        for s in &mut self.sources {
+            for v in s.channel_labels.values_mut() {
+                *v = v.trim().to_owned();
+            }
+            s.channel_labels.retain(|_, v| !v.is_empty());
+            if s.label.as_deref().is_some_and(|l| l.trim().is_empty()) {
+                s.label = None;
+            }
+        }
+        for v in self.host_labels.values_mut() {
+            *v = v.trim().to_owned();
+        }
+        self.host_labels.retain(|_, v| !v.is_empty());
+    }
+
+    /// Validates every rule of SPEC 7.1 and 7.5.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.version != CONFIG_VERSION {
             return Err(invalid(format!(
@@ -240,20 +498,29 @@ impl Config {
                 self.version
             )));
         }
-        if self.device_name.trim().is_empty() || self.device_name.len() > 64 {
-            return Err(invalid("device_name must be 1..64 characters"));
+        if !valid_node_id(&self.node_id) {
+            return Err(invalid("node_id must be 16 lowercase hex digits"));
+        }
+        check_short_text(
+            &self.device_name,
+            MAX_SHORT_NAME_CHARS,
+            "The name of this Mac",
+        )?;
+        for (what, n) in [
+            ("outputs", self.channels.outputs),
+            ("inputs", self.channels.inputs),
+        ] {
+            if !(MIN_CHANNELS..=MAX_CHANNELS).contains(&n) {
+                return Err(invalid(format!(
+                    "The number of {what} must be between {MIN_CHANNELS} and {MAX_CHANNELS}."
+                )));
+            }
         }
         if self.interface.len() > 64 || self.interface.contains(char::is_whitespace) {
             return Err(invalid("interface must be an interface name or empty"));
         }
-        if !self.rx_latency_ms.is_finite()
-            || self.rx_latency_ms < RX_LATENCY_MS_MIN
-            || self.rx_latency_ms > RX_LATENCY_MS_MAX
-        {
-            return Err(invalid(format!(
-                "rx_latency_ms must be between {RX_LATENCY_MS_MIN} and {RX_LATENCY_MS_MAX}"
-            )));
-        }
+        check_rx_latency(self.rx_latency_ms).map_err(invalid)?;
+        check_playout_latency(self.playout_latency_ms).map_err(invalid)?;
         if PtpMode::parse(&self.ptp.mode).is_none() {
             return Err(invalid(format!(
                 "ptp.mode must be follower, auto or leader (got {:?})",
@@ -264,93 +531,239 @@ impl Config {
             return Err(invalid("ptp.domain must be 0..127"));
         }
         parse_api_bind(&self.api.bind).map_err(invalid)?;
-
-        if self.tx_streams.len() > MAX_TX_STREAMS {
-            return Err(invalid(format!("at most {MAX_TX_STREAMS} tx streams")));
+        if self.next_send_seq < 1 {
+            return Err(invalid("next_send_seq must be at least 1"));
         }
-        if self.rx_streams.len() > MAX_RX_STREAMS {
-            return Err(invalid(format!("at most {MAX_RX_STREAMS} rx streams")));
-        }
-
-        let mut ids = HashSet::new();
-        let mut tx_dests = HashSet::new();
-        for s in &self.tx_streams {
-            validate_id(&s.id)?;
-            if !ids.insert(s.id.as_str()) {
-                return Err(invalid(format!("duplicate stream id {:?}", s.id)));
-            }
-            validate_name(&s.name, &s.id)?;
-            if s.channels < 1 || s.channels > MAX_TX_CHANNELS {
-                return Err(invalid(format!(
-                    "{}: channels must be 1..{MAX_TX_CHANNELS}",
-                    s.id
-                )));
-            }
-            check_channel_range(&s.id, s.first_channel, s.channels)?;
-            if s.port == 0 {
-                return Err(invalid(format!("{}: port must be 1..65535", s.id)));
-            }
-            if RESERVED_UDP_PORTS.contains(&s.port) {
-                return Err(invalid(format!(
-                    "{}: port {} is reserved for PTP/SAP",
-                    s.id, s.port
-                )));
-            }
-            if !s.dest.is_empty() {
-                let ip = parse_dest(&s.dest).map_err(|e| invalid(format!("{}: {e}", s.id)))?;
-                check_stream_addr(ip).map_err(|e| invalid(format!("{}: {e}", s.id)))?;
-                if !tx_dests.insert((ip, s.port)) {
+        for (what, map, count) in [
+            ("output", &self.channel_names.outputs, self.channels.outputs),
+            ("input", &self.channel_names.inputs, self.channels.inputs),
+        ] {
+            for (k, v) in map {
+                let n = parse_channel_key(k).ok_or_else(|| {
+                    invalid(format!("channel_names.{what}s: {k:?} is not a channel number"))
+                })?;
+                if n < 1 || n > count {
                     return Err(invalid(format!(
-                        "{}: another tx stream already sends to {ip}:{}",
-                        s.id, s.port
+                        "channel_names.{what}s: {what} {n} does not exist (1..{count})"
                     )));
+                }
+                check_short_text(v, MAX_CHANNEL_NAME_CHARS, &format!("The name of {what} {n}"))?;
+            }
+        }
+        self.validate_sends()?;
+        self.validate_sources()?;
+        if self.host_labels.len() > MAX_HOST_LABELS {
+            return Err(invalid(format!("at most {MAX_HOST_LABELS} device labels")));
+        }
+        for (k, v) in &self.host_labels {
+            if k.is_empty() || k.len() > 128 {
+                return Err(invalid("host_labels: invalid device key"));
+            }
+            check_short_text(v, MAX_SHORT_NAME_CHARS, "A device name")?;
+        }
+        self.validate_routes()?;
+        if self.presets.len() > MAX_PRESETS {
+            return Err(invalid(format!("at most {MAX_PRESETS} presets")));
+        }
+        let mut names = HashSet::new();
+        for p in &self.presets {
+            check_preset_name(&p.name).map_err(invalid)?;
+            if !names.insert(p.name.trim().to_lowercase()) {
+                return Err(invalid(format!(
+                    "There is already a preset called {}.",
+                    p.name
+                )));
+            }
+            for r in &p.routes {
+                if r.input < 1 || r.input > MAX_CHANNELS || r.channel < 1 || r.channel > 256 {
+                    return Err(invalid(format!(
+                        "preset {}: invalid route to input {}",
+                        p.name, r.input
+                    )));
+                }
+                if r.source.is_empty() {
+                    return Err(invalid(format!("preset {}: a route has no source", p.name)));
                 }
             }
         }
+        Ok(())
+    }
 
-        let mut unicast_ports = HashSet::new();
-        for s in &self.rx_streams {
+    fn validate_sends(&self) -> Result<(), ConfigError> {
+        if self.sends.len() > MAX_SENDS {
+            return Err(invalid(format!("at most {MAX_SENDS} sends")));
+        }
+        let total: usize = self.sends.iter().map(|s| s.streams.len()).sum();
+        if total > MAX_SEND_STREAMS {
+            return Err(invalid(format!(
+                "at most {MAX_SEND_STREAMS} network streams in total across all sends"
+            )));
+        }
+        if self.retired_streams.len() > MAX_RETIRED {
+            return Err(invalid(format!("at most {MAX_RETIRED} retired streams")));
+        }
+        let mut send_ids = HashSet::new();
+        let mut send_names = HashSet::new();
+        let mut stream_ids = HashSet::new();
+        let mut dests = HashSet::new();
+        for r in &self.retired_streams {
+            validate_id(&r.id)?;
+        }
+        let retired_ids: HashSet<&str> = self.retired_streams.iter().map(|r| r.id.as_str()).collect();
+        for s in &self.sends {
             validate_id(&s.id)?;
-            if !ids.insert(s.id.as_str()) {
-                return Err(invalid(format!("duplicate stream id {:?}", s.id)));
+            if !send_ids.insert(s.id.as_str()) {
+                return Err(invalid(format!("duplicate send id {:?}", s.id)));
             }
-            validate_name(&s.name, &s.id)?;
-            let sdp = parse_rx_sdp(&s.sdp).map_err(|e| invalid(format!("{}: {e}", s.id)))?;
-            check_channel_range(&s.id, s.first_channel, sdp.channels as u32)?;
-            if RESERVED_UDP_PORTS.contains(&sdp.port) {
+            check_send_name(&s.name).map_err(invalid)?;
+            if !send_names.insert(s.name.trim().to_lowercase()) {
                 return Err(invalid(format!(
-                    "{}: port {} is reserved for PTP/SAP",
-                    s.id, sdp.port
+                    "There is already a send called {}.",
+                    s.name.trim()
                 )));
             }
-            if sdp.is_multicast() {
-                check_stream_addr(sdp.dest_ip).map_err(|e| invalid(format!("{}: {e}", s.id)))?;
-            }
-            if !sdp.is_multicast() && s.enabled && !unicast_ports.insert(sdp.port) {
+            if !(1..=MAX_TX_CHANNELS).contains(&s.channels_per_stream) {
                 return Err(invalid(format!(
-                    "{}: another enabled unicast rx stream already uses port {}",
-                    s.id, sdp.port
+                    "{}: channels_per_stream must be 1..{MAX_TX_CHANNELS}",
+                    s.id
+                )));
+            }
+            check_port(s.port).map_err(|e| invalid(format!("{}: {e}", s.id)))?;
+            if s.slots.is_empty() || s.slots.len() > 256 {
+                return Err(invalid(format!("{}: a send has 1..256 places", s.id)));
+            }
+            if s.slots.last() == Some(&None) {
+                return Err(invalid(format!("{}: the last place must not be empty", s.id)));
+            }
+            let mut outs = HashSet::new();
+            for o in s.slots.iter().flatten() {
+                if *o < 1 || *o > self.channels.outputs {
+                    return Err(invalid(format!(
+                        "Output {o} does not exist. This Mac has {} outputs.",
+                        self.channels.outputs
+                    )));
+                }
+                if !outs.insert(*o) {
+                    return Err(invalid(format!(
+                        "{}: output {o} is in the send twice",
+                        s.name
+                    )));
+                }
+            }
+            if outs.is_empty() {
+                return Err(invalid(format!(
+                    "{}: A send needs at least one channel.",
+                    s.name
+                )));
+            }
+            let parts = crate::sends::part_count(s.slots.len(), s.channels_per_stream);
+            if s.streams.len() != parts {
+                return Err(invalid(format!(
+                    "{}: {} places in streams of {} need {parts} streams, not {}",
+                    s.id,
+                    s.slots.len(),
+                    s.channels_per_stream,
+                    s.streams.len()
+                )));
+            }
+            for (i, st) in s.streams.iter().enumerate() {
+                if st.part as usize != i + 1 {
+                    return Err(invalid(format!(
+                        "{}: streams must be parts 1, 2, ... in order",
+                        s.id
+                    )));
+                }
+                validate_id(&st.id)?;
+                if !stream_ids.insert(st.id.as_str()) || retired_ids.contains(st.id.as_str()) {
+                    return Err(invalid(format!("duplicate stream id {:?}", st.id)));
+                }
+                if let Some(n) = &st.name {
+                    validate_name(n, &st.id)?;
+                    if n.trim().is_empty() {
+                        return Err(invalid(format!("{}: stream name must not be empty", st.id)));
+                    }
+                }
+                check_port(st.port).map_err(|e| invalid(format!("{}: {e}", st.id)))?;
+                if !st.dest.trim().is_empty() {
+                    let ip = parse_dest(&st.dest).map_err(|e| invalid(format!("{}: {e}", st.id)))?;
+                    check_stream_addr(ip).map_err(|e| invalid(format!("{}: {e}", st.id)))?;
+                    if !dests.insert((ip, st.port)) {
+                        return Err(invalid(format!(
+                            "Another stream already sends to {ip}:{}.",
+                            st.port
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_sources(&self) -> Result<(), ConfigError> {
+        if self.sources.len() > MAX_SOURCES {
+            return Err(invalid(format!("at most {MAX_SOURCES} remembered sources")));
+        }
+        let mut keys = HashSet::new();
+        for s in &self.sources {
+            if !valid_key(&s.key) {
+                return Err(invalid(format!("invalid source key {:?}", s.key)));
+            }
+            if !keys.insert(s.key.as_str()) {
+                return Err(invalid(format!("duplicate source key {:?}", s.key)));
+            }
+            if s.channels > 256 {
+                return Err(invalid(format!("{}: too many channels", s.key)));
+            }
+            if let Some(l) = &s.label {
+                check_short_text(l, MAX_SHORT_NAME_CHARS, "A source name")?;
+            }
+            for (k, v) in &s.channel_labels {
+                let n = parse_channel_key(k)
+                    .filter(|n| (1..=256).contains(n))
+                    .ok_or_else(|| invalid(format!("{}: bad channel label key {k:?}", s.key)))?;
+                check_short_text(v, MAX_CHANNEL_NAME_CHARS, &format!("The label of channel {n}"))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_routes(&self) -> Result<(), ConfigError> {
+        let r_count = self.channels.inputs;
+        if self.routes.len() > r_count as usize {
+            return Err(invalid(format!("at most {r_count} routes")));
+        }
+        let mut inputs = HashSet::new();
+        for r in &self.routes {
+            if r.input < 1 || r.input > r_count {
+                return Err(invalid(format!(
+                    "Input {} does not exist. This Mac has {r_count} inputs.",
+                    r.input
+                )));
+            }
+            if !inputs.insert(r.input) {
+                return Err(invalid(format!("input {} has two routes", r.input)));
+            }
+            if self.source(&r.source).is_none() && self.local_send_by_key(&r.source).is_none() {
+                return Err(invalid(format!("no source \"{}\"", r.source)));
+            }
+            if r.channel < 1 || r.channel > 256 {
+                return Err(invalid(format!(
+                    "input {}: channel {} does not exist",
+                    r.input, r.channel
                 )));
             }
         }
         Ok(())
     }
 
-    /// Automatic multicast destinations (SPEC 7): every transmit stream
-    /// with an empty `dest` gets `239.69.{ip_octet4}.{n}`, n being the
-    /// lowest value in 1..=254 not used by any other transmit stream's
-    /// destination (on any port), in list order. Concrete addresses are
-    /// never changed, so deleting a stream never moves another one.
+    /// Automatic multicast destinations (SPEC 7.1): every send stream with
+    /// an empty `dest` gets, in send and part order: the address of a
+    /// retired entry with the same id (if no other stream uses it; the
+    /// entry is removed), else `239.69.{ip_octet4}.{n}` with the lowest n
+    /// in 1..=254 not used by another send stream, not the dest of a
+    /// retired entry and not in `avoid` (if only groups in `avoid` are
+    /// left, the lowest of those). Concrete addresses are never changed.
     /// Returns whether anything was filled in.
-    pub fn assign_auto_dests(&mut self, interface_ip: Ipv4Addr) -> Result<bool, ConfigError> {
-        self.assign_auto_dests_avoiding(interface_ip, &HashSet::new())
-    }
-
-    /// [`Config::assign_auto_dests`], also skipping the groups in `avoid`
-    /// (the destinations other senders announce through SAP, on any port,
-    /// SPEC 7): another host whose address has the same last octet would
-    /// otherwise pick the same group. If only groups in `avoid` are left,
-    /// the lowest of those is used (the status then warns about it).
     pub fn assign_auto_dests_avoiding(
         &mut self,
         interface_ip: Ipv4Addr,
@@ -358,80 +771,168 @@ impl Config {
     ) -> Result<bool, ConfigError> {
         let o4 = interface_ip.octets()[3];
         let mut used: HashSet<Ipv4Addr> = self
-            .tx_streams
+            .sends
             .iter()
+            .flat_map(|s| &s.streams)
             .filter_map(|s| parse_dest(&s.dest).ok())
             .collect();
+        let mut used_pairs: HashSet<(Ipv4Addr, u16)> = self
+            .sends
+            .iter()
+            .flat_map(|s| &s.streams)
+            .filter_map(|s| Some((parse_dest(&s.dest).ok()?, s.port)))
+            .collect();
         let mut changed = false;
-        for s in self
-            .tx_streams
-            .iter_mut()
-            .filter(|s| s.dest.trim().is_empty())
-        {
-            let candidates = || (1..=254u8).map(|n| Ipv4Addr::new(239, 69, o4, n));
-            let ip = candidates()
-                .find(|ip| !used.contains(ip) && !avoid.contains(ip))
-                .or_else(|| candidates().find(|ip| !used.contains(ip)))
-                .ok_or_else(|| {
-                    invalid(format!(
-                        "{}: no free automatic multicast address 239.69.{o4}.1-254; set dest",
-                        s.id
-                    ))
-                })?;
-            used.insert(ip);
-            s.dest = ip.to_string();
-            changed = true;
+        for si in 0..self.sends.len() {
+            for pi in 0..self.sends[si].streams.len() {
+                if !self.sends[si].streams[pi].dest.trim().is_empty() {
+                    continue;
+                }
+                let id = self.sends[si].streams[pi].id.clone();
+                // A re-created part takes its retired address back.
+                if let Some(ri) = self.retired_streams.iter().position(|r| r.id == id) {
+                    let r = &self.retired_streams[ri];
+                    if let Ok(ip) = parse_dest(&r.dest) {
+                        if !used_pairs.contains(&(ip, r.port)) {
+                            let port = r.port;
+                            self.retired_streams.remove(ri);
+                            let st = &mut self.sends[si].streams[pi];
+                            st.dest = ip.to_string();
+                            st.port = port;
+                            used.insert(ip);
+                            used_pairs.insert((ip, port));
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+                let retired: HashSet<Ipv4Addr> = self
+                    .retired_streams
+                    .iter()
+                    .filter_map(|r| parse_dest(&r.dest).ok())
+                    .collect();
+                let candidates = || (1..=254u8).map(|n| Ipv4Addr::new(239, 69, o4, n));
+                let free = |ip: &Ipv4Addr| !used.contains(ip) && !retired.contains(ip);
+                let ip = candidates()
+                    .find(|ip| free(ip) && !avoid.contains(ip))
+                    .or_else(|| candidates().find(free))
+                    .ok_or_else(|| {
+                        invalid("No free automatic multicast address. Set an address for the stream.")
+                    })?;
+                used.insert(ip);
+                let st = &mut self.sends[si].streams[pi];
+                used_pairs.insert((ip, st.port));
+                st.dest = ip.to_string();
+                changed = true;
+            }
         }
         Ok(changed)
     }
 
-    /// The destination of every transmit stream, in list order. Streams
-    /// whose `dest` is still empty (only while running on a loopback
-    /// fallback interface, where nothing is saved) get the address
-    /// [`Config::assign_auto_dests`] would give them.
-    pub fn resolved_tx_dests(&self, interface_ip: Ipv4Addr) -> Vec<Ipv4Addr> {
+    /// [`Config::assign_auto_dests_avoiding`] with nothing to avoid.
+    pub fn assign_auto_dests(&mut self, interface_ip: Ipv4Addr) -> Result<bool, ConfigError> {
+        self.assign_auto_dests_avoiding(interface_ip, &HashSet::new())
+    }
+
+    /// The destination of every send stream, by stream id. Streams whose
+    /// `dest` is still empty (only while running on a fallback interface,
+    /// where nothing is saved) get the address [`Config::assign_auto_dests`]
+    /// would give them.
+    pub fn resolved_dests(&self, interface_ip: Ipv4Addr) -> HashMap<String, Ipv4Addr> {
         let mut c = self.clone();
         let _ = c.assign_auto_dests(interface_ip);
-        c.tx_streams
+        c.sends
             .iter()
-            .map(|s| parse_dest(&s.dest).unwrap_or(Ipv4Addr::new(239, 69, 0, 0)))
+            .flat_map(|s| &s.streams)
+            .map(|s| {
+                (
+                    s.id.clone(),
+                    parse_dest(&s.dest).unwrap_or(Ipv4Addr::new(239, 69, 0, 0)),
+                )
+            })
             .collect()
-    }
-
-    /// Checks done only for changes made through the API: a transmit
-    /// stream that is new, or whose name changed, must have a non-blank
-    /// name (an empty SDP `s=` line makes Dante ignore the flow). Existing
-    /// files with blank names still load.
-    pub fn validate_changes(&self, old: &Config) -> Result<(), ConfigError> {
-        for s in &self.tx_streams {
-            let unchanged = old
-                .tx_streams
-                .iter()
-                .any(|o| o.id == s.id && o.name == s.name);
-            if !unchanged && s.name.trim().is_empty() {
-                return Err(invalid(format!("{}: name must not be empty", s.id)));
-            }
-        }
-        Ok(())
-    }
-
-    /// A stream id not used by any stream: `{prefix}-{n}` with the
-    /// smallest n >= 1.
-    pub fn next_stream_id(&self, prefix: &str) -> String {
-        let used: HashSet<&str> = self
-            .tx_streams
-            .iter()
-            .map(|s| s.id.as_str())
-            .chain(self.rx_streams.iter().map(|s| s.id.as_str()))
-            .collect();
-        (1..)
-            .map(|n| format!("{prefix}-{n}"))
-            .find(|id| !used.contains(id.as_str()))
-            .expect("unbounded iterator")
     }
 }
 
-fn validate_id(id: &str) -> Result<(), ConfigError> {
+/// `max(12, round(ms × 48))`, at most 4800.
+pub fn rec_latency_frames(ms: f64) -> u32 {
+    ((ms * 48.0).round() as i64).clamp(12, 4800) as u32
+}
+
+/// Checks `rx_latency_ms` (SPEC 7.8 message).
+pub fn check_rx_latency(ms: f64) -> Result<(), String> {
+    if !ms.is_finite() || !(RX_LATENCY_MS_MIN..=RX_LATENCY_MS_MAX).contains(&ms) {
+        return Err("The receive buffer must be between 0.25 and 100 ms.".into());
+    }
+    Ok(())
+}
+
+/// Checks `playout_latency_ms` (SPEC 7.8 message).
+pub fn check_playout_latency(ms: f64) -> Result<(), String> {
+    if !ms.is_finite() || !(0.0..=PLAYOUT_LATENCY_MS_MAX).contains(&ms) {
+        return Err("The delay at the receiving device must be between 0 and 100 ms.".into());
+    }
+    Ok(())
+}
+
+/// Parses a channel key: decimal, no leading zeros.
+pub fn parse_channel_key(k: &str) -> Option<u32> {
+    if k.is_empty() || k.len() > 3 || k.starts_with('0') || !k.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    k.parse().ok()
+}
+
+/// A source or host key: URL-safe characters, 1..200 bytes.
+pub fn valid_key(k: &str) -> bool {
+    !k.is_empty()
+        && k.len() <= 200
+        && k.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+}
+
+/// One-line text of 1..max characters without control characters, not
+/// blank. `what` starts the message.
+pub fn check_short_text(s: &str, max: usize, what: &str) -> Result<(), ConfigError> {
+    if s.trim().is_empty() {
+        return Err(invalid(format!("{what} must not be empty.")));
+    }
+    if s.chars().count() > max || s.chars().any(char::is_control) {
+        return Err(invalid(format!(
+            "{what} must be at most {max} characters on one line."
+        )));
+    }
+    Ok(())
+}
+
+/// Checks a send name: 1..100 characters, one line, not blank.
+pub fn check_send_name(name: &str) -> Result<(), String> {
+    check_short_text(name, MAX_SEND_NAME_CHARS, "The send name").map_err(|e| e.to_string())
+}
+
+/// Checks a preset name: 1..64 characters, one line, no `/`.
+pub fn check_preset_name(name: &str) -> Result<(), String> {
+    check_short_text(name, MAX_SHORT_NAME_CHARS, "The preset name").map_err(|e| e.to_string())?;
+    if name.contains('/') {
+        return Err("A preset name may not contain /.".into());
+    }
+    Ok(())
+}
+
+/// A UDP port a stream may use.
+pub fn check_port(port: u16) -> Result<(), String> {
+    if port == 0 {
+        return Err("port must be 1..65535".into());
+    }
+    if RESERVED_UDP_PORTS.contains(&port) {
+        return Err(format!("port {port} is reserved for PTP/SAP"));
+    }
+    Ok(())
+}
+
+/// Checks a send/stream id: 1..64 of `A-Z a-z 0-9 - _ .`.
+pub fn validate_id(id: &str) -> Result<(), ConfigError> {
     let ok = !id.is_empty()
         && id.len() <= 64
         && id
@@ -441,13 +942,13 @@ fn validate_id(id: &str) -> Result<(), ConfigError> {
         Ok(())
     } else {
         Err(invalid(format!(
-            "invalid stream id {id:?} (1..64 characters of A-Z a-z 0-9 - _ .)"
+            "invalid id {id:?} (1..64 characters of A-Z a-z 0-9 - _ .)"
         )))
     }
 }
 
 fn validate_name(name: &str, id: &str) -> Result<(), ConfigError> {
-    if name.chars().count() > MAX_NAME_CHARS || name.contains(['\r', '\n', '\0']) {
+    if name.chars().count() > MAX_NAME_CHARS || name.chars().any(char::is_control) {
         return Err(invalid(format!(
             "{id}: name must be at most {MAX_NAME_CHARS} characters on one line"
         )));
@@ -459,11 +960,27 @@ fn validate_name(name: &str, id: &str) -> Result<(), ConfigError> {
 /// spaces, surrounding white space is trimmed, and the result is cut to
 /// [`MAX_NAME_CHARS`] characters (at a character boundary).
 pub fn name_from_sdp(s: &str) -> String {
+    clean_text(s, MAX_NAME_CHARS)
+}
+
+/// Control characters become spaces, trimmed, cut to `max` characters.
+pub fn clean_text(s: &str, max: usize) -> String {
     let clean: String = s
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
-    clean.trim().chars().take(MAX_NAME_CHARS).collect()
+    clean.trim().chars().take(max).collect::<String>().trim().to_owned()
+}
+
+/// The default `device_name`: the cleaned short hostname, else
+/// `EtherAudio`.
+pub fn default_device_name(hostname: &str) -> String {
+    let n = clean_text(hostname.split('.').next().unwrap_or(""), MAX_SHORT_NAME_CHARS);
+    if n.is_empty() {
+        "EtherAudio".into()
+    } else {
+        n
+    }
 }
 
 /// Rejects addresses a stream must not send to or receive from: the SAP
@@ -487,23 +1004,8 @@ pub fn check_stream_addr(ip: Ipv4Addr) -> Result<(), String> {
     Ok(())
 }
 
-fn check_channel_range(id: &str, first: u32, count: u32) -> Result<(), ConfigError> {
-    if !(1..=DEVICE_CHANNELS).contains(&first) {
-        return Err(invalid(format!(
-            "{id}: first_channel must be 1..{DEVICE_CHANNELS}"
-        )));
-    }
-    if count < 1 || first + count - 1 > DEVICE_CHANNELS {
-        return Err(invalid(format!(
-            "{id}: channels {first}..{} are outside 1..{DEVICE_CHANNELS}",
-            first as u64 + count as u64 - 1
-        )));
-    }
-    Ok(())
-}
-
 /// Parses a transmit destination: a unicast or multicast IPv4 address
-/// (not unspecified, broadcast or loopback-multicast nonsense).
+/// (not unspecified or broadcast).
 pub fn parse_dest(s: &str) -> Result<Ipv4Addr, String> {
     let ip: Ipv4Addr = s
         .trim()
@@ -515,8 +1017,8 @@ pub fn parse_dest(s: &str) -> Result<Ipv4Addr, String> {
     Ok(ip)
 }
 
-/// Parses `api.bind`. Only 127.0.0.1 is accepted in 0.0.1 (SPEC 7): the
-/// Host-header guard and the menu bar app only know that address.
+/// Parses `api.bind`. Only 127.0.0.1 is accepted (SPEC 7): the Host
+/// guard and the menu bar app only know that address.
 pub fn parse_api_bind(s: &str) -> Result<SocketAddr, String> {
     let addr: SocketAddr = s
         .parse()
@@ -524,7 +1026,7 @@ pub fn parse_api_bind(s: &str) -> Result<SocketAddr, String> {
     match addr {
         SocketAddr::V4(v4) if *v4.ip() == API_BIND_IP => Ok(addr),
         _ => Err(format!(
-            "api.bind {s} must be 127.0.0.1:PORT (no remote access in 0.0.1)"
+            "api.bind {s} must be 127.0.0.1:PORT (no remote access)"
         )),
     }
 }
@@ -533,9 +1035,15 @@ pub fn parse_api_bind(s: &str) -> Result<SocketAddr, String> {
 /// packet time 125 µs .. 8 ms.
 pub fn parse_rx_sdp(text: &str) -> Result<SdpStream, String> {
     if text.trim().is_empty() {
-        return Err("sdp is empty".into());
+        return Err("The SDP is empty.".into());
     }
     let sdp = SdpStream::parse(text).map_err(|e| format!("bad SDP: {e}"))?;
+    check_rx_sdp(&sdp)?;
+    Ok(sdp)
+}
+
+/// The receive checks of [`parse_rx_sdp`] on a parsed SDP.
+pub fn check_rx_sdp(sdp: &SdpStream) -> Result<(), String> {
     if sdp.sample_rate != 48_000 {
         return Err(format!(
             "sample rate {} Hz is not supported (48000 only)",
@@ -545,14 +1053,20 @@ pub fn parse_rx_sdp(text: &str) -> Result<SdpStream, String> {
     if !matches!(sdp.encoding, Encoding::L16 | Encoding::L24) {
         return Err("encoding must be L16 or L24".into());
     }
-    if sdp.channels < 1 || sdp.channels as u32 > DEVICE_CHANNELS {
+    if sdp.channels < 1 || sdp.channels as u32 > MAX_RX_STREAM_CHANNELS {
         return Err(format!("{} channels not supported (1..64)", sdp.channels));
     }
     if sdp.port == 0 {
         return Err("SDP port is 0".into());
     }
+    if RESERVED_UDP_PORTS.contains(&sdp.port) {
+        return Err(format!("port {} is reserved for PTP/SAP", sdp.port));
+    }
     if sdp.dest_ip.is_unspecified() {
         return Err("SDP destination address is 0.0.0.0".into());
+    }
+    if sdp.is_multicast() {
+        check_stream_addr(sdp.dest_ip)?;
     }
     let frames = sdp.frames_per_packet();
     if !(6..=384).contains(&frames) {
@@ -560,7 +1074,7 @@ pub fn parse_rx_sdp(text: &str) -> Result<SdpStream, String> {
             "packet time of {frames} frames is not supported (125 µs .. 8 ms)"
         ));
     }
-    Ok(sdp)
+    Ok(())
 }
 
 /// Default config path: macOS `/Library/Application Support/EtherAudio/
@@ -581,63 +1095,198 @@ pub fn default_config_path() -> PathBuf {
     base.join("etheraudio").join("config.json")
 }
 
+/// Paths of keys in `input` that the config model does not know: every
+/// key of `input` missing from `known` (the same document parsed and
+/// serialized again), recursively. Map-valued fields (names, labels) are
+/// data and survive the round trip, so they are never reported.
+pub fn unknown_fields(input: &Value, known: &Value) -> Vec<String> {
+    fn walk(a: &Value, b: &Value, path: &str, out: &mut Vec<String>) {
+        match (a, b) {
+            (Value::Object(x), Value::Object(y)) => {
+                for (k, v) in x {
+                    let p = if path.is_empty() {
+                        k.clone()
+                    } else {
+                        format!("{path}.{k}")
+                    };
+                    match y.get(k) {
+                        Some(w) => walk(v, w, &p, out),
+                        None => out.push(p),
+                    }
+                }
+            }
+            (Value::Array(x), Value::Array(y)) => {
+                for (i, (v, w)) in x.iter().zip(y).enumerate() {
+                    walk(v, w, &format!("{path}[{i}]"), out);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(input, known, "", &mut out);
+    out
+}
+
+/// True if a JSON config document is a 0.0.1 (version 1) file.
+pub fn is_v1(v: &Value) -> bool {
+    match v.get("version") {
+        Some(ver) => ver.as_u64() == Some(1),
+        None => v.get("tx_streams").is_some() || v.get("rx_streams").is_some(),
+    }
+}
+
+/// Parses a version 2 document strictly (for `PUT /api/v1/config`):
+/// unknown fields are an error.
+pub fn parse_strict(v: &Value) -> Result<Config, ConfigError> {
+    let cfg: Config =
+        serde_json::from_value(v.clone()).map_err(|e| ConfigError::Parse(e.to_string()))?;
+    let known = serde_json::to_value(&cfg).expect("config serializes");
+    let unknown = unknown_fields(v, &known);
+    if !unknown.is_empty() {
+        return Err(invalid(format!("unknown field {}", unknown.join(", "))));
+    }
+    Ok(cfg)
+}
+
 /// How [`load_or_create`] obtained the config.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum LoadOutcome {
-    /// The file existed and was valid.
-    Loaded,
+    /// The file existed and was valid (warnings: unknown fields ignored,
+    /// identity filled in).
+    Loaded { warnings: Vec<String> },
     /// No file existed; the initial config was written.
     Created,
+    /// A 0.0.1 file was migrated (SPEC 7.2); the original was copied to
+    /// `backup`.
+    Migrated { notes: Vec<String>, backup: PathBuf },
     /// The file could not be parsed or validated (the error message). It
     /// was renamed to the given path and the initial config was written in
     /// its place, so the engine (and its API) can still start.
     Replaced { error: String, moved_to: PathBuf },
 }
 
+fn unix_secs() -> u64 {
+    unix_ms() / 1000
+}
+
+/// The first free path among `base`, `base-<secs>`, `base-<secs>-1`, ...
+fn free_path(base: &str, with_secs: bool) -> PathBuf {
+    let secs = unix_secs();
+    let first = if with_secs {
+        PathBuf::from(format!("{base}-{secs}"))
+    } else {
+        PathBuf::from(base)
+    };
+    if !first.exists() {
+        return first;
+    }
+    let p = PathBuf::from(format!("{base}-{secs}"));
+    if !p.exists() {
+        return p;
+    }
+    (1..)
+        .map(|n| PathBuf::from(format!("{base}-{secs}-{n}")))
+        .find(|p| !p.exists())
+        .expect("unbounded")
+}
+
 /// Loads the config at `path`, creating it with [`Config::initial`] if it
-/// does not exist. An existing file that cannot be parsed or validated is
-/// renamed to `config.json.bad-<unix seconds>` (never deleted) and replaced
-/// by the initial config: a daemon that exits on a bad file would restart
-/// forever under launchd with its API down, so the UI could not fix it.
-/// Only I/O errors (unreadable file, unwritable directory) are fatal.
+/// does not exist and migrating a 0.0.1 file (SPEC 7.2). An existing file
+/// that cannot be parsed or validated (after migration) is renamed to
+/// `config.json.bad-<unix seconds>` (never deleted) and replaced by the
+/// initial config: a daemon that exits on a bad file would restart forever
+/// under launchd with its API down. Only I/O errors are fatal.
 pub fn load_or_create(path: &Path, hostname: &str) -> Result<(Config, LoadOutcome), ConfigError> {
-    match fs::read_to_string(path) {
-        Ok(text) => {
-            let error = match Config::from_json(&text).and_then(|c| c.validate().map(|_| c)) {
-                Ok(cfg) => return Ok((cfg, LoadOutcome::Loaded)),
-                Err(e) => e.to_string(),
-            };
-            let secs = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let mut moved_to = PathBuf::from(format!("{}.bad-{secs}", path.display()));
-            let mut n = 1;
-            while moved_to.exists() {
-                moved_to = PathBuf::from(format!("{}.bad-{secs}-{n}", path.display()));
-                n += 1;
-            }
-            fs::rename(path, &moved_to).map_err(|source| ConfigError::Io {
-                op: "rename invalid config",
-                path: path.display().to_string(),
-                source,
-            })?;
-            let cfg = Config::initial(hostname);
-            save_atomic(path, &cfg)?;
-            Ok((cfg, LoadOutcome::Replaced { error, moved_to }))
-        }
+    let text = match fs::read_to_string(path) {
+        Ok(t) => t,
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             let cfg = Config::initial(hostname);
             cfg.validate()?;
             save_atomic(path, &cfg)?;
-            Ok((cfg, LoadOutcome::Created))
+            return Ok((cfg, LoadOutcome::Created));
         }
-        Err(e) => Err(ConfigError::Io {
-            op: "read",
-            path: path.display().to_string(),
-            source: e,
-        }),
+        Err(e) => {
+            return Err(ConfigError::Io {
+                op: "read",
+                path: path.display().to_string(),
+                source: e,
+            })
+        }
+    };
+    let error = match load_text(&text, hostname) {
+        Ok(Loaded::V2 { cfg, warnings, changed }) => {
+            if changed {
+                save_atomic(path, &cfg)?;
+            }
+            return Ok((cfg, LoadOutcome::Loaded { warnings }));
+        }
+        Ok(Loaded::Migrated { cfg, notes }) => {
+            let backup = free_path(&format!("{}.v1-backup", path.display()), false);
+            fs::copy(path, &backup).map_err(|source| ConfigError::Io {
+                op: "back up 0.0.1 config",
+                path: backup.display().to_string(),
+                source,
+            })?;
+            save_atomic(path, &cfg)?;
+            return Ok((cfg, LoadOutcome::Migrated { notes, backup }));
+        }
+        Err(e) => e.to_string(),
+    };
+    let moved_to = free_path(&format!("{}.bad", path.display()), true);
+    fs::rename(path, &moved_to).map_err(|source| ConfigError::Io {
+        op: "rename invalid config",
+        path: path.display().to_string(),
+        source,
+    })?;
+    let cfg = Config::initial(hostname);
+    save_atomic(path, &cfg)?;
+    Ok((cfg, LoadOutcome::Replaced { error, moved_to }))
+}
+
+/// Result of [`load_text`].
+pub enum Loaded {
+    V2 {
+        cfg: Config,
+        warnings: Vec<String>,
+        /// Identity fields were filled in: save the file.
+        changed: bool,
+    },
+    Migrated {
+        cfg: Config,
+        notes: Vec<String>,
+    },
+}
+
+/// Parses a config document (file text): migrates version 1, parses
+/// version 2 leniently (unknown fields become warnings), fills in the
+/// identity, normalizes and validates.
+pub fn load_text(text: &str, hostname: &str) -> Result<Loaded, ConfigError> {
+    let v: Value = serde_json::from_str(text).map_err(|e| ConfigError::Parse(e.to_string()))?;
+    if !v.is_object() {
+        return Err(ConfigError::Parse("the config is not a JSON object".into()));
     }
+    if is_v1(&v) {
+        let (cfg, notes) = crate::migrate::v1_to_v2(&v, hostname)?;
+        return Ok(Loaded::Migrated { cfg, notes });
+    }
+    let mut cfg: Config =
+        serde_json::from_value(v.clone()).map_err(|e| ConfigError::Parse(e.to_string()))?;
+    let known = serde_json::to_value(&cfg).expect("config serializes");
+    let warnings: Vec<String> = unknown_fields(&v, &known)
+        .into_iter()
+        .map(|f| format!("unknown config field {f} ignored"))
+        .collect();
+    let before = cfg.clone();
+    cfg.fill_identity(hostname);
+    cfg.normalize();
+    cfg.validate()?;
+    let changed = cfg != before;
+    Ok(Loaded::V2 {
+        cfg,
+        warnings,
+        changed,
+    })
 }
 
 /// Writes the config atomically: a temp file in the same directory,
@@ -682,342 +1331,319 @@ pub fn hostname() -> String {
     // (we also bound the search to the buffer).
     let rc = unsafe { libc::gethostname(buf.as_mut_ptr().cast(), buf.len() - 1) };
     if rc != 0 {
-        return "etheraudio".into();
+        return "EtherAudio".into();
     }
     let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
     let full = String::from_utf8_lossy(&buf[..end]).into_owned();
-    let short = full.split('.').next().unwrap_or("").trim().to_owned();
-    if short.is_empty() {
-        "etheraudio".into()
-    } else {
-        short
-    }
+    default_device_name(&full)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const SDP: &str = "v=0\r\no=- 1 1 IN IP4 192.168.1.10\r\ns=Test\r\nc=IN IP4 239.69.1.1/16\r\nt=0 0\r\nm=audio 5004 RTP/AVP 98\r\na=rtpmap:98 L24/48000/8\r\na=ptime:1\r\n";
-
-    fn rx(id: &str, first: u32) -> RxStreamConfig {
-        RxStreamConfig {
-            id: id.into(),
-            name: "r".into(),
-            enabled: true,
-            first_channel: first,
-            sdp: SDP.into(),
-        }
+    fn base() -> Config {
+        let mut c = Config::initial("studio");
+        c.assign_auto_dests(Ipv4Addr::new(10, 0, 0, 20)).unwrap();
+        c
     }
 
     #[test]
     fn initial_config_matches_spec() {
-        let c = Config::initial("studio");
+        let c = Config::initial("studio.local");
         c.validate().unwrap();
-        let v: serde_json::Value = serde_json::from_str(&c.to_json_pretty()).unwrap();
-        assert_eq!(v["version"], 1);
-        assert_eq!(v["device_name"], "EtherAudio");
-        assert_eq!(v["interface"], "");
+        let v: Value = serde_json::from_str(&c.to_json_pretty()).unwrap();
+        assert_eq!(v["version"], 2);
+        assert!(valid_node_id(v["node_id"].as_str().unwrap()));
+        assert_eq!(v["device_name"], "studio");
+        assert_eq!(v["channels"]["outputs"], 64);
+        assert_eq!(v["channels"]["inputs"], 64);
         assert_eq!(v["rx_latency_ms"], 5.0);
-        assert_eq!(v["ptp"]["mode"], "auto");
-        assert_eq!(v["ptp"]["priority1"], 250);
+        assert_eq!(v["playout_latency_ms"], 5.0);
+        assert_eq!(v["next_send_seq"], 2);
+        assert_eq!(v["routing_locked"], false);
+        assert_eq!(v["sends"][0]["id"], "send-1");
+        assert_eq!(v["sends"][0]["name"], "studio");
+        assert_eq!(v["sends"][0]["slots"], serde_json::json!([1, 2, 3, 4, 5, 6, 7, 8]));
+        assert_eq!(v["sends"][0]["streams"][0]["id"], "send-1.1");
+        assert_eq!(v["sends"][0]["streams"][0]["name"], Value::Null);
         assert_eq!(v["api"]["bind"], "127.0.0.1:47800");
-        assert_eq!(v["tx_streams"][0]["id"], "tx-1");
-        assert_eq!(v["tx_streams"][0]["name"], "studio 1-8");
-        assert_eq!(v["tx_streams"][0]["channels"], 8);
-        assert_eq!(v["tx_streams"][0]["port"], 5004);
-        assert_eq!(v["rx_streams"].as_array().unwrap().len(), 0);
-        assert_eq!(c.rx_latency_samples(), 240);
+        assert_eq!(c.rec_latency_frames(), 240);
+        assert_eq!(c.play_latency_frames(), 240);
+        assert_ne!(Config::initial("a").node_id, Config::initial("a").node_id);
     }
 
     #[test]
-    fn missing_fields_take_defaults() {
-        let c = Config::from_json(r#"{"tx_streams":[{"id":"a","name":"x"}]}"#).unwrap();
-        assert_eq!(c.version, 1);
-        assert_eq!(c.tx_streams[0].channels, 8);
-        assert!(c.tx_streams[0].enabled);
-        c.validate().unwrap();
-        assert!(Config::from_json("{\"version\": \"x\"}").is_err());
+    fn latency_frames() {
+        assert_eq!(rec_latency_frames(0.25), 12);
+        assert_eq!(rec_latency_frames(0.1), 12);
+        assert_eq!(rec_latency_frames(100.0), 4800);
+        assert_eq!(rec_latency_frames(7.5), 360);
     }
 
     #[test]
-    fn validation_errors() {
-        let base = Config::initial("h");
+    fn unknown_fields_are_found() {
+        let v = serde_json::json!({"version": 2, "bogus": 1, "ptp": {"mode": "auto", "x": 2},
+            "channel_names": {"outputs": {"1": "Kick"}}, "sends": [{"id": "a", "zz": 1}]});
+        let cfg: Config = serde_json::from_value(v.clone()).unwrap();
+        let known = serde_json::to_value(&cfg).unwrap();
+        let mut u = unknown_fields(&v, &known);
+        u.sort();
+        assert_eq!(u, ["bogus", "ptp.x", "sends[0].zz"]);
+        assert!(parse_strict(&v).unwrap_err().to_string().contains("bogus"));
+        assert!(is_v1(&serde_json::json!({"tx_streams": []})));
+        assert!(is_v1(&serde_json::json!({"version": 1})));
+        assert!(!is_v1(&serde_json::json!({"version": 2, "tx_streams": []})));
+        assert!(!is_v1(&serde_json::json!({})));
+    }
+
+    #[test]
+    fn validation_rules() {
+        let b = base();
+        b.validate().unwrap();
         let check = |f: &dyn Fn(&mut Config)| {
-            let mut c = base.clone();
+            let mut c = b.clone();
             f(&mut c);
             c.validate().unwrap_err().to_string()
         };
-        assert!(check(&|c| c.tx_streams[0].channels = 9).contains("channels"));
-        assert!(check(&|c| c.tx_streams[0].channels = 0).contains("channels"));
-        assert!(check(&|c| c.tx_streams[0].first_channel = 0).contains("first_channel"));
-        assert!(check(&|c| c.tx_streams[0].first_channel = 60).contains("outside"));
-        assert!(check(&|c| c.tx_streams[0].dest = "1.2.3".into()).contains("IPv4"));
-        assert!(check(&|c| c.tx_streams[0].dest = "0.0.0.0".into()).contains("usable"));
-        assert!(check(&|c| c.tx_streams[0].port = 0).contains("port"));
-        assert!(check(&|c| c.tx_streams[0].id = "a b".into()).contains("id"));
-        assert!(check(&|c| c.tx_streams.push(c.tx_streams[0].clone())).contains("duplicate"));
+        assert!(check(&|c| c.version = 1).contains("version"));
+        assert!(check(&|c| c.node_id = "ABCDEF0123456789".into()).contains("node_id"));
+        assert!(check(&|c| c.node_id = "abc".into()).contains("node_id"));
+        assert!(check(&|c| c.device_name = " ".into()).contains("empty"));
+        assert!(check(&|c| c.device_name = "a\nb".into()).contains("one line"));
+        assert!(check(&|c| c.device_name = "x".repeat(65)).contains("64"));
+        assert!(check(&|c| c.channels.outputs = 0).contains("between 1 and 256"));
+        assert!(check(&|c| c.channels.inputs = 257).contains("between 1 and 256"));
+        assert!(check(&|c| c.rx_latency_ms = 0.2).contains("receive buffer"));
+        assert!(check(&|c| c.rx_latency_ms = f64::NAN).contains("receive buffer"));
+        assert!(check(&|c| c.playout_latency_ms = -1.0).contains("receiving device"));
+        assert!(check(&|c| c.playout_latency_ms = 100.5).contains("receiving device"));
         assert!(check(&|c| c.ptp.mode = "boss".into()).contains("ptp.mode"));
-        assert!(check(&|c| c.ptp.domain = 200).contains("domain"));
-        assert!(check(&|c| c.api.bind = "0.0.0.0:47800".into()).contains("127"));
-        assert!(check(&|c| c.api.bind = "nope".into()).contains("api.bind"));
-        assert!(check(&|c| c.rx_latency_ms = 0.0).contains("rx_latency_ms"));
-        assert!(check(&|c| c.rx_latency_ms = f64::NAN).contains("rx_latency_ms"));
-        assert!(check(&|c| c.version = 2).contains("version"));
-        assert!(check(&|c| c.rx_streams.push(rx("tx-1", 1))).contains("duplicate"));
-        assert!(check(&|c| c.rx_streams.push(rx("r1", 58))).contains("outside"));
+        assert!(check(&|c| c.api.bind = "0.0.0.0:1".into()).contains("127"));
+        assert!(check(&|c| c.next_send_seq = 0).contains("next_send_seq"));
+        // Channel names.
         assert!(check(&|c| {
-            let mut r = rx("r1", 1);
-            r.sdp = "garbage".into();
-            c.rx_streams.push(r)
+            c.channel_names.outputs.insert("01".into(), "x".into());
         })
-        .contains("SDP"));
+        .contains("not a channel number"));
         assert!(check(&|c| {
-            let mut r = rx("r1", 1);
-            r.sdp = SDP.replace("48000", "44100");
-            c.rx_streams.push(r)
+            c.channel_names.inputs.insert("65".into(), "x".into());
         })
-        .contains("44100"));
-        let mut ok = base.clone();
-        ok.rx_streams.push(rx("r1", 57));
+        .contains("does not exist"));
+        assert!(check(&|c| {
+            c.channel_names.inputs.insert("2".into(), "x".repeat(33));
+        })
+        .contains("32"));
+        // Sends.
+        assert!(check(&|c| c.sends[0].id = "a b".into()).contains("invalid id"));
+        assert!(check(&|c| c.sends[0].name = " ".into()).contains("empty"));
+        assert!(check(&|c| c.sends[0].channels_per_stream = 9).contains("channels_per_stream"));
+        assert!(check(&|c| c.sends[0].slots[1] = Some(1)).contains("twice"));
+        assert!(check(&|c| c.sends[0].slots[1] = Some(65)).contains("Output 65 does not exist"));
+        assert!(check(&|c| c.sends[0].slots.push(None)).contains("last place"));
+        assert!(check(&|c| c.sends[0].slots = vec![]).contains("1..256"));
+        assert!(check(&|c| c.sends[0].slots.push(Some(9))).contains("need 2 streams"));
+        assert!(check(&|c| c.sends[0].port = 319).contains("reserved"));
+        assert!(check(&|c| c.sends[0].streams[0].port = 9875).contains("reserved"));
+        assert!(check(&|c| c.sends[0].streams[0].part = 2).contains("in order"));
+        assert!(check(&|c| c.sends[0].streams[0].dest = "239.255.255.255".into()).contains("reserved"));
+        assert!(check(&|c| c.sends[0].streams[0].dest = "1.2.3".into()).contains("IPv4"));
+        assert!(check(&|c| c.sends[0].streams[0].name = Some("".into())).contains("empty"));
+        assert!(check(&|c| {
+            let mut s = c.sends[0].clone();
+            s.id = "send-9".into();
+            s.name = "STUDIO ".into();
+            s.streams[0].id = "x".into();
+            s.streams[0].dest = "239.1.1.1".into();
+            c.sends.push(s);
+        })
+        .contains("already a send called"));
+        assert!(check(&|c| {
+            let mut s = c.sends[0].clone();
+            s.id = "send-9".into();
+            s.name = "Other".into();
+            s.streams[0].dest = "239.1.1.1".into();
+            c.sends.push(s);
+        })
+        .contains("duplicate stream id"));
+        assert!(check(&|c| {
+            let mut s = c.sends[0].clone();
+            s.id = "send-9".into();
+            s.name = "Other".into();
+            s.streams[0].id = "x".into();
+            c.sends.push(s);
+        })
+        .contains("already sends to"));
+        assert!(check(&|c| c.retired_streams.push(RetiredStream {
+            id: "send-1.1".into(),
+            dest: "239.1.1.1".into(),
+            port: 5004,
+            retired_unix_ms: 1
+        }))
+        .contains("duplicate stream id"));
+        // Limits.
+        assert!(check(&|c| {
+            for i in 0..64 {
+                let mut s = c.sends[0].clone();
+                s.id = format!("s{i}");
+                s.name = format!("n{i}");
+                s.streams[0].id = format!("s{i}.1");
+                s.streams[0].dest = String::new();
+                c.sends.push(s);
+            }
+        })
+        .contains("at most 64 sends"));
+        assert!(check(&|c| {
+            for i in 0..33 {
+                c.presets.push(Preset {
+                    name: format!("p{i}"),
+                    ..Preset::default()
+                });
+            }
+        })
+        .contains("32 presets"));
+        assert!(check(&|c| {
+            for i in 0..513 {
+                c.host_labels.insert(format!("ip-{i}"), "x".into());
+            }
+        })
+        .contains("512"));
+        // Presets.
+        assert!(check(&|c| c.presets.push(Preset {
+            name: "a/b".into(),
+            ..Preset::default()
+        }))
+        .contains("/"));
+        assert!(check(&|c| {
+            for n in ["Sunday", "SUNDAY"] {
+                c.presets.push(Preset {
+                    name: n.into(),
+                    ..Preset::default()
+                });
+            }
+        })
+        .contains("already a preset"));
+        // Routes.
+        let local = b.local_key("send-1");
+        assert!(check(&|c| c.routes.push(Route {
+            input: 65,
+            source: local.clone(),
+            channel: 1
+        }))
+        .contains("Input 65 does not exist"));
+        assert!(check(&|c| c.routes.push(Route {
+            input: 1,
+            source: "aes67-x".into(),
+            channel: 1
+        }))
+        .contains("no source"));
+        assert!(check(&|c| {
+            for _ in 0..2 {
+                c.routes.push(Route {
+                    input: 3,
+                    source: local.clone(),
+                    channel: 1,
+                });
+            }
+        })
+        .contains("two routes"));
+        let mut ok = b.clone();
+        ok.routes.push(Route {
+            input: 9,
+            source: local.clone(),
+            channel: 8,
+        });
         ok.validate().unwrap();
+        assert!(ok.local_send_by_key(&local).is_some());
+        assert!(ok.local_send_by_key("ea-0000000000000000-send-1").is_none());
     }
 
     #[test]
-    fn unicast_rx_port_conflict() {
-        let uni = SDP.replace("239.69.1.1/16", "10.0.0.5");
+    fn auto_dests_skip_retired_and_reuse_own_retired() {
+        let ip = Ipv4Addr::new(10, 0, 0, 20);
         let mut c = Config::initial("h");
-        for id in ["a", "b"] {
-            let mut r = rx(id, 1);
-            r.sdp = uni.clone();
-            c.rx_streams.push(r);
-        }
-        assert!(c.validate().unwrap_err().to_string().contains("port 5004"));
-        c.rx_streams[1].enabled = false;
-        c.validate().unwrap();
-    }
-
-    #[test]
-    fn auto_dest_and_ids() {
-        let ip = Ipv4Addr::new(192, 168, 1, 23);
-        let mut c = Config::initial("h");
-        assert_eq!(c.resolved_tx_dests(ip), vec![Ipv4Addr::new(239, 69, 23, 1)]);
-        // Resolving does not change the config; assigning does.
-        assert_eq!(c.tx_streams[0].dest, "");
-        assert!(c.assign_auto_dests(ip).unwrap());
-        assert_eq!(c.tx_streams[0].dest, "239.69.23.1");
-        assert!(!c.assign_auto_dests(ip).unwrap());
-        assert_eq!(c.next_stream_id("tx"), "tx-2");
-        assert_eq!(c.next_stream_id("rx"), "rx-1");
-    }
-
-    fn tx(id: &str, dest: &str) -> TxStreamConfig {
-        TxStreamConfig {
-            id: id.into(),
-            name: id.into(),
-            dest: dest.into(),
-            ..TxStreamConfig::default()
-        }
-    }
-
-    #[test]
-    fn auto_dests_are_resolved_once_and_stay_stable() {
-        // SPEC 7: the lowest unused 239.69.{o4}.n, saved in the config, so
-        // deleting another stream never moves an address.
-        let ip = Ipv4Addr::new(10, 0, 0, 23);
-        let mut c = Config {
-            tx_streams: vec![tx("tx-1", ""), tx("tx-2", "")],
-            ..Config::default()
-        };
-        assert!(c.assign_auto_dests(ip).unwrap());
-        assert_eq!(c.tx_streams[0].dest, "239.69.23.1");
-        assert_eq!(c.tx_streams[1].dest, "239.69.23.2");
-        c.validate().unwrap();
-        // Delete tx-1: tx-2 keeps its address.
-        c.tx_streams.remove(0);
-        assert!(!c.assign_auto_dests(ip).unwrap());
-        assert_eq!(c.tx_streams[0].dest, "239.69.23.2");
-        assert_eq!(c.resolved_tx_dests(ip), vec![Ipv4Addr::new(239, 69, 23, 2)]);
-        // A new automatic stream takes the lowest free value (the freed .1).
-        c.tx_streams.push(tx("tx-3", ""));
+        c.retired_streams.push(RetiredStream {
+            id: "old.1".into(),
+            dest: "239.69.20.1".into(),
+            port: 5004,
+            retired_unix_ms: 1,
+        });
         c.assign_auto_dests(ip).unwrap();
-        assert_eq!(c.tx_streams[1].dest, "239.69.23.1");
-        // Manual destinations are skipped by the automatic choice.
-        let mut c = Config {
-            tx_streams: vec![
-                tx("a", "239.69.23.1"),
-                tx("b", ""),
-                tx("c", "239.69.23.3"),
-                tx("d", ""),
-            ],
-            ..Config::default()
-        };
-        c.assign_auto_dests(ip).unwrap();
-        let d: Vec<_> = c.tx_streams.iter().map(|s| s.dest.as_str()).collect();
-        assert_eq!(
-            d,
-            ["239.69.23.1", "239.69.23.2", "239.69.23.3", "239.69.23.4"]
-        );
-        c.validate().unwrap();
-        // Exhausted range: an error, never .255 or a duplicate.
-        let mut c = Config {
-            tx_streams: (1..=254)
-                .map(|n| tx(&format!("s{n}"), &format!("239.69.23.{n}")))
-                .collect(),
-            ..Config::default()
-        };
-        c.tx_streams.push(tx("x", ""));
-        assert!(c
-            .assign_auto_dests(ip)
-            .unwrap_err()
-            .to_string()
-            .contains("no free"));
-    }
-
-    /// R3-NET-2: groups other senders announce are skipped (on any port);
-    /// only when nothing else is left is one of them used.
-    #[test]
-    fn auto_dests_skip_groups_announced_by_other_senders() {
-        let ip = Ipv4Addr::new(169, 254, 10, 23);
-        let avoid: HashSet<Ipv4Addr> =
-            [Ipv4Addr::new(239, 69, 23, 1), Ipv4Addr::new(239, 69, 23, 3)]
-                .into_iter()
-                .collect();
-        let mut c = Config {
-            tx_streams: vec![tx("a", ""), tx("b", "")],
-            ..Config::default()
-        };
-        assert!(c.assign_auto_dests_avoiding(ip, &avoid).unwrap());
-        let d: Vec<_> = c.tx_streams.iter().map(|s| s.dest.as_str()).collect();
-        assert_eq!(d, ["239.69.23.2", "239.69.23.4"]);
-        // Concrete addresses stay, also when another sender appears on them.
-        let avoid2: HashSet<Ipv4Addr> = [Ipv4Addr::new(239, 69, 23, 2)].into_iter().collect();
-        assert!(!c.assign_auto_dests_avoiding(ip, &avoid2).unwrap());
-        assert_eq!(c.tx_streams[0].dest, "239.69.23.2");
-        // Everything else taken: the remote group is used rather than failing.
-        let mut c = Config {
-            tx_streams: (2..=254)
-                .map(|n| tx(&format!("s{n}"), &format!("239.69.23.{n}")))
-                .collect(),
-            ..Config::default()
-        };
-        c.tx_streams.push(tx("x", ""));
-        c.assign_auto_dests_avoiding(ip, &avoid).unwrap();
-        assert_eq!(c.tx_streams.last().unwrap().dest, "239.69.23.1");
+        assert_eq!(c.sends[0].streams[0].dest, "239.69.20.2");
+        // A re-created part with the retired id takes its address back.
+        c.sends[0].streams[0].id = "old.1".into();
+        c.retired_streams[0].id = "old.1".into();
+        c.sends[0].streams[0].dest.clear();
+        c.sends[0].streams[0].port = 5006;
+        let mut c2 = c.clone();
+        c2.assign_auto_dests(ip).unwrap();
+        assert_eq!(c2.sends[0].streams[0].dest, "239.69.20.1");
+        assert_eq!(c2.sends[0].streams[0].port, 5004);
+        assert!(c2.retired_streams.is_empty());
+        // Avoid announced groups unless nothing else is left.
+        let mut c3 = Config::initial("h");
+        let avoid: HashSet<_> = [Ipv4Addr::new(239, 69, 20, 1)].into();
+        c3.assign_auto_dests_avoiding(ip, &avoid).unwrap();
+        assert_eq!(c3.sends[0].streams[0].dest, "239.69.20.2");
+        let resolved = Config::initial("h").resolved_dests(ip);
+        assert_eq!(resolved["send-1.1"], Ipv4Addr::new(239, 69, 20, 1));
     }
 
     #[test]
-    fn duplicate_and_reserved_destinations() {
-        let mut c = Config {
-            tx_streams: vec![tx("a", "239.69.23.2"), tx("b", "239.69.23.2")],
-            ..Config::default()
-        };
-        assert!(c
-            .validate()
-            .unwrap_err()
-            .to_string()
-            .contains("already sends"));
-        c.tx_streams[1].port = 5006;
-        c.validate().unwrap();
-        for bad in [
-            "239.255.255.255",
-            "224.2.127.254",
-            "224.0.1.129",
-            "224.0.0.251",
-            "240.1.2.3",
-        ] {
-            c.tx_streams[1].dest = bad.into();
-            assert!(c.validate().is_err(), "{bad} accepted");
-        }
-        c.tx_streams[1].dest = "239.69.23.9".into();
-        for port in [319, 320, 9875] {
-            c.tx_streams[1].port = port;
-            assert!(c.validate().unwrap_err().to_string().contains("reserved"));
-        }
-        // Unicast destinations (including loopback, for local tests) are fine.
-        c.tx_streams[1].port = 5004;
-        c.tx_streams[1].dest = "127.0.0.1".into();
-        c.validate().unwrap();
-        // Receive streams on PTP/SAP ports or groups are rejected.
-        let mut r = rx("r1", 1);
-        r.sdp = SDP.replace("m=audio 5004", "m=audio 9875");
-        c.rx_streams.push(r);
-        assert!(c.validate().unwrap_err().to_string().contains("reserved"));
-        c.rx_streams[0].sdp = SDP.replace("239.69.1.1/16", "239.255.255.255/16");
-        assert!(c.validate().is_err());
-    }
-
-    #[test]
-    fn names() {
-        let mut c = Config::initial("h");
-        c.tx_streams[0].name = "é".repeat(MAX_NAME_CHARS);
-        c.validate().unwrap();
-        c.tx_streams[0].name.push('é');
-        assert!(c.validate().unwrap_err().to_string().contains("characters"));
-        assert_eq!(
-            name_from_sdp(&"é".repeat(200)).chars().count(),
-            MAX_NAME_CHARS
-        );
-        assert_eq!(name_from_sdp("  a\tb\u{7}c "), "a b c");
-        // Blank tx names are rejected for API changes, but load still works.
-        let old = Config::initial("h");
-        let mut c = old.clone();
-        c.tx_streams[0].name = "  ".into();
-        c.validate().unwrap();
-        assert!(c
-            .validate_changes(&old)
-            .unwrap_err()
-            .to_string()
-            .contains("empty"));
-        assert!(c.validate_changes(&c.clone()).is_ok());
-    }
-
-    #[test]
-    fn api_bind_is_127_0_0_1_only() {
-        assert!(parse_api_bind("127.0.0.1:47815").is_ok());
-        assert!(parse_api_bind("127.0.0.2:47815").is_err());
-        assert!(parse_api_bind("0.0.0.0:47800").is_err());
-    }
-
-    #[test]
-    fn save_and_load_roundtrip() {
+    fn load_save_create_replace() {
         let dir = std::env::temp_dir().join(format!("ea-cfg-test-{}", std::process::id()));
-        let path = dir.join("sub").join("config.json");
         let _ = fs::remove_dir_all(&dir);
-        let (c, outcome) = load_or_create(&path, "box").unwrap();
+        let path = dir.join("sub").join("config.json");
+        let (c1, outcome) = load_or_create(&path, "box").unwrap();
         assert_eq!(outcome, LoadOutcome::Created);
-        assert_eq!(c.tx_streams[0].name, "box 1-8");
+        assert!(path.exists());
         let (c2, outcome) = load_or_create(&path, "other").unwrap();
-        assert_eq!(outcome, LoadOutcome::Loaded);
-        assert_eq!(c, c2);
-        let mut c3 = c2.clone();
-        c3.rx_latency_ms = 7.5;
-        save_atomic(&path, &c3).unwrap();
+        assert_eq!(outcome, LoadOutcome::Loaded { warnings: vec![] });
+        assert_eq!(c1, c2);
+        // Unknown fields are ignored with a warning; a missing node id is
+        // generated and saved.
+        let mut v = serde_json::to_value(&c2).unwrap();
+        v["extra"] = serde_json::json!(1);
+        v.as_object_mut().unwrap().remove("node_id");
+        fs::write(&path, v.to_string()).unwrap();
+        let (c3, outcome) = load_or_create(&path, "x").unwrap();
+        let LoadOutcome::Loaded { warnings } = outcome else {
+            panic!()
+        };
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(valid_node_id(&c3.node_id));
         let (c4, _) = load_or_create(&path, "x").unwrap();
-        assert_eq!(c4.rx_latency_ms, 7.5);
-        // No temp files left behind.
-        let names: Vec<_> = fs::read_dir(path.parent().unwrap())
-            .unwrap()
-            .map(|e| e.unwrap().file_name())
-            .collect();
-        assert_eq!(names.len(), 1);
-        // An invalid file is moved aside (never deleted) and replaced by
-        // the defaults, so the engine and its API still start.
-        for bad in ["{ broken", "", "{\"version\": 1, \"rx_latency_ms\": 0}"] {
+        assert_eq!(c4.node_id, c3.node_id, "generated id was saved");
+        for bad in ["{ broken", "", "{\"version\": 2, \"rx_latency_ms\": 0}", "[1]"] {
             fs::write(&path, bad).unwrap();
             let (c5, outcome) = load_or_create(&path, "x").unwrap();
             let LoadOutcome::Replaced { error, moved_to } = outcome else {
                 panic!("not replaced: {bad:?}");
             };
             assert!(!error.is_empty());
+            assert!(moved_to.to_string_lossy().contains(".bad-"));
             assert_eq!(fs::read_to_string(&moved_to).unwrap(), bad);
-            assert_eq!(c5, Config::initial("x"));
-            let (c6, outcome) = load_or_create(&path, "y").unwrap();
-            assert_eq!(outcome, LoadOutcome::Loaded);
-            assert_eq!(c6, c5);
+            assert_eq!(c5.sends[0].id, "send-1");
             fs::remove_file(&moved_to).unwrap();
         }
+        let names: Vec<_> = fs::read_dir(path.parent().unwrap())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names.len(), 1, "{names:?}");
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn normalize_removes_empty_names() {
+        let mut c = base();
+        c.channel_names.outputs.insert("1".into(), " Kick ".into());
+        c.channel_names.outputs.insert("2".into(), "  ".into());
+        c.host_labels.insert("ip-1".into(), "".into());
+        c.normalize();
+        assert_eq!(c.channel_names.output(1), Some("Kick"));
+        assert_eq!(c.channel_names.output(2), None);
+        assert!(c.host_labels.is_empty());
     }
 
     #[test]
@@ -1025,5 +1651,8 @@ mod tests {
         let h = hostname();
         assert!(!h.is_empty());
         assert!(!h.contains('.'));
+        assert_eq!(default_device_name("foh-mac.local"), "foh-mac");
+        assert_eq!(default_device_name(""), "EtherAudio");
+        assert_eq!(default_device_name("a\u{1b}b"), "a b");
     }
 }

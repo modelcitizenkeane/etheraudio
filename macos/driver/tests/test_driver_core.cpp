@@ -14,6 +14,7 @@
 #include "DriverCore.hpp"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cinttypes>
 #include <cstdio>
@@ -56,31 +57,45 @@ int g_checks = 0;
         }                                                                                \
     } while (0)
 
+/// Channel counts of the regions the play/rec tests create. main() runs those
+/// tests for several shapes (SPEC 13.7: P = 64 and P = 3, P != R).
+uint32_t g_play = 64;
+uint32_t g_rec = 64;
+
 /// A heap-allocated, 64-byte aligned, zeroed fake shared memory region with an
-/// initialised header, as the engine would create it.
+/// initialised v2 header, as the engine would create it.
 struct FakeRegion
 {
     void* base = nullptr;
+    uint32_t play = 0;
+    uint32_t rec = 0;
+    uint64_t size = 0;
 
-    FakeRegion()
+    explicit FakeRegion(uint32_t p = g_play, uint32_t r = g_rec)
+        : play(p)
+        , rec(r)
+        , size(ea_shm_total_size(p, r))
     {
-        base = std::aligned_alloc(64, EA_SHM_TOTAL_SIZE);
+        base = std::aligned_alloc(64, size_t(size));
         if (!base) {
             std::abort();
         }
-        std::memset(base, 0, EA_SHM_TOTAL_SIZE);
+        std::memset(base, 0, size_t(size));
         auto* h = header();
         h->version = EA_SHM_VERSION;
         h->header_size = EA_SHM_HEADER_SIZE;
         h->sample_rate = EA_SAMPLE_RATE;
-        h->channels_play = EA_MAX_CHANNELS;
-        h->channels_rec = EA_MAX_CHANNELS;
+        h->channels_play = p;
+        h->channels_rec = r;
         h->ring_frames = EA_RING_FRAMES;
         h->flags = 0;
         h->play_ring_offset = EA_PLAY_RING_OFFSET;
-        h->rec_ring_offset = EA_REC_RING_OFFSET;
-        h->total_size = EA_SHM_TOTAL_SIZE;
+        h->rec_ring_offset = ea_shm_rec_ring_offset(p);
+        h->total_size = ea_shm_total_size(p, r);
         h->engine_instance = 0x1122334455667788ull;
+        h->rec_latency_frames.store(EA_DEFAULT_REC_LATENCY_FRAMES);
+        h->play_latency_frames.store(EA_DEFAULT_PLAY_LATENCY_FRAMES);
+        h->safety_offset_frames.store(EA_IO_SAFETY_FRAMES);
         h->magic.store(EA_SHM_MAGIC, std::memory_order_release);
     }
 
@@ -96,6 +111,16 @@ struct FakeRegion
     {
         return static_cast<ea_shm_header_t*>(base);
     }
+
+    float* playRing()
+    {
+        return PlayRing(base);
+    }
+
+    float* recRing()
+    {
+        return RecRing(base, play);
+    }
 };
 
 // --------------------------------------------------------------------------
@@ -107,9 +132,34 @@ void TestLayout()
     CHECK_EQ_U64(offsetof(ea_shm_header_t, ns_per_sample_bits), 152);
     CHECK_EQ_U64(offsetof(ea_shm_header_t, play_written_until), 192);
     CHECK_EQ_U64(offsetof(ea_shm_header_t, rec_zeroed_until), 208);
-    CHECK_EQ_U64(EA_REC_RING_OFFSET, 4096 + 16384ull * 64 * 4);
-    CHECK_EQ_U64(EA_SHM_TOTAL_SIZE, 8392704);
-    CHECK_EQ_U64(kBytesPerFrame, 256);
+    CHECK_EQ_U64(offsetof(ea_shm_header_t, rec_latency_frames), 228);
+    CHECK_EQ_U64(offsetof(ea_shm_header_t, play_latency_frames), 232);
+    CHECK_EQ_U64(offsetof(ea_shm_header_t, safety_offset_frames), 236);
+    CHECK_EQ_U64(offsetof(ea_shm_header_t, driver_channels_play), 240);
+    CHECK_EQ_U64(offsetof(ea_shm_header_t, driver_channels_rec), 244);
+    CHECK_EQ_U64(offsetof(ea_shm_header_t, driver_rec_latency_frames), 248);
+    CHECK_EQ_U64(offsetof(ea_shm_header_t, driver_flags), 252);
+    CHECK_EQ_U64(offsetof(ea_shm_header_t, driver_play_latency_frames), 256);
+    CHECK_EQ_U64(EA_SHM_VERSION, 2);
+    CHECK_EQ_U64(EA_MAX_CHANNELS, 256);
+    // SPEC 3 geometry table.
+    CHECK_EQ_U64(ea_shm_ring_bytes(1), 65536);
+    CHECK_EQ_U64(ea_shm_rec_ring_offset(1), 69632);
+    CHECK_EQ_U64(ea_shm_total_size(1, 1), 135168);
+    CHECK_EQ_U64(ea_shm_total_size(1, 1), EA_SHM_MIN_TOTAL_SIZE);
+    CHECK_EQ_U64(ea_shm_rec_ring_offset(2), 135168);
+    CHECK_EQ_U64(ea_shm_total_size(2, 2), 266240);
+    CHECK_EQ_U64(ea_shm_rec_ring_offset(64), 4198400);
+    CHECK_EQ_U64(ea_shm_total_size(64, 64), 8392704);
+    CHECK_EQ_U64(ea_shm_rec_ring_offset(128), 8392704);
+    CHECK_EQ_U64(ea_shm_total_size(128, 32), 10489856);
+    CHECK_EQ_U64(ea_shm_rec_ring_offset(256), 16781312);
+    CHECK_EQ_U64(ea_shm_total_size(256, 256), 33558528);
+    CHECK_EQ_U64(ea_shm_total_size(256, 256), EA_SHM_MAX_TOTAL_SIZE);
+    for (uint32_t p = 1; p <= 256; p++) {
+        CHECK_EQ_U64(ea_shm_rec_ring_offset(p) % 64, 0);
+    }
+    CHECK_EQ_U64(kBytesPerSample, 4);
     // "EAH1" in little-endian memory order.
     const uint32_t magic = EA_SHM_MAGIC;
     unsigned char b[4];
@@ -279,23 +329,92 @@ void TestSeqlock()
 void TestValidateAndAlive()
 {
     {
-        FakeRegion r;
-        CHECK(ValidateHeader(r.header(), EA_SHM_TOTAL_SIZE) == HeaderStatus::Ok);
-        CHECK(ValidateHeader(r.header(), EA_SHM_TOTAL_SIZE + 16384) == HeaderStatus::Ok);
-        CHECK(ValidateHeader(r.header(), EA_SHM_TOTAL_SIZE - 1) == HeaderStatus::TooSmall);
+        FakeRegion r(64, 64);
+        const uint64_t total = ea_shm_total_size(64, 64);
+        CHECK(ValidateHeader(r.header(), total) == HeaderStatus::Ok);
+        CHECK(ValidateHeader(r.header(), total + 16384) == HeaderStatus::Ok);
+        CHECK(ValidateHeader(r.header(), total - 1) == HeaderStatus::TooSmall);
         CHECK(ValidateHeader(r.header(), 100) == HeaderStatus::TooSmall);
+        r.header()->version = 1; // a 0.0.1 engine
+        CHECK(ValidateHeader(r.header(), total) == HeaderStatus::BadVersion);
+        r.header()->version = 3;
+        CHECK(ValidateHeader(r.header(), total) == HeaderStatus::BadVersion);
         r.header()->version = 2;
-        CHECK(ValidateHeader(r.header(), EA_SHM_TOTAL_SIZE) == HeaderStatus::BadVersion);
-        r.header()->version = 1;
         r.header()->ring_frames = 8192;
-        CHECK(ValidateHeader(r.header(), EA_SHM_TOTAL_SIZE) == HeaderStatus::BadLayout);
+        CHECK(ValidateHeader(r.header(), total) == HeaderStatus::BadLayout);
         r.header()->ring_frames = EA_RING_FRAMES;
         r.header()->engine_instance = 0;
-        CHECK(ValidateHeader(r.header(), EA_SHM_TOTAL_SIZE) == HeaderStatus::BadLayout);
+        CHECK(ValidateHeader(r.header(), total) == HeaderStatus::BadLayout);
         r.header()->engine_instance = 5;
         r.header()->magic.store(0);
-        CHECK(ValidateHeader(r.header(), EA_SHM_TOTAL_SIZE) == HeaderStatus::BadMagic);
+        CHECK(ValidateHeader(r.header(), total) == HeaderStatus::BadMagic);
         CHECK(std::strcmp(HeaderStatusName(HeaderStatus::BadMagic), "bad magic") == 0);
+    }
+    // SPEC 13.7: ValidateHeader cases as 13.1 (counts 0 and 257, wrong rec
+    // offset, wrong total, mapping smaller than total), for several shapes.
+    for (const auto& pr : {std::array<uint32_t, 2>{1, 1},
+             std::array<uint32_t, 2>{8, 4},
+             std::array<uint32_t, 2>{128, 32},
+             std::array<uint32_t, 2>{256, 256}}) {
+        FakeRegion r(pr[0], pr[1]);
+        auto* h = r.header();
+        const uint64_t total = ea_shm_total_size(pr[0], pr[1]);
+        CHECK(ValidateHeader(h, total) == HeaderStatus::Ok);
+        CHECK(ValidateHeader(h, total - 4) == HeaderStatus::TooSmall);
+        for (uint32_t bad : {0u, 257u}) {
+            h->channels_play = bad;
+            CHECK(ValidateHeader(h, total) == HeaderStatus::BadLayout);
+            h->channels_play = pr[0];
+            h->channels_rec = bad;
+            CHECK(ValidateHeader(h, total) == HeaderStatus::BadLayout);
+            h->channels_rec = pr[1];
+        }
+        h->rec_ring_offset += 64;
+        CHECK(ValidateHeader(h, total) == HeaderStatus::BadLayout);
+        h->rec_ring_offset -= 64;
+        h->total_size += 4;
+        CHECK(ValidateHeader(h, total + 4) == HeaderStatus::BadLayout);
+        h->total_size -= 4;
+        h->play_ring_offset = 8192;
+        CHECK(ValidateHeader(h, total) == HeaderStatus::BadLayout);
+        h->play_ring_offset = EA_PLAY_RING_OFFSET;
+        h->sample_rate = 44100;
+        CHECK(ValidateHeader(h, total) == HeaderStatus::BadLayout);
+        h->sample_rate = EA_SAMPLE_RATE;
+        h->header_size = 8192;
+        CHECK(ValidateHeader(h, total) == HeaderStatus::BadLayout);
+        h->header_size = EA_SHM_HEADER_SIZE;
+        // A count change without the matching geometry is caught.
+        h->channels_rec = pr[1] == 1 ? 2 : pr[1] - 1;
+        CHECK(ValidateHeader(h, total) == HeaderStatus::BadLayout);
+        h->channels_rec = pr[1];
+        CHECK(ValidateHeader(h, total) == HeaderStatus::Ok);
+
+        // DescribeMapping records the geometry (SPEC 4).
+        Mapping m;
+        CHECK(DescribeMapping(r.base, total, &m) == HeaderStatus::Ok);
+        CHECK(m.base == r.base);
+        CHECK_EQ_U64(m.size, total);
+        CHECK_EQ_U64(m.instance, 0x1122334455667788ull);
+        CHECK_EQ_U64(m.channelsPlay, pr[0]);
+        CHECK_EQ_U64(m.channelsRec, pr[1]);
+        CHECK_EQ_U64(m.recRingOffset, ea_shm_rec_ring_offset(pr[0]));
+        CHECK(m.PlayRingBase() == r.playRing());
+        CHECK(m.RecRingBase() == r.recRing());
+        CHECK(m.Header() == h);
+        Mapping untouched;
+        CHECK(DescribeMapping(r.base, total - 1, &untouched) == HeaderStatus::TooSmall);
+        CHECK(untouched.base == nullptr && untouched.channelsPlay == 0);
+    }
+    // Reply size bounds (SPEC 4).
+    {
+        constexpr uint64_t kMax = 64ull * 1024 * 1024;
+        CHECK(ReplySizePlausible(EA_SHM_MIN_TOTAL_SIZE, kMax));
+        CHECK(ReplySizePlausible(EA_SHM_MAX_TOTAL_SIZE, kMax));
+        CHECK(ReplySizePlausible(ea_shm_total_size(64, 64), kMax));
+        CHECK(!ReplySizePlausible(EA_SHM_MIN_TOTAL_SIZE - 1, kMax));
+        CHECK(!ReplySizePlausible(EA_SHM_MAX_TOTAL_SIZE + 1, kMax));
+        CHECK(!ReplySizePlausible(EA_SHM_MAX_TOTAL_SIZE, 1024));
     }
     {
         FakeRegion r;
@@ -356,60 +475,60 @@ void TestRings()
     // Write 512 frames straddling the ring end.
     const uint64_t t0 = 3 * 16384ull + 16384 - 200;
     const uint32_t n = 512;
-    std::vector<float> buf(size_t(n) * EA_MAX_CHANNELS);
+    std::vector<float> buf(size_t(n) * g_play);
     for (uint32_t f = 0; f < n; f++) {
-        for (uint32_t c = 0; c < EA_MAX_CHANNELS; c++) {
-            buf[size_t(f) * EA_MAX_CHANNELS + c] = Val(t0 + f, c);
+        for (uint32_t c = 0; c < g_play; c++) {
+            buf[size_t(f) * g_play + c] = Val(t0 + f, c);
         }
     }
     h->driver_state.store(EA_DRIVER_STATE_IO_RUNNING);
-    WritePlayback(r.base, t0, buf.data(), n, true, 0);
+    WritePlayback(r.header(), r.playRing(), r.play, t0, buf.data(), n, true, 0);
     CHECK_EQ_U64(h->play_written_until.load(), t0 + n);
     CHECK_EQ_U64(h->play_valid_from.load(), t0);
-    const float* play = PlayRing(r.base);
+    const float* play = r.playRing();
     bool ok = true;
     for (uint32_t f = 0; f < n; f++) {
         const uint64_t t = t0 + f;
-        for (uint32_t c = 0; c < EA_MAX_CHANNELS; c++) {
-            if (play[size_t(RingFrameIndex(t, EA_RING_FRAMES)) * EA_MAX_CHANNELS + c] != Val(t, c)) {
+        for (uint32_t c = 0; c < g_play; c++) {
+            if (play[size_t(RingFrameIndex(t, EA_RING_FRAMES)) * g_play + c] != Val(t, c)) {
                 ok = false;
             }
         }
     }
     CHECK(ok);
     // Rewriting an older block never moves play_written_until backwards.
-    WritePlayback(r.base, t0 - 1000, buf.data(), 16, false, 0);
+    WritePlayback(r.header(), r.playRing(), r.play, t0 - 1000, buf.data(), 16, false, 0);
     CHECK_EQ_U64(h->play_written_until.load(), t0 + n);
     CHECK_EQ_U64(h->play_valid_from.load(), t0);
-    WritePlayback(r.base, t0, buf.data(), 0, false, 0);
+    WritePlayback(r.header(), r.playRing(), r.play, t0, buf.data(), 0, false, 0);
     CHECK_EQ_U64(h->play_written_until.load(), t0 + n);
     // First write of a new timeline (backward clock step): a new play
     // timeline, so play_written_until moves backwards.
-    WritePlayback(r.base, t0 - 100000, buf.data(), 16, true, 1);
+    WritePlayback(r.header(), r.playRing(), r.play, t0 - 100000, buf.data(), 16, true, 1);
     CHECK_EQ_U64(h->play_written_until.load(), t0 - 100000 + 16);
     CHECK_EQ_U64(h->play_valid_from.load(), t0 - 100000);
     CHECK_EQ_U64(h->play_epoch.load(), 1);
     // A write far older than the window on the same timeline is dropped (it
     // could only alias frames the engine is reading).
-    const size_t oldSlot = size_t(RingFrameIndex(t0 - 200000, EA_RING_FRAMES)) * EA_MAX_CHANNELS;
-    const float oldSlotValue = play[oldSlot + 5];
-    WritePlayback(r.base, t0 - 200000, buf.data(), 16, false, 1);
+    const size_t oldSlot = size_t(RingFrameIndex(t0 - 200000, EA_RING_FRAMES)) * g_play;
+    const float oldSlotValue = play[oldSlot + (g_play - 1)];
+    WritePlayback(r.header(), r.playRing(), r.play, t0 - 200000, buf.data(), 16, false, 1);
     CHECK_EQ_U64(h->play_written_until.load(), t0 - 100000 + 16);
-    CHECK(play[oldSlot + 5] == oldSlotValue);
+    CHECK(play[oldSlot + (g_play - 1)] == oldSlotValue);
 
     // RingRead returns what RingWrite stored (with wrap).
     std::vector<float> back(buf.size());
-    RingRead(play, t0, back.data(), n);
+    RingRead(play, r.play, t0, back.data(), n);
     CHECK(back == buf);
 
     // Oversized write keeps the newest EA_RING_FRAMES frames.
-    std::vector<float> big(size_t(EA_RING_FRAMES + 10) * EA_MAX_CHANNELS);
+    std::vector<float> big(size_t(EA_RING_FRAMES + 10) * g_play);
     for (size_t i = 0; i < big.size(); i++) {
-        big[i] = float(i / EA_MAX_CHANNELS);
+        big[i] = float(i / g_play);
     }
-    RingWrite(PlayRing(r.base), 5, big.data(), EA_RING_FRAMES + 10);
-    CHECK(play[size_t(RingFrameIndex(15, EA_RING_FRAMES)) * EA_MAX_CHANNELS] == 10.0f);
-    CHECK(play[size_t(RingFrameIndex(5 + EA_RING_FRAMES + 9, EA_RING_FRAMES)) * EA_MAX_CHANNELS] ==
+    RingWrite(r.playRing(), r.play, 5, big.data(), EA_RING_FRAMES + 10);
+    CHECK(play[size_t(RingFrameIndex(15, EA_RING_FRAMES)) * g_play] == 10.0f);
+    CHECK(play[size_t(RingFrameIndex(5 + EA_RING_FRAMES + 9, EA_RING_FRAMES)) * g_play] ==
           float(EA_RING_FRAMES + 9));
 }
 
@@ -417,21 +536,21 @@ void TestReadRecord()
 {
     FakeRegion r;
     auto* h = r.header();
-    float* rec = RecRing(r.base);
+    float* rec = r.recRing();
     // Fill the whole rec ring with a recognisable pattern for media times
     // [base, base + ring_frames).
     const uint64_t base = 1000ull * 16384 + 8000;
     for (uint64_t t = base; t < base + EA_RING_FRAMES; t++) {
-        for (uint32_t c = 0; c < EA_MAX_CHANNELS; c++) {
-            rec[size_t(RingFrameIndex(t, EA_RING_FRAMES)) * EA_MAX_CHANNELS + c] = Val(t, c);
+        for (uint32_t c = 0; c < g_rec; c++) {
+            rec[size_t(RingFrameIndex(t, EA_RING_FRAMES)) * g_rec + c] = Val(t, c);
         }
     }
     const uint32_t n = 256;
-    std::vector<float> dst(size_t(n) * EA_MAX_CHANNELS, 42.0f);
+    std::vector<float> dst(size_t(n) * g_rec, 42.0f);
 
     // Nothing zeroed/valid yet: silence.
     h->rec_zeroed_until.store(0);
-    CHECK_EQ_U64(ReadRecord(r.base, base + 100, dst.data(), n), 0);
+    CHECK_EQ_U64(ReadRecord(r.header(), r.recRing(), r.rec, base + 100, dst.data(), n), 0);
     bool allZero = true;
     for (float v : dst) {
         allZero = allZero && v == 0.0f;
@@ -445,9 +564,9 @@ void TestReadRecord()
         bool good = true;
         for (uint32_t f = 0; f < n; f++) {
             const uint64_t t = start + f;
-            for (uint32_t c = 0; c < EA_MAX_CHANNELS; c++) {
+            for (uint32_t c = 0; c < g_rec; c++) {
                 const float want = (t >= validLo && t < validHi) ? Val(t, c) : 0.0f;
-                if (dst[size_t(f) * EA_MAX_CHANNELS + c] != want) {
+                if (dst[size_t(f) * g_rec + c] != want) {
                     good = false;
                 }
             }
@@ -457,25 +576,25 @@ void TestReadRecord()
 
     // Fully inside, straddling the physical ring end.
     const uint64_t wrapStart = base + (EA_RING_FRAMES - RingFrameIndex(base, EA_RING_FRAMES)) - 100;
-    CHECK_EQ_U64(ReadRecord(r.base, wrapStart, dst.data(), n), n);
+    CHECK_EQ_U64(ReadRecord(r.header(), r.recRing(), r.rec, wrapStart, dst.data(), n), n);
     CHECK(expect(wrapStart, base, base + EA_RING_FRAMES));
 
     // Leading part too old -> leading silence.
-    CHECK_EQ_U64(ReadRecord(r.base, base - 56, dst.data(), n), n - 56);
+    CHECK_EQ_U64(ReadRecord(r.header(), r.recRing(), r.rec, base - 56, dst.data(), n), n - 56);
     CHECK(expect(base - 56, base, base + EA_RING_FRAMES));
 
     // Trailing part in the future -> trailing silence.
-    CHECK_EQ_U64(ReadRecord(r.base, base + EA_RING_FRAMES - 10, dst.data(), n), 10);
+    CHECK_EQ_U64(ReadRecord(r.header(), r.recRing(), r.rec, base + EA_RING_FRAMES - 10, dst.data(), n), 10);
     CHECK(expect(base + EA_RING_FRAMES - 10, base, base + EA_RING_FRAMES));
 
     // Entirely in the future.
-    CHECK_EQ_U64(ReadRecord(r.base, base + EA_RING_FRAMES + 5, dst.data(), n), 0);
+    CHECK_EQ_U64(ReadRecord(r.header(), r.recRing(), r.rec, base + EA_RING_FRAMES + 5, dst.data(), n), 0);
     CHECK(expect(base + EA_RING_FRAMES + 5, 0, 0));
 
     // Early in the session (z < ring_frames): window is [0, z).
     h->rec_zeroed_until.store(100);
-    std::memset(rec, 0, EA_RING_BYTES);
-    CHECK_EQ_U64(ReadRecord(r.base, 0, dst.data(), n), 100);
+    std::memset(rec, 0, size_t(ea_shm_ring_bytes(r.rec)));
+    CHECK_EQ_U64(ReadRecord(r.header(), r.recRing(), r.rec, 0, dst.data(), n), 100);
 }
 
 void TestDeviceToMedia()
@@ -660,8 +779,8 @@ bool EngineWindowIntact(const ea_shm_header_t* h, const EngineWindow& w)
 
 bool FrameNonZero(const float* ring, uint64_t t)
 {
-    const float* f = ring + size_t(RingFrameIndex(t, EA_RING_FRAMES)) * EA_MAX_CHANNELS;
-    for (uint32_t c = 0; c < EA_MAX_CHANNELS; c++) {
+    const float* f = ring + size_t(RingFrameIndex(t, EA_RING_FRAMES)) * g_play;
+    for (uint32_t c = 0; c < g_play; c++) {
         if (f[c] != 0.0f) {
             return true;
         }
@@ -674,7 +793,7 @@ bool FrameNonZero(const float* ring, uint64_t t)
 uint64_t SentNonZeroFrames(FakeRegion& r, uint32_t engineEpoch, uint64_t from, uint64_t to)
 {
     const EngineWindow w = ReadEngineWindow(r.header(), engineEpoch);
-    const float* ring = PlayRing(r.base);
+    const float* ring = r.playRing();
     uint64_t n = 0;
     for (uint64_t t = std::max(from, w.lo); t < std::min(to, w.hi); t++) {
         n += FrameNonZero(ring, t) ? 1 : 0;
@@ -717,21 +836,21 @@ void TestPlaybackStaleFrames()
     // RingZero wraps and clears exactly the requested frames.
     {
         FakeRegion r;
-        float* ring = PlayRing(r.base);
-        for (size_t i = 0; i < size_t(EA_RING_FRAMES) * EA_MAX_CHANNELS; i++) {
+        float* ring = r.playRing();
+        for (size_t i = 0; i < size_t(EA_RING_FRAMES) * g_play; i++) {
             ring[i] = 1.0f;
         }
         const uint64_t t = 7 * 16384ull + 16384 - 10;
-        RingZero(ring, t, 30);
+        RingZero(ring, r.play, t, 30);
         bool ok = true;
         for (uint64_t x = t - 5; x < t + 35; x++) {
-            const float v = ring[size_t(RingFrameIndex(x, EA_RING_FRAMES)) * EA_MAX_CHANNELS + 63];
+            const float v = ring[size_t(RingFrameIndex(x, EA_RING_FRAMES)) * g_play + (g_play - 1)];
             const bool inside = x >= t && x < t + 30;
             ok = ok && v == (inside ? 0.0f : 1.0f);
         }
         CHECK(ok);
-        RingZero(ring, t, 0);
-        CHECK(ring[size_t(RingFrameIndex(t - 1, EA_RING_FRAMES)) * EA_MAX_CHANNELS] == 1.0f);
+        RingZero(ring, r.play, t, 0);
+        CHECK(ring[size_t(RingFrameIndex(t - 1, EA_RING_FRAMES)) * g_play] == 1.0f);
     }
 
     // PlanPlayback cases.
@@ -814,8 +933,8 @@ void TestPlaybackStaleFrames()
     }
 
     const uint32_t n = 512;
-    std::vector<float> loud(size_t(EA_RING_FRAMES) * EA_MAX_CHANNELS, 0.5f);
-    std::vector<float> quiet(size_t(EA_RING_FRAMES) * EA_MAX_CHANNELS, 0.0f);
+    std::vector<float> loud(size_t(EA_RING_FRAMES) * g_play, 0.5f);
+    std::vector<float> quiet(size_t(EA_RING_FRAMES) * g_play, 0.0f);
 
     // 1. StartIO 10 s after a loud session: session 2 plays silence from
     //    T = M_now + N. The engine sends [M_now - 4800, T) next. Before the
@@ -826,20 +945,20 @@ void TestPlaybackStaleFrames()
         StartIO(r);
         uint64_t t = 1000000;
         for (int i = 0; i < 94; i++, t += n) {
-            WritePlayback(r.base, t, loud.data(), n, i == 0, 0);
+            WritePlayback(r.header(), r.playRing(), r.play, t, loud.data(), n, i == 0, 0);
         }
         StopIO(r);
         const uint64_t mNow = 1000000 + 48000ull * 10 + 7;
         const uint64_t tStart = mNow + n;
         uint64_t staleBefore = 0;
         for (uint64_t x = mNow - 4800; x < tStart; x++) {
-            staleBefore += FrameNonZero(PlayRing(r.base), x) ? 1 : 0;
+            staleBefore += FrameNonZero(r.playRing(), x) ? 1 : 0;
         }
         CHECK(staleBefore > 0); // the bug needs stale data at those slots
         CHECK_EQ_U64(SentFrames(r, 0, 0, UINT64_MAX), 0);
         StartIO(r);
         CHECK_EQ_U64(SentFrames(r, 0, 0, UINT64_MAX), 0);
-        WritePlayback(r.base, tStart, quiet.data(), n, true, 0);
+        WritePlayback(r.header(), r.playRing(), r.play, tStart, quiet.data(), n, true, 0);
         CHECK_EQ_U64(h->play_written_until.load(), tStart + n);
         CHECK_EQ_U64(SentNonZeroFrames(r, 0, 0, UINT64_MAX), 0);
         CHECK_EQ_U64(SentFrames(r, 0, 0, tStart), 0);
@@ -852,10 +971,10 @@ void TestPlaybackStaleFrames()
         FakeRegion r;
         StartIO(r);
         const uint64_t m = 7000003;
-        WritePlayback(r.base, m - 4 * n, loud.data(), 6 * n, true, 0);
+        WritePlayback(r.header(), r.playRing(), r.play, m - 4 * n, loud.data(), 6 * n, true, 0);
         StopIO(r);
         StartIO(r);
-        WritePlayback(r.base, m + n, loud.data(), n, true, 0);
+        WritePlayback(r.header(), r.playRing(), r.play, m + n, loud.data(), n, true, 0);
         CHECK_EQ_U64(SentFrames(r, 0, 0, m + n), 0);
         CHECK_EQ_U64(SentNonZeroFrames(r, 0, m + n, m + 2 * n), n);
     }
@@ -866,41 +985,41 @@ void TestPlaybackStaleFrames()
         StartIO(r);
         // Old audio one ring lap earlier in every slot.
         uint64_t t = 3000000;
-        WritePlayback(r.base, t - EA_RING_FRAMES, loud.data(), EA_RING_FRAMES, true, 0);
-        WritePlayback(r.base, t, loud.data(), n, true, 0);
+        WritePlayback(r.header(), r.playRing(), r.play, t - EA_RING_FRAMES, loud.data(), EA_RING_FRAMES, true, 0);
+        WritePlayback(r.header(), r.playRing(), r.play, t, loud.data(), n, true, 0);
         t += n;
         for (int i = 0; i < 20; i++, t += n) {
-            WritePlayback(r.base, t, loud.data(), n, false, 0);
+            WritePlayback(r.header(), r.playRing(), r.play, t, loud.data(), n, false, 0);
         }
         // One skipped cycle: the gap is silent, the audio before it is
         // still sent.
         const uint64_t gap1 = t;
         t += n;
-        WritePlayback(r.base, t, quiet.data(), n, false, 0);
+        WritePlayback(r.header(), r.playRing(), r.play, t, quiet.data(), n, false, 0);
         t += n;
         CHECK_EQ_U64(SentNonZeroFrames(r, 0, gap1, gap1 + n), 0);
         CHECK_EQ_U64(SentFrames(r, 0, gap1, gap1 + n), n);
         CHECK_EQ_U64(SentNonZeroFrames(r, 0, gap1 - 4 * n, gap1), 4 * n);
         // Two skipped cycles: a new play timeline; nothing before it is
         // sent (the unsent pre-gap frames become silence, never stale).
-        WritePlayback(r.base, t, loud.data(), n, false, 0);
+        WritePlayback(r.header(), r.playRing(), r.play, t, loud.data(), n, false, 0);
         t += n;
         const uint64_t gap2 = t;
         t += 2 * n;
-        WritePlayback(r.base, t, loud.data(), n, false, 0);
+        WritePlayback(r.header(), r.playRing(), r.play, t, loud.data(), n, false, 0);
         CHECK_EQ_U64(r.header()->play_valid_from.load(), t);
         CHECK_EQ_U64(SentFrames(r, 0, 0, t), 0);
-        CHECK(FrameNonZero(PlayRing(r.base), gap2 + 10)); // stale slot not sent
+        CHECK(FrameNonZero(r.playRing(), gap2 + 10)); // stale slot not sent
         CHECK_EQ_U64(SentNonZeroFrames(r, 0, t, t + n), n);
         // Engine-stale period (writes discarded for 300 ms): same.
         const uint64_t t3 = t + n + 14400;
-        WritePlayback(r.base, t3, loud.data(), n, false, 0);
+        WritePlayback(r.header(), r.playRing(), r.play, t3, loud.data(), n, false, 0);
         CHECK_EQ_U64(SentFrames(r, 0, 0, t3), 0);
         CHECK_EQ_U64(SentNonZeroFrames(r, 0, t3, t3 + n), n);
         // A rewrite of an older block on the same timeline keeps the audio
         // written after it.
-        WritePlayback(r.base, t3 + n, loud.data(), n, false, 0);
-        WritePlayback(r.base, t3 + 100, quiet.data(), 16, false, 0);
+        WritePlayback(r.header(), r.playRing(), r.play, t3 + n, loud.data(), n, false, 0);
+        WritePlayback(r.header(), r.playRing(), r.play, t3 + 100, quiet.data(), 16, false, 0);
         CHECK_EQ_U64(r.header()->play_written_until.load(), t3 + 2 * n);
         CHECK_EQ_U64(SentNonZeroFrames(r, 0, t3, t3 + 2 * n), 2ull * n - 16);
     }
@@ -911,14 +1030,14 @@ void TestPlaybackStaleFrames()
         FakeRegion r;
         StartIO(r);
         const uint64_t m = 20000000;
-        WritePlayback(r.base, m - 4 * n, loud.data(), 4 * n, true, 1);
-        WritePlayback(r.base, m, loud.data(), 2 * n, false, 1);
+        WritePlayback(r.header(), r.playRing(), r.play, m - 4 * n, loud.data(), 4 * n, true, 1);
+        WritePlayback(r.header(), r.playRing(), r.play, m, loud.data(), 2 * n, false, 1);
         const uint64_t m2 = uint64_t(int64_t(m) + delta);
         // Engine stepped to epoch 2; the driver still writes epoch 1.
-        WritePlayback(r.base, m + 2 * n, loud.data(), n, false, 1);
+        WritePlayback(r.header(), r.playRing(), r.play, m + 2 * n, loud.data(), n, false, 1);
         CHECK_EQ_U64(SentFrames(r, 2, 0, UINT64_MAX), 0);
         // Driver moves to epoch 2 (new origin -> new timeline).
-        WritePlayback(r.base, m2 + n, quiet.data(), n, true, 2);
+        WritePlayback(r.header(), r.playRing(), r.play, m2 + n, quiet.data(), n, true, 2);
         // Engine still on epoch 1: nothing (no old-epoch frames either).
         CHECK_EQ_U64(SentFrames(r, 1, 0, UINT64_MAX), 0);
         // Engine on epoch 2: exactly the new frames, all silent.
@@ -934,7 +1053,7 @@ void TestPlaybackStaleFrames()
         FakeRegion r;
         r.header()->driver_state.store(EA_DRIVER_STATE_IO_RUNNING);
         CHECK_EQ_U64(SentFrames(r, 0, 0, UINT64_MAX), 0);
-        WritePlayback(r.base, 5000000, loud.data(), n, true, 0);
+        WritePlayback(r.header(), r.playRing(), r.play, 5000000, loud.data(), n, true, 0);
         CHECK_EQ_U64(SentFrames(r, 0, 0, UINT64_MAX), n);
         ClosePlayWindow(r.header());
         CHECK_EQ_U64(SentFrames(r, 0, 0, UINT64_MAX), 0);
@@ -946,18 +1065,18 @@ void TestPlaybackStaleFrames()
         FakeRegion r;
         StartIO(r);
         const uint32_t big = 8192;
-        std::vector<float> buf(size_t(big) * EA_MAX_CHANNELS);
+        std::vector<float> buf(size_t(big) * g_play);
         for (uint32_t f = 0; f < big; f++) {
-            buf[size_t(f) * EA_MAX_CHANNELS + 3] = Val(f, 3);
+            buf[size_t(f) * g_play + (g_play - 1)] = Val(f, g_play - 1);
         }
-        WritePlayback(r.base, 9000000, buf.data(), big, true, 0);
+        WritePlayback(r.header(), r.playRing(), r.play, 9000000, buf.data(), big, true, 0);
         CHECK_EQ_U64(r.header()->play_written_until.load(), 9000000 + big);
         CHECK_EQ_U64(r.header()->play_valid_from.load(), 9000000);
-        const float* ring = PlayRing(r.base);
+        const float* ring = r.playRing();
         bool ok = true;
         for (uint32_t f = 0; f < big; f++) {
-            ok = ok && ring[size_t(RingFrameIndex(9000000 + f, EA_RING_FRAMES)) * EA_MAX_CHANNELS + 3] ==
-                           Val(f, 3);
+            ok = ok && ring[size_t(RingFrameIndex(9000000 + f, EA_RING_FRAMES)) * g_play + (g_play - 1)] ==
+                           Val(f, g_play - 1);
         }
         CHECK(ok);
     }
@@ -976,7 +1095,7 @@ void TestPlaybackStaleFrames()
         std::atomic<uint64_t> accepted{0};
         std::atomic<uint64_t> foreign{0};
         std::thread reader([&] {
-            std::vector<float> copy(size_t(1024) * EA_MAX_CHANNELS);
+            std::vector<float> copy(size_t(1024) * g_play);
             while (!done.load(std::memory_order_acquire)) {
                 const uint32_t epoch = h->play_epoch.load(std::memory_order_acquire);
                 const EngineWindow w = ReadEngineWindow(h, epoch);
@@ -984,28 +1103,28 @@ void TestPlaybackStaleFrames()
                     continue;
                 }
                 const uint32_t cnt = uint32_t(std::min<uint64_t>(w.hi - w.lo, 1024));
-                RingRead(PlayRing(r.base), w.lo, copy.data(), cnt);
+                RingRead(r.playRing(), r.play, w.lo, copy.data(), cnt);
                 if (!EngineWindowIntact(h, w)) {
                     continue;
                 }
                 accepted.fetch_add(1);
                 for (uint32_t f = 0; f < cnt; f++) {
-                    if (copy[size_t(f) * EA_MAX_CHANNELS + 1] != float(epoch)) {
+                    if (copy[size_t(f) * g_play + 1] != float(epoch)) {
                         foreign.fetch_add(1);
                         break;
                     }
                 }
             }
         });
-        std::vector<float> src(size_t(96) * EA_MAX_CHANNELS);
+        std::vector<float> src(size_t(96) * g_play);
         for (uint32_t k = 1; k < 20000; k++) {
             for (uint32_t f = 0; f < 96; f++) {
-                src[size_t(f) * EA_MAX_CHANNELS + 1] = float(k);
+                src[size_t(f) * g_play + 1] = float(k);
             }
             const uint64_t start = 10000000 + uint64_t(k % 7) * 50;
-            WritePlayback(r.base, start, src.data(), 96, true, k);
+            WritePlayback(r.header(), r.playRing(), r.play, start, src.data(), 96, true, k);
             for (uint64_t t = start + 96; t < start + 8 * 96; t += 96) {
-                WritePlayback(r.base, t, src.data(), 96, false, k);
+                WritePlayback(r.header(), r.playRing(), r.play, t, src.data(), 96, false, k);
             }
         }
         done.store(true, std::memory_order_release);
@@ -1038,7 +1157,7 @@ void TestPlaybackWriterStaleTimestamp()
     }
 
     const uint32_t n = 512;
-    std::vector<float> loud(size_t(n) * EA_MAX_CHANNELS, 0.5f);
+    std::vector<float> loud(size_t(n) * g_play, 0.5f);
     FakeRegion r;
     StartIO(r);
     const uint64_t inst = r.header()->engine_instance;
@@ -1064,13 +1183,13 @@ void TestPlaybackWriterStaleTimestamp()
 
     // A few minutes' worth of IO at the start of the session...
     for (int i = 0; i < 100; i++) {
-        CHECK(player.Write(r.base, mapping, clk, now, devTime(o1), loud.data(), n));
+        CHECK(player.Write(r.header(), r.playRing(), r.play, mapping, clk, now, devTime(o1), loud.data(), n));
         now += 10666667;
     }
     // ...and one hour later (the session kept running).
     now += 3600ull * 1000000000ull;
     clk.Update(now, obs);
-    CHECK(player.Write(r.base, mapping, clk, now, devTime(o1), loud.data(), n));
+    CHECK(player.Write(r.header(), r.playRing(), r.play, mapping, clk, now, devTime(o1), loud.data(), n));
     CHECK_EQ_U64(SentNonZeroFrames(r, 1, 0, UINT64_MAX) > 0, 1);
 
     // The engine clock steps by +2 ms (new epoch): GetZeroTimeStamp picks a
@@ -1085,7 +1204,7 @@ void TestPlaybackWriterStaleTimestamp()
     // One cycle still carries a device time on the old timeline: dropped,
     // nothing is published, no play timeline begins there.
     const uint64_t pwuBefore = r.header()->play_written_until.load();
-    CHECK(!player.Write(r.base, mapping, clk, now, devTime(o1), loud.data(), n));
+    CHECK(!player.Write(r.header(), r.playRing(), r.play, mapping, clk, now, devTime(o1), loud.data(), n));
     CHECK_EQ_U64(player.ImplausibleWrites(), 1);
     CHECK_EQ_U64(r.header()->play_written_until.load(), pwuBefore);
     CHECK_EQ_U64(r.header()->play_epoch.load(), 1);
@@ -1096,7 +1215,7 @@ void TestPlaybackWriterStaleTimestamp()
     uint64_t sent = 0;
     for (int i = 0; i < 200; i++) {
         const uint64_t start = eng.MediaAtU64(now) + n;
-        CHECK(player.Write(r.base, mapping, clk, now, devTime(o2), loud.data(), n));
+        CHECK(player.Write(r.header(), r.playRing(), r.play, mapping, clk, now, devTime(o2), loud.data(), n));
         sent += SentNonZeroFrames(r, 2, start, start + n) == n ? 1 : 0;
         now += 10666667;
     }
@@ -1113,9 +1232,9 @@ void TestPlaybackWriterStaleTimestamp()
     {
         FakeRegion r2;
         StartIO(r2);
-        WritePlayback(r2.base, o2 + uint64_t(devTime(o1)), loud.data(), n, true, 2);
+        WritePlayback(r2.header(), r2.playRing(), r2.play, o2 + uint64_t(devTime(o1)), loud.data(), n, true, 2);
         const uint64_t start = eng.MediaAtU64(now) + n;
-        WritePlayback(r2.base, start, loud.data(), n, false, 2);
+        WritePlayback(r2.header(), r2.playRing(), r2.play, start, loud.data(), n, false, 2);
         CHECK_EQ_U64(SentNonZeroFrames(r2, 2, start, start + n), 0);
     }
 
@@ -1123,17 +1242,16 @@ void TestPlaybackWriterStaleTimestamp()
     // mapping change the first plausible write still begins a new timeline.
     {
         const int other = 0;
-        CHECK(!player.Write(r.base, &other, clk, now, devTime(o1), loud.data(), n));
-        CHECK(player.Write(r.base, &other, clk, now, devTime(o2), loud.data(), n));
+        CHECK(!player.Write(r.header(), r.playRing(), r.play, &other, clk, now, devTime(o1), loud.data(), n));
+        CHECK(player.Write(r.header(), r.playRing(), r.play, &other, clk, now, devTime(o2), loud.data(), n));
         CHECK_EQ_U64(r.header()->play_valid_from.load(), eng.MediaAtU64(now) + n);
     }
 
     // A wildly early time (before the window) is dropped too.
-    CHECK(!player.Write(
-        r.base, mapping, clk, now, devTime(o2) - 2.0 * EA_RING_FRAMES, loud.data(), n));
+    CHECK(!player.Write(r.header(), r.playRing(), r.play, mapping, clk, now, devTime(o2) - 2.0 * EA_RING_FRAMES, loud.data(), n));
     // Not representable: dropped without counting as implausible.
     const uint64_t before = player.ImplausibleWrites();
-    CHECK(!player.Write(r.base, mapping, clk, now, -double(o2) - 1e6, loud.data(), n));
+    CHECK(!player.Write(r.header(), r.playRing(), r.play, mapping, clk, now, -double(o2) - 1e6, loud.data(), n));
     CHECK_EQ_U64(player.ImplausibleWrites(), before);
 }
 
@@ -1148,7 +1266,7 @@ void TestPlaybackWriterStaleTimestamp()
 void TestPlaybackWriterNearFutureStaleTimestamp()
 {
     const uint32_t n = 64;
-    std::vector<float> loud(size_t(n) * EA_MAX_CHANNELS, 0.5f);
+    std::vector<float> loud(size_t(n) * g_play, 0.5f);
     FakeRegion r;
     StartIO(r);
     const uint64_t inst = r.header()->engine_instance;
@@ -1175,7 +1293,7 @@ void TestPlaybackWriterNearFutureStaleTimestamp()
 
     // About 0.2 s of IO on epoch 1, across the period boundary.
     for (int i = 0; i < 150; i++) {
-        CHECK(player.Write(r.base, mapping, clk, now, devTime(o1), loud.data(), n));
+        CHECK(player.Write(r.header(), r.playRing(), r.play, mapping, clk, now, devTime(o1), loud.data(), n));
         now += cycleNs;
     }
 
@@ -1191,7 +1309,7 @@ void TestPlaybackWriterNearFutureStaleTimestamp()
     // The stale cycle lies in the future but inside the plausibility bound.
     CHECK(staleMedia > mNow + 2 * EA_MAX_IO_FRAMES);
     CHECK(PlayWriteTimePlausible(staleMedia, mNow));
-    CHECK(player.Write(r.base, mapping, clk, now, staleDev, loud.data(), n));
+    CHECK(player.Write(r.header(), r.playRing(), r.play, mapping, clk, now, staleDev, loud.data(), n));
     CHECK_EQ_U64(r.header()->play_valid_from.load(), staleMedia);
     CHECK_EQ_U64(player.ImplausibleWrites(), 0);
     now += cycleNs;
@@ -1200,7 +1318,7 @@ void TestPlaybackWriterNearFutureStaleTimestamp()
     uint64_t sent = 0;
     for (int i = 0; i < 400; i++) {
         const uint64_t start = eng.MediaAtU64(now) + n;
-        CHECK(player.Write(r.base, mapping, clk, now, devTime(o2), loud.data(), n));
+        CHECK(player.Write(r.header(), r.playRing(), r.play, mapping, clk, now, devTime(o2), loud.data(), n));
         sent += SentNonZeroFrames(r, 2, start, start + n) == n ? 1 : 0;
         now += cycleNs;
     }
@@ -1215,16 +1333,16 @@ void TestPlaybackWriterNearFutureStaleTimestamp()
         PlaybackWriter p4;
         p4.Reset();
         const uint64_t vf = eng.MediaAtU64(now) + n;
-        CHECK(p4.Write(r4.base, mapping, clk, now, devTime(o2), loud.data(), n));
+        CHECK(p4.Write(r4.header(), r4.playRing(), r4.play, mapping, clk, now, devTime(o2), loud.data(), n));
         CHECK_EQ_U64(r4.header()->play_valid_from.load(), vf);
         for (int i = 0; i < 4; i++) {
             now += cycleNs;
-            CHECK(p4.Write(r4.base, mapping, clk, now, devTime(o2), loud.data(), n));
+            CHECK(p4.Write(r4.header(), r4.playRing(), r4.play, mapping, clk, now, devTime(o2), loud.data(), n));
         }
         CHECK(vf <= eng.MediaAtU64(now));
         const uint64_t pwuBefore = r4.header()->play_written_until.load();
         CHECK(PlayWriteTimePlausible(vf - n, eng.MediaAtU64(now)));
-        CHECK(p4.Write(r4.base, mapping, clk, now, double(vf - n - o2), loud.data(), n));
+        CHECK(p4.Write(r4.header(), r4.playRing(), r4.play, mapping, clk, now, double(vf - n - o2), loud.data(), n));
         CHECK_EQ_U64(r4.header()->play_valid_from.load(), vf);
         CHECK_EQ_U64(r4.header()->play_written_until.load(), pwuBefore);
         CHECK_EQ_U64(SentNonZeroFrames(r4, 2, vf, pwuBefore), pwuBefore - vf);
@@ -1237,9 +1355,9 @@ void TestPlaybackWriterNearFutureStaleTimestamp()
         p3.Reset();
         const uint64_t m = eng.MediaAtU64(now);
         const double first = double(m + 4 * n - o2);
-        CHECK(p3.Write(r3.base, mapping, clk, now, first, loud.data(), n));
+        CHECK(p3.Write(r3.header(), r3.playRing(), r3.play, mapping, clk, now, first, loud.data(), n));
         CHECK_EQ_U64(r3.header()->play_valid_from.load(), m + 4 * n);
-        CHECK(p3.Write(r3.base, mapping, clk, now, first - n / 2, loud.data(), n));
+        CHECK(p3.Write(r3.header(), r3.playRing(), r3.play, mapping, clk, now, first - n / 2, loud.data(), n));
         CHECK_EQ_U64(r3.header()->play_valid_from.load(), m + 4 * n);
         CHECK_EQ_U64(r3.header()->play_written_until.load(), m + 5 * n);
     }
@@ -1254,8 +1372,8 @@ void TestPrepareNewMapping()
     auto* h = r.header();
     // A dead driver process left IO running with an open window.
     h->driver_state.store(EA_DRIVER_STATE_IO_RUNNING);
-    std::vector<float> loud(size_t(512) * EA_MAX_CHANNELS, 0.5f);
-    WritePlayback(r.base, 5000000, loud.data(), 512, true, 0);
+    std::vector<float> loud(size_t(512) * g_play, 0.5f);
+    WritePlayback(r.header(), r.playRing(), r.play, 5000000, loud.data(), 512, true, 0);
     CHECK(SentFrames(r, 0, 0, UINT64_MAX) > 0);
 
     PrepareNewMapping(h, false, 777);
@@ -1266,7 +1384,7 @@ void TestPrepareNewMapping()
 
     // A new mapping while IO runs: state 1, window closed until the first
     // write of the new play timeline.
-    WritePlayback(r.base, 6000000, loud.data(), 512, true, 0);
+    WritePlayback(r.header(), r.playRing(), r.play, 6000000, loud.data(), 512, true, 0);
     PrepareNewMapping(h, true, 888);
     CHECK_EQ_U64(h->driver_state.load(), EA_DRIVER_STATE_IO_RUNNING);
     CHECK_EQ_U64(h->play_valid_from.load(), EA_PLAY_WINDOW_CLOSED);
@@ -1300,6 +1418,398 @@ void TestShmReplyStatus()
     CHECK(ClassifyShmReply(-1, EA_SHM_VERSION, false) == ShmReplyVerdict::Malformed);
 }
 
+
+// SPEC 9.2 / 13.7: ring helpers with strides 1, 2, 64, 256 and wrap; every
+// channel of every frame lands at frame_index * channels + c and nothing
+// outside the requested frames is touched.
+void TestStridedRings()
+{
+    for (uint32_t ch : {1u, 2u, 3u, 64u, 256u}) {
+        std::vector<float> ring(size_t(EA_RING_FRAMES) * ch, -1.0f);
+        const uint64_t t0 = 5 * uint64_t(EA_RING_FRAMES) - 37; // wraps after 37 frames
+        const uint32_t n = 100;
+        std::vector<float> src(size_t(n) * ch);
+        for (uint32_t f = 0; f < n; f++) {
+            for (uint32_t c = 0; c < ch; c++) {
+                src[size_t(f) * ch + c] = Val(t0 + f, c);
+            }
+        }
+        RingWrite(ring.data(), ch, t0, src.data(), n);
+        bool ok = true;
+        for (uint64_t t = t0 - 3; t < t0 + n + 3; t++) {
+            for (uint32_t c = 0; c < ch; c++) {
+                const float v = ring[size_t(RingFrameIndex(t, EA_RING_FRAMES)) * ch + c];
+                const bool inside = t >= t0 && t < t0 + n;
+                ok = ok && v == (inside ? Val(t, c) : -1.0f);
+            }
+        }
+        CHECK(ok);
+        std::vector<float> back(size_t(n) * ch, 7.0f);
+        RingRead(ring.data(), ch, t0, back.data(), n);
+        CHECK(back == src);
+        // Zero 50 frames across the wrap: exactly those.
+        RingZero(ring.data(), ch, t0 + 10, 50);
+        ok = true;
+        for (uint64_t t = t0; t < t0 + n; t++) {
+            for (uint32_t c = 0; c < ch; c++) {
+                const float v = ring[size_t(RingFrameIndex(t, EA_RING_FRAMES)) * ch + c];
+                const bool zeroed = t >= t0 + 10 && t < t0 + 60;
+                ok = ok && v == (zeroed ? 0.0f : Val(t, c));
+            }
+        }
+        CHECK(ok);
+        // Oversized write keeps the newest EA_RING_FRAMES frames.
+        std::vector<float> big(size_t(EA_RING_FRAMES + 5) * ch);
+        for (size_t i = 0; i < big.size(); i++) {
+            big[i] = float(i / ch);
+        }
+        RingWrite(ring.data(), ch, 0, big.data(), EA_RING_FRAMES + 5);
+        CHECK(ring[size_t(RingFrameIndex(5, EA_RING_FRAMES)) * ch + (ch - 1)] == 5.0f);
+        CHECK(ring[size_t(RingFrameIndex(4, EA_RING_FRAMES)) * ch] == float(EA_RING_FRAMES + 4));
+    }
+}
+
+// A device clock following the live engine of region r.
+DeviceClock FollowingClock(FakeRegion& r, uint64_t now, const ClockAnchor& eng)
+{
+    DeviceClock clk;
+    EngineClockObservation obs;
+    obs.live = true;
+    obs.instance = r.header()->engine_instance;
+    obs.anchor = eng;
+    clk.Update(now, obs);
+    return clk;
+}
+
+// SPEC 9.2 / 13.7: PlaybackWriter and ReadRecord with P != R, and the IO
+// refusal while the device's stream formats differ from the region's counts.
+void TestIoChannels()
+{
+    FakeRegion r(3, 5);
+    StartIO(r);
+    Mapping m;
+    CHECK(DescribeMapping(r.base, r.size, &m) == HeaderStatus::Ok);
+    const uint64_t now = 2000000000000ull;
+    const ClockAnchor eng = ClockAnchor::Nominal(now, 48000ull * 3600 * 24 * 365 * 40, 0);
+    const DeviceClock clk = FollowingClock(r, now, eng);
+    const uint64_t mNow = eng.MediaAtU64(now);
+    const uint32_t n = 256;
+    const double dev = double(mNow + n - clk.Origin());
+
+    // Output: 3-channel HAL buffer.
+    std::vector<float> out(size_t(n) * 3);
+    for (uint32_t f = 0; f < n; f++) {
+        for (uint32_t c = 0; c < 3; c++) {
+            out[size_t(f) * 3 + c] = Val(mNow + n + f, c);
+        }
+    }
+    const uint32_t outBytes = uint32_t(out.size() * sizeof(float));
+    PlaybackWriter player;
+    player.Reset();
+    // Counts differ (device still at 64 or 2 outputs): discarded, untouched.
+    CHECK(!IoWriteOutput(player, &m, 64, clk, now, dev, out.data(), outBytes));
+    CHECK(!IoWriteOutput(player, &m, 2, clk, now, dev, out.data(), outBytes));
+    CHECK(!IoWriteOutput(player, &m, 0, clk, now, dev, out.data(), outBytes));
+    CHECK(!IoWriteOutput(player, nullptr, 3, clk, now, dev, out.data(), outBytes));
+    CHECK(!IoWriteOutput(player, &m, 3, clk, now, dev, out.data(), 8)); // < 1 frame
+    CHECK_EQ_U64(r.header()->play_written_until.load(), 0);
+    // Matching counts: frames = bytes / (3 x 4).
+    CHECK(IoWriteOutput(player, &m, 3, clk, now, dev, out.data(), outBytes));
+    CHECK_EQ_U64(r.header()->play_valid_from.load(), mNow + n);
+    CHECK_EQ_U64(r.header()->play_written_until.load(), mNow + 2 * n);
+    bool ok = true;
+    for (uint32_t f = 0; f < n; f++) {
+        for (uint32_t c = 0; c < 3; c++) {
+            const uint64_t t = mNow + n + f;
+            ok = ok && r.playRing()[size_t(RingFrameIndex(t, EA_RING_FRAMES)) * 3 + c] == Val(t, c);
+        }
+    }
+    CHECK(ok);
+    // The play ring never wrote into the rec ring (strides respected).
+    const float* rec = r.recRing();
+    CHECK(rec[0] == 0.0f && rec[size_t(EA_RING_FRAMES) * 5 - 1] == 0.0f);
+
+    // Input: 5-channel rec ring with a pattern.
+    float* recw = r.recRing();
+    for (uint64_t t = mNow - 1000; t < mNow + 1000; t++) {
+        for (uint32_t c = 0; c < 5; c++) {
+            recw[size_t(RingFrameIndex(t, EA_RING_FRAMES)) * 5 + c] = Val(t, c);
+        }
+    }
+    r.header()->rec_zeroed_until.store(mNow + 1000);
+    const double inDev = double(int64_t(mNow - 500) - int64_t(clk.Origin()));
+    std::vector<float> in(size_t(n) * 5 + 3, 42.0f); // plus a partial frame
+    const uint32_t inBytes = uint32_t(in.size() * sizeof(float));
+    // Counts differ: silence, whole buffer.
+    CHECK_EQ_U64(IoReadInput(&m, 64, clk, inDev, in.data(), inBytes), 0);
+    CHECK(std::all_of(in.begin(), in.end(), [](float v) { return v == 0.0f; }));
+    std::fill(in.begin(), in.end(), 42.0f);
+    CHECK_EQ_U64(IoReadInput(nullptr, 5, clk, inDev, in.data(), inBytes), 0);
+    CHECK(std::all_of(in.begin(), in.end(), [](float v) { return v == 0.0f; }));
+    std::fill(in.begin(), in.end(), 42.0f);
+    CHECK_EQ_U64(IoReadInput(&m, 5, clk, NAN, in.data(), inBytes), 0);
+    CHECK(std::all_of(in.begin(), in.end(), [](float v) { return v == 0.0f; }));
+    // Matching: the frames, then the partial frame zeroed.
+    std::fill(in.begin(), in.end(), 42.0f);
+    CHECK_EQ_U64(IoReadInput(&m, 5, clk, inDev, in.data(), inBytes), n);
+    ok = true;
+    for (uint32_t f = 0; f < n; f++) {
+        for (uint32_t c = 0; c < 5; c++) {
+            ok = ok && in[size_t(f) * 5 + c] == Val(mNow - 500 + f, c);
+        }
+    }
+    CHECK(ok);
+    CHECK(in[size_t(n) * 5] == 0.0f && in[size_t(n) * 5 + 2] == 0.0f);
+    // A 3-channel mapping refuses a 5-channel input format and vice versa.
+    CHECK_EQ_U64(IoReadInput(&m, 3, clk, inDev, in.data(), inBytes), 0);
+}
+
+// SPEC 9.3 / 13.7: SettingsFromHeader (ranges, 0 play latency valid,
+// invalid values keep applied) and ClampStored.
+void TestSettingsHelpers()
+{
+    FakeRegion r(32, 8);
+    Mapping m;
+    CHECK(DescribeMapping(r.base, r.size, &m) == HeaderStatus::Ok);
+    auto* h = r.header();
+    DeviceSettings applied; // 64 x 64, 240, 240, 48
+    CHECK_EQ_U64(applied.play, 64);
+    CHECK_EQ_U64(applied.safetyOffset, 48);
+
+    DeviceSettings d = SettingsFromHeader(h, m, applied);
+    CHECK_EQ_U64(d.play, 32);
+    CHECK_EQ_U64(d.rec, 8);
+    CHECK_EQ_U64(d.recLatency, 240);
+    CHECK_EQ_U64(d.playLatency, 240);
+    CHECK_EQ_U64(d.safetyOffset, 48);
+    CHECK(d != applied);
+    CHECK(!d.SameCounts(applied));
+
+    // Valid edges.
+    h->rec_latency_frames.store(12);
+    h->play_latency_frames.store(0);
+    h->safety_offset_frames.store(0);
+    d = SettingsFromHeader(h, m, applied);
+    CHECK_EQ_U64(d.recLatency, 12);
+    CHECK_EQ_U64(d.playLatency, 0);
+    CHECK_EQ_U64(d.safetyOffset, 0);
+    h->rec_latency_frames.store(4800);
+    h->play_latency_frames.store(4800);
+    h->safety_offset_frames.store(4800);
+    d = SettingsFromHeader(h, m, applied);
+    CHECK_EQ_U64(d.recLatency, 4800);
+    CHECK_EQ_U64(d.playLatency, 4800);
+    CHECK_EQ_U64(d.safetyOffset, 4800);
+    // Invalid values keep the applied ones.
+    DeviceSettings a2;
+    a2.recLatency = 480;
+    a2.playLatency = 96;
+    a2.safetyOffset = 48;
+    for (uint32_t bad : {11u, 4801u, 0u}) {
+        h->rec_latency_frames.store(bad);
+        CHECK_EQ_U64(SettingsFromHeader(h, m, a2).recLatency, 480);
+    }
+    h->play_latency_frames.store(4801);
+    h->safety_offset_frames.store(UINT32_MAX);
+    d = SettingsFromHeader(h, m, a2);
+    CHECK_EQ_U64(d.playLatency, 96);
+    CHECK_EQ_U64(d.safetyOffset, 48);
+    // Counts always come from the mapping.
+    CHECK_EQ_U64(d.play, 32);
+    CHECK_EQ_U64(d.rec, 8);
+
+    // ClampStored.
+    DeviceSettings c = ClampStored(-1, -1, -1, -1);
+    CHECK(c == DeviceSettings{});
+    CHECK_EQ_U64(c.play, 64);
+    CHECK_EQ_U64(c.rec, 64);
+    CHECK_EQ_U64(c.recLatency, 240);
+    CHECK_EQ_U64(c.playLatency, 240);
+    CHECK_EQ_U64(c.safetyOffset, 48);
+    c = ClampStored(128, 32, 480, 0);
+    CHECK_EQ_U64(c.play, 128);
+    CHECK_EQ_U64(c.rec, 32);
+    CHECK_EQ_U64(c.recLatency, 480);
+    CHECK_EQ_U64(c.playLatency, 0);
+    c = ClampStored(1, 256, 12, 4800);
+    CHECK(c.play == 1 && c.rec == 256 && c.recLatency == 12 && c.playLatency == 4800);
+    c = ClampStored(0, 257, 11, 4801);
+    CHECK(c.play == 64 && c.rec == 64 && c.recLatency == 240 && c.playLatency == 240);
+    c = ClampStored(INT64_MAX, INT64_MIN, 1ll << 40, -5);
+    CHECK(c == DeviceSettings{});
+}
+
+// SPEC 9.3 / 13.7: WriteApplied writes values before flags, sets bit 1
+// always and bit 0 only when differing.
+void TestWriteApplied()
+{
+    FakeRegion r(64, 64);
+    auto* h = r.header();
+    CHECK_EQ_U64(h->driver_flags.load(), 0);
+    DeviceSettings a;
+    a.play = 128;
+    a.rec = 32;
+    a.recLatency = 480;
+    a.playLatency = 96;
+    WriteApplied(h, a, true);
+    CHECK_EQ_U64(h->driver_channels_play.load(), 128);
+    CHECK_EQ_U64(h->driver_channels_rec.load(), 32);
+    CHECK_EQ_U64(h->driver_rec_latency_frames.load(), 480);
+    CHECK_EQ_U64(h->driver_play_latency_frames.load(), 96);
+    CHECK_EQ_U64(h->driver_flags.load(), EA_DRIVER_FLAG_REPORTED | EA_DRIVER_FLAG_CHANGE_PENDING);
+    WriteApplied(h, a, false);
+    CHECK_EQ_U64(h->driver_flags.load(), EA_DRIVER_FLAG_REPORTED);
+    // Byte offsets as the engine reads them.
+    const auto* raw = static_cast<const unsigned char*>(r.base);
+    uint32_t v = 0;
+    std::memcpy(&v, raw + 240, 4);
+    CHECK_EQ_U64(v, 128);
+    std::memcpy(&v, raw + 252, 4);
+    CHECK_EQ_U64(v, 2);
+    std::memcpy(&v, raw + 256, 4);
+    CHECK_EQ_U64(v, 96);
+
+    // Values before flags: WriteApplied stores 240..256 and then
+    // driver_flags, all release, so an engine that loads driver_flags with
+    // acquire (ea_core ShmHeader::driver_report) sees the values written
+    // with it. Single-threaded check of the end state of a sequence.
+    for (uint32_t i = 1; i <= 3; i++) {
+        DeviceSettings s;
+        s.play = i;
+        s.rec = i + 1;
+        s.recLatency = 12 * i;
+        s.playLatency = 0;
+        WriteApplied(h, s, i == 2);
+        CHECK_EQ_U64(h->driver_channels_play.load(), i);
+        CHECK_EQ_U64(h->driver_channels_rec.load(), i + 1);
+        CHECK_EQ_U64(h->driver_rec_latency_frames.load(), 12 * i);
+        CHECK_EQ_U64(h->driver_play_latency_frames.load(), 0);
+        CHECK_EQ_U64(h->driver_flags.load() & EA_DRIVER_FLAG_CHANGE_PENDING, i == 2 ? 1 : 0);
+        CHECK(h->driver_flags.load() & EA_DRIVER_FLAG_REPORTED);
+    }
+}
+
+// SPEC 9.3 / 13.7: preferred channel layout labels and stereo pair.
+void TestPreferredLayout()
+{
+    CHECK(PreferredChannelLabels(1) == std::vector<uint32_t>{42});
+    CHECK(PreferredChannelLabels(2) == (std::vector<uint32_t>{1, 2}));
+    const auto l3 = PreferredChannelLabels(3);
+    CHECK(l3 == (std::vector<uint32_t>{0x10000, 0x10001, 0x10002}));
+    const auto l32 = PreferredChannelLabels(32);
+    CHECK_EQ_U64(l32.size(), 32);
+    CHECK_EQ_U64(l32[31], 0x10000 + 31);
+    const auto l256 = PreferredChannelLabels(256);
+    CHECK_EQ_U64(l256.size(), 256);
+    CHECK_EQ_U64(l256[0], kChannelLabelDiscrete0);
+    CHECK_EQ_U64(l256[255], 0x10000 + 255);
+    CHECK(PreferredStereoPair(1) == (std::array<uint32_t, 2>{1, 1}));
+    CHECK(PreferredStereoPair(2) == (std::array<uint32_t, 2>{1, 2}));
+    CHECK(PreferredStereoPair(256) == (std::array<uint32_t, 2>{1, 2}));
+}
+
+// SPEC 9.3 / 13.7: the connector's tick logic.
+void TestSettingsSync()
+{
+    const uint64_t s = 1000000000ull;
+    // 1. Engine restart with unchanged settings: the first tick reports with
+    //    bit 0 clear, requests nothing and persists nothing (the in-sync-
+    //    after-restart case).
+    {
+        FakeRegion r(64, 64);
+        Mapping m;
+        CHECK(DescribeMapping(r.base, r.size, &m) == HeaderStatus::Ok);
+        SettingsSync sync(ClampStored(64, 64, 240, 240));
+        const SettingsSync::Actions a = sync.Tick(r.header(), m, 10 * s);
+        CHECK(!a.requestChange && !a.persist && !a.notifyLayout);
+        CHECK_EQ_U64(r.header()->driver_flags.load(), EA_DRIVER_FLAG_REPORTED);
+        CHECK_EQ_U64(r.header()->driver_channels_play.load(), 64);
+        CHECK_EQ_U64(r.header()->driver_rec_latency_frames.load(), 240);
+        CHECK(!sync.Pending());
+    }
+    // 2. Count change: request once, report "pending" until applied; after
+    //    the change: bit 0 clear, persist, notify layout.
+    {
+        FakeRegion r(128, 32);
+        Mapping m;
+        CHECK(DescribeMapping(r.base, r.size, &m) == HeaderStatus::Ok);
+        SettingsSync sync(DeviceSettings{});
+        SettingsSync::Actions a = sync.Tick(r.header(), m, 10 * s);
+        CHECK(a.requestChange);
+        CHECK(a.desired.play == 128 && a.desired.rec == 32 && a.desired.recLatency == 240);
+        CHECK_EQ_U64(r.header()->driver_flags.load(),
+            EA_DRIVER_FLAG_REPORTED | EA_DRIVER_FLAG_CHANGE_PENDING);
+        CHECK_EQ_U64(r.header()->driver_channels_play.load(), 64);
+        CHECK(sync.Pending());
+        // Ticks while pending do not request again.
+        a = sync.Tick(r.header(), m, 10 * s + s / 2);
+        CHECK(!a.requestChange && !a.persist);
+        // The HAL performs the change.
+        sync.MarkApplied(DeviceSettings{128, 32, 240, 240, 48});
+        CHECK(!sync.Pending());
+        a = sync.Tick(r.header(), m, 11 * s);
+        CHECK(!a.requestChange);
+        CHECK(a.persist);
+        CHECK(a.notifyLayout);
+        CHECK(a.applied == (DeviceSettings{128, 32, 240, 240, 48}));
+        CHECK_EQ_U64(r.header()->driver_flags.load(), EA_DRIVER_FLAG_REPORTED);
+        CHECK_EQ_U64(r.header()->driver_channels_play.load(), 128);
+        CHECK_EQ_U64(r.header()->driver_channels_rec.load(), 32);
+        // Persisted once only.
+        a = sync.Tick(r.header(), m, 11 * s + s / 2);
+        CHECK(!a.requestChange && !a.persist && !a.notifyLayout);
+
+        // 3. Latency-only change: request, then persist without a layout
+        //    notification.
+        r.header()->rec_latency_frames.store(480);
+        a = sync.Tick(r.header(), m, 12 * s);
+        CHECK(a.requestChange);
+        CHECK_EQ_U64(a.desired.recLatency, 480);
+        CHECK_EQ_U64(a.desired.play, 128);
+        sync.MarkApplied(a.desired);
+        a = sync.Tick(r.header(), m, 12 * s + s / 2);
+        CHECK(a.persist && !a.notifyLayout);
+        CHECK_EQ_U64(r.header()->driver_rec_latency_frames.load(), 480);
+
+        // 4. The HAL aborts (or never performs) a change: retried on the
+        //    first tick 2 s after the request, not before.
+        r.header()->play_latency_frames.store(0);
+        a = sync.Tick(r.header(), m, 20 * s);
+        CHECK(a.requestChange);
+        CHECK_EQ_U64(a.desired.playLatency, 0);
+        a = sync.Tick(r.header(), m, 20 * s + s / 2);
+        CHECK(!a.requestChange);
+        a = sync.Tick(r.header(), m, 21 * s + s / 2);
+        CHECK(!a.requestChange);
+        a = sync.Tick(r.header(), m, 22 * s);
+        CHECK(a.requestChange);
+        CHECK_EQ_U64(r.header()->driver_flags.load(),
+            EA_DRIVER_FLAG_REPORTED | EA_DRIVER_FLAG_CHANGE_PENDING);
+        sync.MarkApplied(a.desired);
+        a = sync.Tick(r.header(), m, 22 * s + s / 2);
+        CHECK(a.persist && !a.requestChange);
+        CHECK_EQ_U64(r.header()->driver_play_latency_frames.load(), 0);
+    }
+    // 5. A new region of an engine restarted with other counts: the driver
+    //    reports into it right away (old applied values, bit 0 set).
+    {
+        FakeRegion r1(64, 64);
+        FakeRegion r2(2, 2);
+        Mapping m1, m2;
+        CHECK(DescribeMapping(r1.base, r1.size, &m1) == HeaderStatus::Ok);
+        CHECK(DescribeMapping(r2.base, r2.size, &m2) == HeaderStatus::Ok);
+        SettingsSync sync(DeviceSettings{});
+        CHECK(!sync.Tick(r1.header(), m1, s).requestChange);
+        const SettingsSync::Actions a = sync.Tick(r2.header(), m2, 2 * s);
+        CHECK(a.requestChange);
+        CHECK(a.desired.play == 2 && a.desired.rec == 2);
+        CHECK_EQ_U64(r2.header()->driver_flags.load(),
+            EA_DRIVER_FLAG_REPORTED | EA_DRIVER_FLAG_CHANGE_PENDING);
+        CHECK_EQ_U64(r2.header()->driver_channels_play.load(), 64);
+        CHECK_EQ_U64(sync.Applied().play, 64);
+    }
+}
+
 } // namespace
 
 int main()
@@ -1312,15 +1822,35 @@ int main()
     TestSeqlock();
     TestValidateAndAlive();
     TestStoreMax();
-    TestRings();
-    TestPlaybackStaleFrames();
-    TestPlaybackWriterStaleTimestamp();
-    TestPlaybackWriterNearFutureStaleTimestamp();
-    TestPrepareNewMapping();
-    TestReadRecord();
+    TestStridedRings();
+    // The play and rec ring tests for several region shapes (SPEC 13.7:
+    // P = 64 and P = 3, P != R).
+    for (const auto& pr : {std::array<uint32_t, 2>{64, 64},
+             std::array<uint32_t, 2>{3, 5},
+             std::array<uint32_t, 2>{256, 2}}) {
+        g_play = pr[0];
+        g_rec = pr[1];
+        const int before = g_failures;
+        TestRings();
+        TestPlaybackStaleFrames();
+        TestPlaybackWriterStaleTimestamp();
+        TestPlaybackWriterNearFutureStaleTimestamp();
+        TestPrepareNewMapping();
+        TestReadRecord();
+        if (g_failures != before) {
+            std::fprintf(stderr, "  (failures above with P = %u, R = %u)\n", g_play, g_rec);
+        }
+    }
+    g_play = 64;
+    g_rec = 64;
+    TestIoChannels();
     TestDeviceToMedia();
     TestDeviceClock();
     TestShmReplyStatus();
+    TestSettingsHelpers();
+    TestWriteApplied();
+    TestPreferredLayout();
+    TestSettingsSync();
 
     if (g_failures) {
         std::fprintf(stderr, "%d of %d checks FAILED\n", g_failures, g_checks);

@@ -61,9 +61,12 @@ impl<T> RtCell<T> {
 pub struct TxCounters {
     pub packets: AtomicU64,
     pub bytes: AtomicU64,
-    /// Packets that contained silence because the driver had not written
-    /// the samples while IO was running.
+    /// Packets partly or wholly silent because of a real gap while a play
+    /// timeline was playing (SPEC 7.7).
     pub underruns: AtomicU64,
+    /// Packets partly or wholly silent only because a play timeline had
+    /// not started yet (playback start, SPEC 7.7).
+    pub start_silence: AtomicU64,
     /// Packets skipped because the tx thread fell behind.
     pub skipped: AtomicU64,
     /// sendto() failures.
@@ -101,13 +104,23 @@ impl TxRuntime {
     }
 }
 
-/// One enabled transmit stream in the RT table.
+/// One enabled transmit stream (send part) in the RT table (SPEC 7.3).
 pub struct TxEntry {
+    /// Reused by stream id: SSRC and sequence continue across edits.
     pub rt: Arc<TxRuntime>,
     pub dest: SockAddr,
-    /// 0-based first play ring channel.
-    pub first_ch: usize,
+    /// 1..=8.
     pub channels: usize,
+    /// Play ring channel (0-based) per stream channel; −1 = silent.
+    pub slots: [i16; 8],
+}
+
+impl TxEntry {
+    /// The slots in use (`channels` entries).
+    #[inline]
+    pub fn active_slots(&self) -> &[i16] {
+        &self.slots[..self.channels.min(8)]
+    }
 }
 
 /// Receive counters (atomics, written by the rx thread).
@@ -119,8 +132,16 @@ pub struct RxCounters {
     pub late: AtomicU64,
     pub early: AtomicU64,
     pub malformed: AtomicU64,
+    /// Packets from another sender address or SSRC (SPEC 5).
+    pub foreign: AtomicU64,
+    /// SSRC re-locks (a sender restarted).
+    pub relocks: AtomicU64,
+    /// Packets written into the rec ring.
+    pub written: AtomicU64,
     /// Host ns of the last accepted packet (0 = never).
     pub last_rx_host_ns: AtomicU64,
+    /// Host ns of the last packet written into the rec ring (0 = never).
+    pub last_written_host_ns: AtomicU64,
 }
 
 /// Parameters that define a receive socket and decoder. Two configs with
@@ -131,13 +152,16 @@ pub struct RxParams {
     /// Multicast group to join and to require as destination (None for
     /// unicast).
     pub group: Option<Ipv4Addr>,
-    /// Required source address (SDP source-filter).
+    /// Source address of the SDP source-filter (source-specific join).
     pub source: Option<Ipv4Addr>,
     pub encoding: Encoding,
     pub channels: usize,
     pub payload_type: u8,
     /// RTP timestamp offset (`a=mediaclk:direct=<offset>`).
     pub ts_offset: u32,
+    /// Frames per packet from the SDP (`a=framecount`, else ptime × 48):
+    /// a packet's payload must be exactly this long (SPEC 5).
+    pub frames_per_packet: u32,
 }
 
 impl RxParams {
@@ -151,17 +175,38 @@ impl RxParams {
             channels: sdp.channels as usize,
             payload_type: sdp.payload_type,
             ts_offset: sdp.mediaclk_offset.unwrap_or(0) as u32,
+            frames_per_packet: sdp.frames_per_packet(),
         }
     }
 }
 
-/// Long-lived per-stream receive state.
+/// SSRC lock state of a subscription (SPEC 5), owned by the rx thread.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SsrcLock {
+    /// The locked SSRC (None until the first accepted packet).
+    pub ssrc: Option<u32>,
+    /// Host ns of the last accepted packet with the locked SSRC.
+    pub last_ok_host_ns: u64,
+}
+
+/// A packet with another SSRC re-locks after the locked one was silent
+/// this long.
+pub const SSRC_RELOCK_NS: u64 = 200_000_000;
+
+/// Long-lived per-subscription receive state.
 pub struct RxRuntime {
     pub params: RxParams,
     pub socket: Socket,
+    /// Expected sender address (IPv4 in host order), 0 = any (SPEC 5).
+    /// Updated by the control plane (release), read by the rx thread.
+    pub origin_filter: AtomicU32,
     /// Sequence tracker, owned by the rx thread.
     pub seq: RtCell<SeqTracker>,
+    /// SSRC lock, owned by the rx thread.
+    pub ssrc: RtCell<SsrcLock>,
     pub counters: RxCounters,
+    /// When the runtime was created (host ns).
+    pub created_host_ns: u64,
 }
 
 impl RxRuntime {
@@ -170,9 +215,18 @@ impl RxRuntime {
         Ok(RxRuntime {
             socket,
             params,
+            origin_filter: AtomicU32::new(0),
             seq: RtCell::new(SeqTracker::new()),
+            ssrc: RtCell::new(SsrcLock::default()),
             counters: RxCounters::default(),
+            created_host_ns: ea_core::hostclock::host_ns(),
         })
+    }
+
+    /// Sets the expected sender address (None = any).
+    pub fn set_origin_filter(&self, ip: Option<Ipv4Addr>) {
+        self.origin_filter
+            .store(ip.map(u32::from).unwrap_or(0), std::sync::atomic::Ordering::Release);
     }
 
     /// The socket's file descriptor. RT-safe.
@@ -214,15 +268,11 @@ impl RxRuntime {
         n
     }
 
-    /// Whether a datagram with these addresses belongs to this stream
-    /// (several sockets may share a port). RT-safe.
+    /// Whether a datagram with this destination belongs to this stream
+    /// (several sockets may share a port). The sender address is checked
+    /// separately against `origin_filter`. RT-safe.
     #[inline]
-    pub fn accepts(&self, src: &SocketAddrV4, dst: Option<Ipv4Addr>) -> bool {
-        if let Some(s) = self.params.source {
-            if *src.ip() != s {
-                return false;
-            }
-        }
+    pub fn accepts(&self, _src: &SocketAddrV4, dst: Option<Ipv4Addr>) -> bool {
         match (self.params.group, dst) {
             (Some(g), Some(d)) => d == g,
             // Destination unknown: rely on the socket's own membership.
@@ -233,20 +283,60 @@ impl RxRuntime {
     }
 }
 
-/// One enabled receive stream in the RT table.
+/// Where each stream channel's samples go (SPEC 7.6).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ChannelMap {
+    /// Stream channel j (0-based) feeds rec channels
+    /// `dsts[starts[j]..starts[j+1]]`.
+    pub starts: Box<[u16]>,
+    /// 0-based rec ring channels, each < channels_rec.
+    pub dsts: Box<[u16]>,
+}
+
+impl ChannelMap {
+    /// Builds the map from, per stream channel, the 1-based inputs it
+    /// feeds; inputs outside 1..=channels_rec are dropped.
+    pub fn from_inputs(per_channel: &[Vec<u32>], channels_rec: u32) -> ChannelMap {
+        let mut starts = Vec::with_capacity(per_channel.len() + 1);
+        let mut dsts = Vec::new();
+        starts.push(0u16);
+        for inputs in per_channel {
+            for &i in inputs {
+                if i >= 1 && i <= channels_rec {
+                    dsts.push((i - 1) as u16);
+                }
+            }
+            starts.push(dsts.len() as u16);
+        }
+        ChannelMap {
+            starts: starts.into_boxed_slice(),
+            dsts: dsts.into_boxed_slice(),
+        }
+    }
+}
+
+/// One receive subscription in the RT table.
 pub struct RxEntry {
     pub rt: Arc<RxRuntime>,
-    /// 0-based first rec ring channel.
-    pub first_ch: usize,
+    pub map: ChannelMap,
 }
 
 /// The immutable table the tx and rx threads iterate.
 #[derive(Default)]
 pub struct StreamTable {
+    pub generation: u64,
     pub tx: Vec<TxEntry>,
+    /// At most 256, in pollfd order.
     pub rx: Vec<RxEntry>,
     /// Receive latency in samples (SPEC 3.1, default 240).
     pub rx_latency_samples: u64,
+    /// P (play ring stride).
+    pub channels_play: usize,
+    /// R (rec ring stride).
+    pub channels_rec: usize,
+    /// 0-based rec channels whose route was removed or changed by this
+    /// table (zeroed once by the rx thread, SPEC 7.6).
+    pub released_inputs: Box<[u16]>,
 }
 
 /// Plain-data snapshot of transmit counters.
@@ -255,6 +345,7 @@ pub struct TxStats {
     pub packets: u64,
     pub bytes: u64,
     pub underruns: u64,
+    pub start_silence: u64,
     pub skipped: u64,
     pub send_errors: u64,
 }
@@ -265,6 +356,7 @@ impl TxCounters {
             packets: self.packets.load(Relaxed),
             bytes: self.bytes.load(Relaxed),
             underruns: self.underruns.load(Relaxed),
+            start_silence: self.start_silence.load(Relaxed),
             skipped: self.skipped.load(Relaxed),
             send_errors: self.send_errors.load(Relaxed),
         }
@@ -280,7 +372,11 @@ pub struct RxStats {
     pub late: u64,
     pub early: u64,
     pub malformed: u64,
+    pub foreign: u64,
+    pub relocks: u64,
+    pub written: u64,
     pub last_rx_host_ns: u64,
+    pub last_written_host_ns: u64,
 }
 
 impl RxCounters {
@@ -292,7 +388,11 @@ impl RxCounters {
             late: self.late.load(Relaxed),
             early: self.early.load(Relaxed),
             malformed: self.malformed.load(Relaxed),
+            foreign: self.foreign.load(Relaxed),
+            relocks: self.relocks.load(Relaxed),
+            written: self.written.load(Relaxed),
             last_rx_host_ns: self.last_rx_host_ns.load(Relaxed),
+            last_written_host_ns: self.last_written_host_ns.load(Relaxed),
         }
     }
 }
@@ -315,7 +415,15 @@ mod tests {
             channels: 2,
             payload_type: 98,
             ts_offset: 0,
+            frames_per_packet: 48,
         }
+    }
+
+    #[test]
+    fn channel_map_from_inputs() {
+        let m = ChannelMap::from_inputs(&[vec![2, 3], vec![], vec![40, 70]], 64);
+        assert_eq!(&*m.starts, &[0, 2, 2, 3]);
+        assert_eq!(&*m.dsts, &[1, 2, 39]);
     }
 
     #[test]
@@ -351,12 +459,6 @@ mod tests {
         assert!(mc.accepts(&src, Some(Ipv4Addr::new(239, 69, 1, 1))));
         assert!(!mc.accepts(&src, Some(Ipv4Addr::new(239, 69, 1, 2))));
         assert!(!mc.accepts(&src, Some(Ipv4Addr::new(10, 0, 0, 2))));
-        let sf = RxRuntime::new(
-            params(Some([239, 69, 1, 1]), Some([10, 0, 0, 9])),
-            Ipv4Addr::LOCALHOST,
-        )
-        .unwrap();
-        assert!(!sf.accepts(&src, Some(Ipv4Addr::new(239, 69, 1, 1))));
         let uni = RxRuntime::new(params(None, None), Ipv4Addr::LOCALHOST).unwrap();
         assert!(uni.accepts(&src, Some(Ipv4Addr::new(10, 0, 0, 2))));
         assert!(!uni.accepts(&src, Some(Ipv4Addr::new(239, 69, 1, 1))));
@@ -385,5 +487,6 @@ mod tests {
         assert_eq!(p.channels, 4);
         assert_eq!(p.payload_type, 97);
         assert_eq!(p.ts_offset, 1234);
+        assert_eq!(p.frames_per_packet, 48);
     }
 }

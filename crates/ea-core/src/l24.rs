@@ -84,6 +84,10 @@ pub enum PayloadError {
     /// The output buffer is too small.
     #[error("output buffer too small")]
     BufferTooSmall,
+    /// A channel map does not fit the stream: `starts` must have
+    /// `channels + 1` non-decreasing entries ending at most at `dsts.len()`.
+    #[error("channel map does not match the stream")]
+    BadChannelMap,
 }
 
 /// Converts a float sample to an L24 code (SPEC 5).
@@ -167,6 +171,38 @@ pub fn encode_l24_from_ring(
     Ok(n)
 }
 
+/// Encodes `frames` frames starting at media time `start` into an L24
+/// payload with `slots.len()` channels (SPEC 7.3 `TxEntry::slots`): stream
+/// channel `i` carries play ring channel `slots[i]` (0-based); a negative
+/// slot (−1, an empty place) or one outside the ring encodes as silence.
+/// Returns bytes written (`frames * slots.len() * 3`). Used by the TX
+/// thread; RT-safe (no allocation).
+pub fn encode_l24_from_ring_slots(
+    ring: &Ring<'_>,
+    start: u64,
+    frames: usize,
+    slots: &[i16],
+    out: &mut [u8],
+) -> Result<usize, PayloadError> {
+    let channels = slots.len();
+    if channels == 0 {
+        return Err(PayloadError::ZeroChannels);
+    }
+    let n = frames * channels * 3;
+    let out = out.get_mut(..n).ok_or(PayloadError::BufferTooSmall)?;
+    for (f, frame) in out.chunks_exact_mut(channels * 3).enumerate() {
+        let t = start + f as u64;
+        for (o, &slot) in frame.chunks_exact_mut(3).zip(slots) {
+            let x = match usize::try_from(slot) {
+                Ok(ch) => ring.read_sample(t, ch),
+                Err(_) => 0.0,
+            };
+            put_l24(o, f32_to_l24(x));
+        }
+    }
+    Ok(n)
+}
+
 /// Number of whole frames in a payload, or an error if the length is not a
 /// multiple of the frame size.
 #[inline]
@@ -240,6 +276,51 @@ pub fn decode_to_ring(
                 Encoding::L16 => l16_to_f32(get_l16(b)),
             };
             ring.write_sample(t, first_ch + c, v);
+        }
+    }
+    Ok(frames)
+}
+
+/// Decodes an L16/L24 payload with `channels` interleaved channels into the
+/// ring at media time `at` through a channel map (SPEC 7.6 `ChannelMap`):
+/// stream channel `j` (0-based) is stored into every ring channel
+/// `dsts[starts[j]..starts[j + 1]]` (fan-out), each sample decoded once;
+/// channels without a destination are skipped, destinations outside the
+/// ring are ignored. `starts` must have `channels + 1` non-decreasing
+/// entries, the last at most `dsts.len()`. Returns the number of frames.
+/// Used by the RX thread; RT-safe (no allocation).
+pub fn decode_to_ring_mapped(
+    payload: &[u8],
+    encoding: Encoding,
+    channels: usize,
+    ring: &Ring<'_>,
+    at: u64,
+    starts: &[u16],
+    dsts: &[u16],
+) -> Result<usize, PayloadError> {
+    let frames = payload_frames(payload.len(), encoding, channels)?;
+    if starts.len() != channels + 1
+        || usize::from(starts[channels]) > dsts.len()
+        || starts.windows(2).any(|w| w[0] > w[1])
+    {
+        return Err(PayloadError::BadChannelMap);
+    }
+    let bps = encoding.bytes_per_sample();
+    for (f, frame) in payload.chunks_exact(channels * bps).enumerate() {
+        let t = at + f as u64;
+        for (j, w) in starts.windows(2).enumerate() {
+            let (a, b) = (usize::from(w[0]), usize::from(w[1]));
+            if a == b {
+                continue;
+            }
+            let s = &frame[j * bps..];
+            let v = match encoding {
+                Encoding::L24 => l24_to_f32(get_l24(s)),
+                Encoding::L16 => l16_to_f32(get_l16(s)),
+            };
+            for &d in &dsts[a..b] {
+                ring.write_sample(t, usize::from(d), v);
+            }
         }
     }
     Ok(frames)
@@ -405,5 +486,150 @@ mod tests {
         assert_eq!(Encoding::from_name("L32"), None);
         assert_eq!(Encoding::L24.to_string(), "L24");
         assert_eq!(Encoding::L16.bytes_per_sample(), 2);
+    }
+
+    /// SPEC 13.1: slots with −1 (silent places), reordering and a ring wrap.
+    #[test]
+    fn encode_from_ring_slots() {
+        let ring = OwnedRing::new(64, 6);
+        let r = ring.ring();
+        let val = |t: u64, ch: usize| l24_to_f32((t as i32 * 100 + ch as i32) * 31 - 50_000);
+        r.fill_with(0, 64, 0, 6, val);
+        // Stream channels: ring 5, silent, ring 0, ring 5 again, out of range.
+        let slots: [i16; 5] = [5, -1, 0, 5, 9];
+        let frames = 8;
+        let mut out = [0xEEu8; 8 * 5 * 3];
+        // Starts 4 frames before the wrap (60..68 → 60..63, 0..3).
+        let n = encode_l24_from_ring_slots(&r, 60, frames, &slots, &mut out).unwrap();
+        assert_eq!(n, 120);
+        for f in 0..frames {
+            let t = 60 + f as u64;
+            let get = |c: usize| get_l24(&out[(f * 5 + c) * 3..]);
+            assert_eq!(get(0), f32_to_l24(val(t % 64, 5)));
+            assert_eq!(get(1), 0);
+            assert_eq!(get(2), f32_to_l24(val(t % 64, 0)));
+            assert_eq!(get(3), get(0));
+            assert_eq!(get(4), 0);
+        }
+        // Errors.
+        assert_eq!(
+            encode_l24_from_ring_slots(&r, 0, 1, &[], &mut out),
+            Err(PayloadError::ZeroChannels)
+        );
+        assert_eq!(
+            encode_l24_from_ring_slots(&r, 0, 9, &slots, &mut out),
+            Err(PayloadError::BufferTooSmall)
+        );
+        // Equivalent to the contiguous encoder for consecutive slots.
+        let mut a = [0u8; 48 * 3 * 3];
+        let mut b = [0u8; 48 * 3 * 3];
+        encode_l24_from_ring_slots(&r, 30, 48, &[2, 3, 4], &mut a).unwrap();
+        encode_l24_from_ring(&r, 30, 48, 2, 3, &mut b).unwrap();
+        assert_eq!(a, b);
+    }
+
+    fn l24_payload(frames: usize, channels: usize, code: impl Fn(usize, usize) -> i32) -> Vec<u8> {
+        let mut p = vec![0u8; frames * channels * 3];
+        for f in 0..frames {
+            for c in 0..channels {
+                put_l24(&mut p[(f * channels + c) * 3..], code(f, c));
+            }
+        }
+        p
+    }
+
+    /// SPEC 13.1: fan-out (one channel to three inputs), skipped channels,
+    /// L24 and L16, ring wrap.
+    #[test]
+    fn decode_mapped_fan_out_and_skips() {
+        let ring = OwnedRing::new(32, 8);
+        let r = ring.ring();
+        r.fill_with(0, 32, 0, 8, |_, _| 0.75); // stale content
+        let code = |f: usize, c: usize| (f as i32 + 1) * 1000 + c as i32 * 7 - 3000;
+        let payload = l24_payload(6, 4, code);
+        // ch0 → rec 2, 5, 7 (fan-out); ch1 skipped; ch2 → rec 0; ch3 skipped.
+        let starts: [u16; 5] = [0, 3, 3, 4, 4];
+        let dsts: [u16; 4] = [2, 5, 7, 0];
+        // Starts 2 frames before the wrap.
+        let n = decode_to_ring_mapped(&payload, Encoding::L24, 4, &r, 30, &starts, &dsts).unwrap();
+        assert_eq!(n, 6);
+        for f in 0..6usize {
+            let t = 30 + f as u64;
+            let v0 = l24_to_f32(code(f, 0));
+            assert_eq!(r.read_sample(t, 2), v0);
+            assert_eq!(r.read_sample(t, 5), v0);
+            assert_eq!(r.read_sample(t, 7), v0);
+            assert_eq!(r.read_sample(t, 0), l24_to_f32(code(f, 2)));
+            // Unmapped ring channels keep what they had.
+            for c in [1, 3, 4, 6] {
+                assert_eq!(r.read_sample(t, c), 0.75, "t={t} c={c}");
+            }
+        }
+        // L16, with a destination outside the ring (ignored).
+        let p16 = [0x40, 0x00, 0x20, 0x00, 0xC0, 0x00, 0x10, 0x00];
+        let starts: [u16; 3] = [0, 2, 3];
+        let dsts: [u16; 3] = [1, 99, 3];
+        let n = decode_to_ring_mapped(&p16, Encoding::L16, 2, &r, 100, &starts, &dsts).unwrap();
+        assert_eq!(n, 2);
+        assert_eq!(r.read_sample(100, 1), 0.5);
+        assert_eq!(r.read_sample(100, 3), 0.25);
+        assert_eq!(r.read_sample(101, 1), -0.5);
+        assert_eq!(r.read_sample(101, 3), 0.125);
+        // A map with no destinations at all decodes nothing but still
+        // reports the frames.
+        assert_eq!(
+            decode_to_ring_mapped(&p16, Encoding::L16, 2, &r, 200, &[0, 0, 0], &[]),
+            Ok(2)
+        );
+    }
+
+    #[test]
+    fn decode_mapped_errors() {
+        let ring = OwnedRing::new(16, 2);
+        let r = ring.ring();
+        let payload = l24_payload(2, 2, |_, _| 1);
+        let dec = |p: &[u8], ch: usize, starts: &[u16], dsts: &[u16]| {
+            decode_to_ring_mapped(p, Encoding::L24, ch, &r, 0, starts, dsts)
+        };
+        assert_eq!(dec(&payload, 2, &[0, 1, 2], &[0, 1]), Ok(2));
+        assert!(matches!(
+            dec(&payload[..11], 2, &[0, 1, 2], &[0, 1]),
+            Err(PayloadError::BadLength { .. })
+        ));
+        assert_eq!(dec(&payload, 0, &[0], &[]), Err(PayloadError::ZeroChannels));
+        // Wrong starts length, past the end of dsts, decreasing.
+        assert_eq!(
+            dec(&payload, 2, &[0, 1], &[0, 1]),
+            Err(PayloadError::BadChannelMap)
+        );
+        assert_eq!(
+            dec(&payload, 2, &[0, 1, 3], &[0, 1]),
+            Err(PayloadError::BadChannelMap)
+        );
+        assert_eq!(
+            dec(&payload, 2, &[0, 2, 1], &[0, 1]),
+            Err(PayloadError::BadChannelMap)
+        );
+    }
+
+    /// The real-time entry points use no heap: the source contains no
+    /// allocating constructs (SPEC 13.1 "allocation-free").
+    #[test]
+    fn rt_functions_do_not_allocate() {
+        let src = include_str!("l24.rs");
+        for name in [
+            "fn encode_l24_from_ring_slots(",
+            "fn decode_to_ring_mapped(",
+        ] {
+            let start = src.find(name).unwrap();
+            let body = &src[start..];
+            let end = body.find("\n}\n").unwrap();
+            let body = &body[..end];
+            for bad in [
+                "Vec", "vec!", "Box", "String", "format!", "to_vec", "collect",
+            ] {
+                assert!(!body.contains(bad), "{name} uses {bad}");
+            }
+        }
     }
 }

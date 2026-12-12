@@ -75,9 +75,257 @@ pub struct SdpStream {
     pub ts_refclk_domain: Option<u8>,
     /// Source address from `a=source-filter: incl IN IP4 <dest> <src>`.
     pub source_filter_ip: Option<Ipv4Addr>,
+    /// EtherAudio metadata (SPEC 5.1): Some only if valid
+    /// `a=x-etheraudio-node` and `a=x-etheraudio-group` lines are present.
+    /// [`SdpStream::generate`] writes the five EtherAudio lines from it.
+    pub ea: Option<EaMeta>,
+    /// Channel labels from a Dante-style `i=` (`{n} channels: {a}, {b}`,
+    /// SPEC 5): exactly `channels` entries, or empty. Derived when parsing;
+    /// not written by [`SdpStream::generate`].
+    pub channel_labels: Vec<String>,
     /// The SDP text as parsed (empty for streams built in code until
     /// [`SdpStream::generate`] output is stored by the caller).
     pub raw: String,
+}
+
+/// Longest EtherAudio channel label, in characters (SPEC 5.1).
+const EA_LABEL_MAX_CHARS: usize = 32;
+/// Longest network name in `x-etheraudio-node`, in characters (SPEC 5.1).
+const EA_HOST_MAX_CHARS: usize = 64;
+/// Highest send position / part number (SPEC 5.1).
+const EA_MAX_POSITION: u16 = 256;
+
+/// EtherAudio SDP metadata of one stream (part) of a send (SPEC 5.1).
+///
+/// Written as media-level attributes after the standard lines:
+///
+/// ```text
+/// a=x-etheraudio-node:{node_id} {host}
+/// a=x-etheraudio-group:{send_id} {part} {first}
+/// a=x-etheraudio-group-name:{send_name}
+/// a=x-etheraudio-labels:{label_1}|...|{label_n}   (only if a label is set)
+/// a=x-etheraudio-unused:{i},{j},...               (only if a place is empty)
+/// ```
+///
+/// Every value depends only on this part, the send's name and the sender's
+/// network name, so adding channels at the end of a send leaves the other
+/// parts' SDP text byte-identical.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EaMeta {
+    /// The sender's node id: 16 lowercase hex digits.
+    pub node_id: String,
+    /// The sender's network name (`device_name`).
+    pub host: String,
+    /// The send's id (`A-Z a-z 0-9 - _ .`, 1..64 characters).
+    pub send_id: String,
+    /// This stream's 1-based part number, 1..=256.
+    pub part: u16,
+    /// 1-based send position of this stream's channel 1, 1..=256.
+    pub first: u16,
+    /// The send's name.
+    pub send_name: String,
+    /// Channel labels: empty, or exactly `channels` entries (decoded).
+    pub labels: Vec<String>,
+    /// 1-based stream channel indexes whose place is empty (sent silent),
+    /// ascending.
+    pub unused: Vec<u16>,
+}
+
+/// True if `s` is a valid EtherAudio node id: 16 lowercase hex digits.
+pub fn is_valid_node_id(s: &str) -> bool {
+    s.len() == 16
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// True if `s` is a valid send or stream id: 1..64 of `A-Z a-z 0-9 - _ .`
+/// (SPEC 7.1).
+pub fn is_valid_send_id(s: &str) -> bool {
+    (1..=64).contains(&s.len())
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+/// Replaces control characters by spaces (one-line SDP values).
+fn controls_to_spaces(s: &str) -> String {
+    s.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
+}
+
+/// The first `n` characters of `s`.
+fn cut_chars(s: &str, n: usize) -> &str {
+    match s.char_indices().nth(n) {
+        Some((i, _)) => &s[..i],
+        None => s,
+    }
+}
+
+/// Percent-encodes one EtherAudio label (SPEC 5.1): `%`, `|`, every byte
+/// below 0x20 and 0x7F become `%XX` (uppercase hex); other UTF-8 is literal.
+pub fn ea_label_encode(label: &str) -> String {
+    let mut out = String::with_capacity(label.len());
+    for c in label.chars() {
+        if c == '%' || c == '|' || (c as u32) < 0x20 || c as u32 == 0x7F {
+            let _ = write!(out, "%{:02X}", c as u32);
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+/// Decodes one percent-encoded EtherAudio label. None on a bad escape or
+/// if the result is not UTF-8.
+pub fn ea_label_decode(s: &str) -> Option<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'%' {
+            let hex = s.get(i + 1..i + 3)?;
+            if !hex.bytes().all(|h| h.is_ascii_hexdigit()) {
+                return None;
+            }
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Raw values of the EtherAudio attributes at one SDP level.
+#[derive(Clone, Default)]
+struct EaRaw {
+    node: Option<String>,
+    group: Option<String>,
+    group_name: Option<String>,
+    labels: Option<String>,
+    unused: Option<String>,
+}
+
+impl EaRaw {
+    /// Media-level values (self) win over session-level ones, per attribute.
+    fn merged_over(self, s: EaRaw) -> EaRaw {
+        EaRaw {
+            node: self.node.or(s.node),
+            group: self.group.or(s.group),
+            group_name: self.group_name.or(s.group_name),
+            labels: self.labels.or(s.labels),
+            unused: self.unused.or(s.unused),
+        }
+    }
+
+    /// The metadata for a stream of `channels` channels (SPEC 5.1 rules):
+    /// None unless the node and group lines are present and valid; a bad
+    /// labels or unused line only empties that field.
+    fn meta(&self, channels: u16) -> Option<EaMeta> {
+        let node = self.node.as_deref()?.trim();
+        let (node_id, host) = match node.split_once(char::is_whitespace) {
+            Some((id, rest)) => (id, rest),
+            None => (node, ""),
+        };
+        if !is_valid_node_id(node_id) {
+            return None;
+        }
+        let host = cut_chars(controls_to_spaces(host).trim(), EA_HOST_MAX_CHARS).to_owned();
+        let g: Vec<&str> = self.group.as_deref()?.split_whitespace().collect();
+        let [send_id, part, first] = g[..] else {
+            return None;
+        };
+        if !is_valid_send_id(send_id) {
+            return None;
+        }
+        let part: u16 = part.parse().ok()?;
+        let first: u16 = first.parse().ok()?;
+        if !(1..=EA_MAX_POSITION).contains(&part)
+            || first == 0
+            || u32::from(first) + u32::from(channels).saturating_sub(1) > u32::from(EA_MAX_POSITION)
+        {
+            return None;
+        }
+        let send_name = match self.group_name.as_deref().map(controls_to_spaces) {
+            Some(n) if !n.trim().is_empty() => n.trim().to_owned(),
+            _ => send_id.to_owned(),
+        };
+        let labels = self
+            .labels
+            .as_deref()
+            .and_then(|l| {
+                let parts: Vec<&str> = l.split('|').collect();
+                if parts.len() != usize::from(channels) {
+                    return None;
+                }
+                parts
+                    .iter()
+                    .map(|p| {
+                        ea_label_decode(p).map(|d| cut_chars(&d, EA_LABEL_MAX_CHARS).to_owned())
+                    })
+                    .collect::<Option<Vec<String>>>()
+            })
+            .filter(|v| v.iter().any(|l| !l.is_empty()))
+            .unwrap_or_default();
+        let unused = self
+            .unused
+            .as_deref()
+            .and_then(|u| {
+                let mut v = u
+                    .split(',')
+                    .map(|i| {
+                        i.trim()
+                            .parse::<u16>()
+                            .ok()
+                            .filter(|&i| i >= 1 && i <= channels)
+                    })
+                    .collect::<Option<Vec<u16>>>()?;
+                v.sort_unstable();
+                v.dedup();
+                Some(v)
+            })
+            .unwrap_or_default();
+        Some(EaMeta {
+            node_id: node_id.to_owned(),
+            host,
+            send_id: send_id.to_owned(),
+            part,
+            first,
+            send_name,
+            labels,
+            unused,
+        })
+    }
+}
+
+/// Channel labels from a Dante-style `i=` text (SPEC 5): `{n} channel:
+/// {name}` or `{n} channels: {name}, {name}, ...` where n equals `channels`
+/// and exactly n comma-separated names follow (trimmed, empty allowed, cut
+/// to 32 characters, control characters removed). Anything else gives an
+/// empty list.
+pub fn dante_channel_labels(info: &str, channels: u16) -> Vec<String> {
+    let parse = || -> Option<Vec<String>> {
+        let (head, names) = info.trim().split_once(':')?;
+        let mut h = head.split_whitespace();
+        let n: u16 = h.next()?.parse().ok()?;
+        let word = h.next()?;
+        if h.next().is_some()
+            || n != channels
+            || !(word.eq_ignore_ascii_case("channel") || word.eq_ignore_ascii_case("channels"))
+        {
+            return None;
+        }
+        let v: Vec<String> = names
+            .split(',')
+            .map(|x| {
+                let clean: String = x.chars().filter(|c| !c.is_control()).collect();
+                cut_chars(clean.trim(), EA_LABEL_MAX_CHARS).to_owned()
+            })
+            .collect();
+        (v.len() == usize::from(n)).then_some(v)
+    };
+    parse().unwrap_or_default()
 }
 
 impl SdpStream {
@@ -119,6 +367,8 @@ impl SdpStream {
             ts_refclk_gm: Some(gm_identity),
             ts_refclk_domain: Some(domain),
             source_filter_ip: mc.then_some(origin_ip),
+            ea: None,
+            channel_labels: Vec::new(),
             raw: String::new(),
         }
     }
@@ -210,7 +460,65 @@ impl SdpStream {
                 self.dest_ip, src
             );
         }
+        if let Some(ea) = &self.ea {
+            self.write_ea(&mut s, ea);
+        }
         s
+    }
+
+    /// Appends the SPEC 5.1 lines. Values are made safe for one SDP line:
+    /// control characters become spaces (labels percent-encode them), the
+    /// host is trimmed and cut to 64 characters, labels to 32; `labels` is
+    /// written with exactly `channels` entries and only if one is
+    /// non-empty; `unused` ascending, within 1..=channels, only if
+    /// non-empty.
+    fn write_ea(&self, s: &mut String, ea: &EaMeta) {
+        let host = controls_to_spaces(&ea.host);
+        let host = cut_chars(host.trim(), EA_HOST_MAX_CHARS);
+        if host.is_empty() {
+            let _ = write!(s, "a=x-etheraudio-node:{}\r\n", ea.node_id);
+        } else {
+            let _ = write!(s, "a=x-etheraudio-node:{} {}\r\n", ea.node_id, host);
+        }
+        let _ = write!(
+            s,
+            "a=x-etheraudio-group:{} {} {}\r\n",
+            ea.send_id, ea.part, ea.first
+        );
+        let _ = write!(
+            s,
+            "a=x-etheraudio-group-name:{}\r\n",
+            controls_to_spaces(&ea.send_name)
+        );
+        let n = usize::from(self.channels);
+        let label = |i: usize| {
+            ea.labels
+                .get(i)
+                .map(|l| cut_chars(l, EA_LABEL_MAX_CHARS))
+                .unwrap_or("")
+        };
+        if (0..n).any(|i| !label(i).is_empty()) {
+            s.push_str("a=x-etheraudio-labels:");
+            for i in 0..n {
+                if i > 0 {
+                    s.push('|');
+                }
+                s.push_str(&ea_label_encode(label(i)));
+            }
+            s.push_str("\r\n");
+        }
+        let mut unused: Vec<u16> = ea
+            .unused
+            .iter()
+            .copied()
+            .filter(|&i| i >= 1 && i <= self.channels)
+            .collect();
+        unused.sort_unstable();
+        unused.dedup();
+        if !unused.is_empty() {
+            let list: Vec<String> = unused.iter().map(u16::to_string).collect();
+            let _ = write!(s, "a=x-etheraudio-unused:{}\r\n", list.join(","));
+        }
     }
 
     /// Parses SDP text tolerantly (SPEC 5): LF or CRLF; session- or
@@ -264,9 +572,15 @@ impl SdpStream {
         for sec in sections.iter().filter(|s| s.audio) {
             match sec.evaluate(session_conn, &session_attrs) {
                 Ok(m) => {
+                    let info = m.info.or(session_info);
+                    let channel_labels = info
+                        .as_deref()
+                        .map(|i| dante_channel_labels(i, m.channels))
+                        .unwrap_or_default();
+                    let ea = m.attrs.ea.meta(m.channels);
                     return Ok(SdpStream {
                         name: name.unwrap_or_default(),
-                        info: m.info.or(session_info),
+                        info,
                         origin_ip: origin.ip,
                         session_id: origin.id,
                         session_version: origin.version,
@@ -289,6 +603,8 @@ impl SdpStream {
                         ts_refclk_gm: m.attrs.gm,
                         ts_refclk_domain: m.attrs.gm_domain.or(m.attrs.clock_domain),
                         source_filter_ip: m.attrs.source_filter,
+                        ea,
+                        channel_labels,
                         raw: text.to_owned(),
                     });
                 }
@@ -445,6 +761,7 @@ struct Attrs {
     gm_domain: Option<u8>,
     clock_domain: Option<u8>,
     source_filter: Option<Ipv4Addr>,
+    ea: EaRaw,
 }
 
 impl Attrs {
@@ -498,6 +815,11 @@ impl Attrs {
                     self.source_filter = f[4].parse().ok();
                 }
             }
+            "x-etheraudio-node" => self.ea.node = Some(val.to_owned()),
+            "x-etheraudio-group" => self.ea.group = Some(val.to_owned()),
+            "x-etheraudio-group-name" => self.ea.group_name = Some(val.to_owned()),
+            "x-etheraudio-labels" => self.ea.labels = Some(val.to_owned()),
+            "x-etheraudio-unused" => self.ea.unused = Some(val.to_owned()),
             _ => {}
         }
     }
@@ -518,6 +840,7 @@ impl Attrs {
             },
             clock_domain: self.clock_domain.or(s.clock_domain),
             source_filter: self.source_filter.or(s.source_filter),
+            ea: self.ea.merged_over(s.ea),
         }
     }
 }
@@ -791,6 +1114,9 @@ a=mediaclk:direct=0\r\n";
         assert_eq!(s.ts_refclk_domain, Some(0));
         assert_eq!(s.source_filter_ip, None);
         assert_eq!(s.raw, dante);
+        // SPEC 5: Dante-style i= gives channel labels; no EtherAudio lines.
+        assert_eq!(s.channel_labels, vec!["Left", "Right"]);
+        assert_eq!(s.ea, None);
     }
 
     #[test]
@@ -1067,5 +1393,360 @@ a=rtpmap:98 L24/48000/8\n";
         );
         assert_eq!(super::origin_identity("o=- 1 1 IN IP6 ::1\n"), None);
         assert_eq!(super::origin_identity("o=garbage\n"), None);
+    }
+
+    fn ea_meta() -> EaMeta {
+        EaMeta {
+            node_id: "3f9c2a1b7d4e6f80".into(),
+            host: "foh-mac".into(),
+            send_id: "send-2".into(),
+            part: 2,
+            first: 9,
+            send_name: "Stage Mix".into(),
+            labels: vec![
+                "Kick".into(),
+                "".into(),
+                "Snare|Top".into(),
+                "".into(),
+                "".into(),
+                "".into(),
+                "".into(),
+                "100%".into(),
+            ],
+            unused: vec![2, 4],
+        }
+    }
+
+    fn ea_stream(channels: u16, ea: Option<EaMeta>) -> SdpStream {
+        SdpStream {
+            ea,
+            ..SdpStream::aes67_tx(
+                "Stage Mix 9-16",
+                Ipv4Addr::new(192, 168, 1, 20),
+                session_id_for("send-2.2"),
+                3,
+                Ipv4Addr::new(239, 69, 20, 3),
+                5004,
+                channels,
+                GM,
+                0,
+            )
+        }
+    }
+
+    /// SPEC 5 / 5.1 / 13.1: the 0.0.1 template followed by all five
+    /// EtherAudio lines, in order; it parses back to the same stream.
+    #[test]
+    fn generate_with_ea_exact() {
+        let s = ea_stream(8, Some(ea_meta()));
+        let sid = session_id_for("send-2.2");
+        let expected = format!(
+            "v=0\r\n\
+o=- {sid} 3 IN IP4 192.168.1.20\r\n\
+s=Stage Mix 9-16\r\n\
+c=IN IP4 239.69.20.3/16\r\n\
+t=0 0\r\n\
+a=clock-domain:PTPv2 0\r\n\
+m=audio 5004 RTP/AVP 98\r\n\
+c=IN IP4 239.69.20.3/16\r\n\
+a=rtpmap:98 L24/48000/8\r\n\
+a=sync-time:0\r\n\
+a=framecount:48\r\n\
+a=ptime:1\r\n\
+a=mediaclk:direct=0\r\n\
+a=ts-refclk:ptp=IEEE1588-2008:00-1D-C1-FF-FE-12-34-56:0\r\n\
+a=recvonly\r\n\
+a=source-filter: incl IN IP4 239.69.20.3 192.168.1.20\r\n\
+a=x-etheraudio-node:3f9c2a1b7d4e6f80 foh-mac\r\n\
+a=x-etheraudio-group:send-2 2 9\r\n\
+a=x-etheraudio-group-name:Stage Mix\r\n\
+a=x-etheraudio-labels:Kick||Snare%7CTop|||||100%25\r\n\
+a=x-etheraudio-unused:2,4\r\n"
+        );
+        let g = s.generate();
+        assert_eq!(g, expected);
+        // The 0.0.1 block is a byte-for-byte prefix.
+        let plain = ea_stream(8, None).generate();
+        assert!(g.starts_with(&plain));
+        let p = SdpStream::parse(&g).unwrap();
+        assert_eq!(p.ea, Some(ea_meta()));
+        assert_eq!(
+            SdpStream {
+                raw: String::new(),
+                ..p
+            },
+            s
+        );
+    }
+
+    /// Labels and unused lines are omitted when empty; the group line is
+    /// `{send_id} {part} {first}` and carries no part or channel totals.
+    #[test]
+    fn generate_with_ea_omits_empty_lines() {
+        let ea = EaMeta {
+            labels: vec![String::new(); 4],
+            unused: vec![],
+            part: 1,
+            first: 1,
+            ..ea_meta()
+        };
+        let g = ea_stream(4, Some(ea.clone())).generate();
+        assert!(g.ends_with(
+            "a=x-etheraudio-node:3f9c2a1b7d4e6f80 foh-mac\r\n\
+a=x-etheraudio-group:send-2 1 1\r\n\
+a=x-etheraudio-group-name:Stage Mix\r\n"
+        ));
+        assert!(!g.contains("x-etheraudio-labels"));
+        assert!(!g.contains("x-etheraudio-unused"));
+        let p = SdpStream::parse(&g).unwrap().ea.unwrap();
+        assert_eq!(p.labels, Vec::<String>::new());
+        assert_eq!(p.unused, Vec::<u16>::new());
+        // Fewer labels than channels are padded; more are cut; unused
+        // entries outside the stream are dropped; control characters in
+        // the host and name become spaces (one line each).
+        let ea = EaMeta {
+            host: "  foh\nmac ".into(),
+            send_name: "Stage\r\nMix".into(),
+            labels: vec!["A".into(), "B".into(), "C".into(), "D".into(), "E".into()],
+            unused: vec![9, 3, 3, 0],
+            ..ea_meta()
+        };
+        let g = ea_stream(2, Some(ea)).generate();
+        assert!(
+            g.contains("a=x-etheraudio-node:3f9c2a1b7d4e6f80 foh mac\r\n"),
+            "{g}"
+        );
+        assert!(g.contains("a=x-etheraudio-group-name:Stage  Mix\r\n"));
+        assert!(g.contains("a=x-etheraudio-labels:A|B\r\n"));
+        assert!(!g.contains("x-etheraudio-unused"));
+        let ea = EaMeta {
+            labels: vec!["A".into()],
+            unused: vec![2],
+            ..ea_meta()
+        };
+        let g = ea_stream(3, Some(ea)).generate();
+        assert!(g.contains("a=x-etheraudio-labels:A||\r\n"));
+        assert!(g.contains("a=x-etheraudio-unused:2\r\n"));
+        // An empty host writes the node id alone.
+        let ea = EaMeta {
+            host: String::new(),
+            ..ea_meta()
+        };
+        let g = ea_stream(8, Some(ea)).generate();
+        assert!(g.contains("a=x-etheraudio-node:3f9c2a1b7d4e6f80\r\n"));
+        assert_eq!(SdpStream::parse(&g).unwrap().ea.unwrap().host, "");
+    }
+
+    /// Labels percent-encoding round trip: `|`, `%`, control characters,
+    /// DEL and multi-byte UTF-8; labels are cut to 32 characters.
+    #[test]
+    fn ea_label_encoding_roundtrip() {
+        for l in [
+            "",
+            "Kick",
+            "a|b",
+            "100%",
+            "%41",
+            "tab\there",
+            "nl\nx",
+            "del\u{7f}",
+            "Grüße 🎤 Chor",
+            "日本語のラベル",
+        ] {
+            let e = ea_label_encode(l);
+            assert!(
+                !e.contains('|') && !e.chars().any(|c| c.is_control()),
+                "{e}"
+            );
+            assert_eq!(ea_label_decode(&e).as_deref(), Some(l), "{l:?} -> {e}");
+        }
+        assert_eq!(ea_label_encode("a|b%\u{1}\u{7f}é"), "a%7Cb%25%01%7Fé");
+        assert_eq!(ea_label_decode("%7c%7C").as_deref(), Some("||"));
+        assert_eq!(ea_label_decode("%"), None);
+        assert_eq!(ea_label_decode("%4"), None);
+        assert_eq!(ea_label_decode("%G1"), None);
+        assert_eq!(ea_label_decode("%FF"), None, "not UTF-8");
+        // Through a whole SDP with a 40-character multi-byte label.
+        let long: String = "é".repeat(40);
+        let ea = EaMeta {
+            labels: vec![long.clone(), "x".into()],
+            unused: vec![],
+            ..ea_meta()
+        };
+        let g = ea_stream(2, Some(ea)).generate();
+        let p = SdpStream::parse(&g).unwrap().ea.unwrap();
+        assert_eq!(p.labels, vec!["é".repeat(32), "x".to_owned()]);
+    }
+
+    /// Adds EtherAudio lines (given as SDP text) to a plain 8-channel
+    /// stream, at media level.
+    fn with_lines(lines: &str) -> SdpStream {
+        let base = ea_stream(8, None).generate();
+        SdpStream::parse(&format!("{base}{lines}")).unwrap()
+    }
+
+    /// SPEC 5.1 / 13.1: malformed EtherAudio lines give `ea: None` or empty
+    /// labels/unused, never a parse failure.
+    #[test]
+    fn ea_malformed_lines() {
+        let node = "a=x-etheraudio-node:3f9c2a1b7d4e6f80 foh-mac\r\n";
+        let group = "a=x-etheraudio-group:send-2 2 9\r\n";
+        // Both required lines present: Some, with send_name = send_id when
+        // the name line is missing.
+        let ok = with_lines(&format!("{node}{group}")).ea.unwrap();
+        assert_eq!(ok.send_name, "send-2");
+        assert_eq!((ok.part, ok.first), (2, 9));
+        assert_eq!(ok.host, "foh-mac");
+        // A missing node or group line.
+        assert_eq!(with_lines(node).ea, None);
+        assert_eq!(with_lines(group).ea, None);
+        // Bad node ids.
+        for bad in [
+            "a=x-etheraudio-node:3F9C2A1B7D4E6F80 x\r\n",
+            "a=x-etheraudio-node:3f9c2a1b7d4e6f8 x\r\n",
+            "a=x-etheraudio-node:3f9c2a1b7d4e6f800 x\r\n",
+            "a=x-etheraudio-node:3f9c2a1b7d4e6g80 x\r\n",
+            "a=x-etheraudio-node:\r\n",
+        ] {
+            assert_eq!(with_lines(&format!("{bad}{group}")).ea, None, "{bad}");
+        }
+        // Bad group lines (8 channels: first may be at most 249).
+        for bad in [
+            "a=x-etheraudio-group:send-2 2\r\n",
+            "a=x-etheraudio-group:send-2 2 9 4\r\n",
+            "a=x-etheraudio-group:send/2 2 9\r\n",
+            "a=x-etheraudio-group:send-2 0 9\r\n",
+            "a=x-etheraudio-group:send-2 257 9\r\n",
+            "a=x-etheraudio-group:send-2 2 0\r\n",
+            "a=x-etheraudio-group:send-2 2 250\r\n",
+            "a=x-etheraudio-group:send-2 x 9\r\n",
+            "a=x-etheraudio-group:send-2 -1 9\r\n",
+        ] {
+            assert_eq!(with_lines(&format!("{node}{bad}")).ea, None, "{bad}");
+        }
+        let edge = with_lines(&format!("{node}a=x-etheraudio-group:s.1_A 256 249\r\n"));
+        assert_eq!(edge.ea.map(|e| (e.part, e.first)), Some((256, 249)));
+        // Labels with a wrong count or a bad escape: empty labels, rest kept.
+        for bad in [
+            "a=x-etheraudio-labels:a|b\r\n",
+            "a=x-etheraudio-labels:a|b|c|d|e|f|g|h|i\r\n",
+            "a=x-etheraudio-labels:%ZZ|b|c|d|e|f|g|h\r\n",
+        ] {
+            let ea = with_lines(&format!("{node}{group}{bad}")).ea.unwrap();
+            assert!(ea.labels.is_empty(), "{bad}");
+            assert_eq!(ea.send_id, "send-2");
+        }
+        let good = with_lines(&format!(
+            "{node}{group}a=x-etheraudio-labels:a|b|c|d|e|f|g|h\r\n"
+        ));
+        assert_eq!(good.ea.unwrap().labels.len(), 8);
+        // Unused outside 1..channels or garbage: empty; otherwise sorted.
+        for bad in [
+            "a=x-etheraudio-unused:0\r\n",
+            "a=x-etheraudio-unused:9\r\n",
+            "a=x-etheraudio-unused:1,x\r\n",
+            "a=x-etheraudio-unused:\r\n",
+        ] {
+            let ea = with_lines(&format!("{node}{group}{bad}")).ea.unwrap();
+            assert!(ea.unused.is_empty(), "{bad}");
+        }
+        let ea = with_lines(&format!("{node}{group}a=x-etheraudio-unused:8, 3,3\r\n"))
+            .ea
+            .unwrap();
+        assert_eq!(ea.unused, vec![3, 8]);
+        // A blank group name falls back to the send id.
+        let ea = with_lines(&format!("{node}{group}a=x-etheraudio-group-name: \r\n"))
+            .ea
+            .unwrap();
+        assert_eq!(ea.send_name, "send-2");
+    }
+
+    /// The attributes are read at media level, falling back to session
+    /// level, per attribute; media wins.
+    #[test]
+    fn ea_session_level_fallback() {
+        let t = "v=0\r\n\
+o=- 5 1 IN IP4 10.0.0.5\r\n\
+s=Band 1-8\r\n\
+t=0 0\r\n\
+a=x-etheraudio-node:9b0e4d2c1a7f3e65 stage-mac\r\n\
+a=x-etheraudio-group:send-1 1 1\r\n\
+a=x-etheraudio-group-name:Session Name\r\n\
+m=audio 5004 RTP/AVP 98\r\n\
+c=IN IP4 239.69.31.1/16\r\n\
+a=rtpmap:98 L24/48000/2\r\n\
+a=x-etheraudio-group-name:Band\r\n\
+a=x-etheraudio-labels:Kick|Snare\r\n";
+        let ea = SdpStream::parse(t).unwrap().ea.unwrap();
+        assert_eq!(ea.node_id, "9b0e4d2c1a7f3e65");
+        assert_eq!(ea.host, "stage-mac");
+        assert_eq!(ea.send_id, "send-1");
+        assert_eq!(ea.send_name, "Band");
+        assert_eq!(ea.labels, vec!["Kick", "Snare"]);
+    }
+
+    /// SPEC 13.1: frames_per_packet from framecount, and from ptime 1,
+    /// 0.125 and 0.333 ms.
+    #[test]
+    fn frames_per_packet_variants() {
+        let base = "o=- 1 1 IN IP4 10.0.0.1\nc=IN IP4 239.1.1.1/16\nm=audio 5004 RTP/AVP 97\na=rtpmap:97 L24/48000/2\n";
+        let fpp = |extra: &str| {
+            SdpStream::parse(&format!("{base}{extra}"))
+                .unwrap()
+                .frames_per_packet()
+        };
+        assert_eq!(fpp(""), 48);
+        assert_eq!(fpp("a=ptime:1\n"), 48);
+        assert_eq!(fpp("a=ptime:0.125\n"), 6);
+        assert_eq!(fpp("a=ptime:0.333\n"), 16);
+        assert_eq!(fpp("a=ptime:0.25\n"), 12);
+        assert_eq!(fpp("a=ptime:4\n"), 192);
+        assert_eq!(fpp("a=framecount:12\n"), 12);
+        assert_eq!(fpp("a=ptime:1\na=framecount:6\n"), 6, "framecount wins");
+    }
+
+    /// SPEC 5: Dante-style `i=` channel labels.
+    #[test]
+    fn dante_i_labels() {
+        assert_eq!(
+            dante_channel_labels("2 channels: TxChan 0, TxChan 1", 2),
+            vec!["TxChan 0", "TxChan 1"]
+        );
+        assert_eq!(dante_channel_labels("1 channel: Mono", 1), vec!["Mono"]);
+        assert_eq!(
+            dante_channel_labels("3 channels: a, , c ", 3),
+            vec!["a", "", "c"]
+        );
+        // Count mismatch (header or list), free text, wrong word.
+        assert!(dante_channel_labels("2 channels: TxChan 0, TxChan 1", 3).is_empty());
+        assert!(dante_channel_labels("2 channels: a, b, c", 2).is_empty());
+        assert!(dante_channel_labels("2 channels: a", 2).is_empty());
+        assert!(dante_channel_labels("Ravenna session", 2).is_empty());
+        assert!(dante_channel_labels("2 lanes: a, b", 2).is_empty());
+        assert!(dante_channel_labels("", 1).is_empty());
+        // Cut to 32 characters, control characters removed.
+        let long = format!("1 channel: {}", "x".repeat(40));
+        assert_eq!(dante_channel_labels(&long, 1), vec!["x".repeat(32)]);
+        assert_eq!(dante_channel_labels("1 channel: a\u{7}b", 1), vec!["ab"]);
+        // Through the parser: media-level i= wins over session level.
+        let t = "o=- 1 1 IN IP4 169.254.1.2\ns=CL5 : 1\ni=session text\nc=IN IP4 239.65.1.1/32\nm=audio 5004 RTP/AVP 97\ni=2 channels: TxChan 0, TxChan 1\na=rtpmap:97 L24/48000/2\n";
+        let p = SdpStream::parse(t).unwrap();
+        assert_eq!(p.channel_labels, vec!["TxChan 0", "TxChan 1"]);
+        let t = t.replace("i=2 channels: TxChan 0, TxChan 1\n", "");
+        assert!(SdpStream::parse(&t).unwrap().channel_labels.is_empty());
+    }
+
+    #[test]
+    fn id_validators() {
+        assert!(is_valid_node_id("0123456789abcdef"));
+        assert!(!is_valid_node_id("0123456789ABCDEF"));
+        assert!(!is_valid_node_id(""));
+        assert!(is_valid_send_id("tx-1"));
+        assert!(is_valid_send_id("send-2.1_A"));
+        assert!(is_valid_send_id(&"a".repeat(64)));
+        assert!(!is_valid_send_id(&"a".repeat(65)));
+        assert!(!is_valid_send_id(""));
+        assert!(!is_valid_send_id("a b"));
+        assert!(!is_valid_send_id("a/b"));
     }
 }

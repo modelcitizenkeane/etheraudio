@@ -18,7 +18,7 @@ fn unique_name(tag: &str) -> String {
 #[test]
 fn create_open_share() {
     let name = unique_name("a");
-    let engine = PosixShm::create(&name, 0xFEED_F00D).expect("create");
+    let engine = PosixShm::create(&name, 0xFEED_F00D, 64, 64, 240, 240).expect("create");
     assert_eq!(engine.name(), name);
     engine.validate().unwrap();
 
@@ -66,11 +66,14 @@ fn create_open_share() {
 #[test]
 fn recreate_replaces_stale_region() {
     let name = unique_name("b");
-    let first = PosixShm::create(&name, 1).unwrap();
+    let first = PosixShm::create(&name, 1, 64, 64, 240, 240).unwrap();
     first.rec_ring().write_sample(0, 0, 0.5);
-    let second = PosixShm::create(&name, 2).unwrap();
+    let second = PosixShm::create(&name, 2, 8, 4, 240, 240).unwrap();
     let client = PosixShm::open(&name).unwrap();
     assert_eq!(client.header().engine_instance.load(Ordering::Relaxed), 2);
+    // The new region has its own (smaller) geometry; the client maps it whole.
+    assert_eq!(client.geometry(), (8, 4));
+    assert_eq!(client.len(), total_size(8, 4));
     assert_eq!(client.rec_ring().read_sample(0, 0), 0.0);
     // The old mapping still works but is detached from the name.
     assert_eq!(first.rec_ring().read_sample(0, 0), 0.5);
@@ -96,7 +99,7 @@ fn open_rejects_bad_regions() {
 
     // Corrupt magic -> open fails with BadMagic.
     let name = unique_name("c");
-    let engine = PosixShm::create(&name, 3).unwrap();
+    let engine = PosixShm::create(&name, 3, 64, 64, 240, 240).unwrap();
     engine.header().magic.store(0, Ordering::Release);
     assert!(matches!(PosixShm::open(&name), Err(ShmError::BadMagic(0))));
     engine.header().magic.store(EA_SHM_MAGIC, Ordering::Release);
@@ -110,19 +113,76 @@ fn open_rejects_bad_regions() {
 #[test]
 fn reinit_through_view_mut() {
     let name = unique_name("d");
-    let mut engine = PosixShm::create(&name, 4).unwrap();
+    let mut engine = PosixShm::create(&name, 4, 64, 64, 240, 240).unwrap();
     engine
         .header()
         .engine_state
         .store(ENGINE_STATE_PTP_LOCKED, Ordering::Release);
     engine.play_ring().write_sample(1, 1, 1.0);
-    engine.view_mut().init_header(5);
+    engine.view_mut().init_header(5, 64, 64, 480, 0);
     assert_eq!(
         engine.header().engine_state.load(Ordering::Acquire),
         ENGINE_STATE_STOPPED
     );
     assert_eq!(engine.header().engine_instance.load(Ordering::Acquire), 5);
     assert_eq!(engine.play_ring().read_sample(1, 1), 0.0);
+    assert_eq!(engine.header().rec_latency_frames(), 480);
+    assert_eq!(engine.header().play_latency_frames(), 0);
+    drop(engine);
+    PosixShm::unlink(&name).unwrap();
+}
+
+/// SPEC 3.3 / 13.5: a region of any shape is created with its counts, a
+/// client derives the geometry from the header, and both rings are shared.
+#[test]
+fn shapes_and_driver_fields_across_mappings() {
+    for (p, r) in [(1u32, 1u32), (8, 4), (128, 32), (256, 256)] {
+        let name = unique_name(&format!("s{p}x{r}"));
+        let engine = PosixShm::create(&name, 0x77, p, r, 480, 96).unwrap();
+        assert_eq!(engine.len(), total_size(p, r));
+        let client = PosixShm::open(&name).unwrap();
+        assert_eq!(client.geometry(), (p, r));
+        assert_eq!(client.header().rec_latency_frames(), 480);
+        assert_eq!(client.header().play_latency_frames(), 96);
+        assert_eq!(client.header().safety_offset_frames(), EA_IO_SAFETY_FRAMES);
+        // Last channel of each ring, across mappings.
+        client
+            .play_ring()
+            .write_sample(16_383, p as usize - 1, 0.25);
+        assert_eq!(engine.play_ring().read_sample(16_383, p as usize - 1), 0.25);
+        engine.rec_ring().write_sample(16_383, r as usize - 1, -0.5);
+        assert_eq!(client.rec_ring().read_sample(16_383, r as usize - 1), -0.5);
+        // Driver report written by the client is seen by the engine.
+        client.header().write_driver_applied(p, r, 480, 96, false);
+        let rep = engine.header().driver_report();
+        assert!(rep.reported() && !rep.change_pending());
+        assert_eq!((rep.channels_play, rep.channels_rec), (p, r));
+        drop((engine, client));
+        PosixShm::unlink(&name).unwrap();
+    }
+    // Invalid counts are refused before anything is created.
+    let name = unique_name("bad");
+    assert!(matches!(
+        PosixShm::create(&name, 1, 0, 64, 240, 240),
+        Err(ShmError::Layout("channels_play"))
+    ));
+    assert!(matches!(
+        PosixShm::create(&name, 1, 64, 257, 240, 240),
+        Err(ShmError::Layout("channels_rec"))
+    ));
+    assert!(PosixShm::open(&name).is_err());
+}
+
+/// A v1 region (version 1, fixed 64 x 64) is refused by a v2 client.
+#[test]
+fn open_refuses_a_v1_region() {
+    let name = unique_name("v1");
+    let engine = PosixShm::create(&name, 9, 64, 64, 240, 240).unwrap();
+    engine.header().version.store(1, Ordering::Relaxed);
+    assert!(matches!(
+        PosixShm::open(&name),
+        Err(ShmError::BadVersion(1))
+    ));
     drop(engine);
     PosixShm::unlink(&name).unwrap();
 }

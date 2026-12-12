@@ -10,7 +10,11 @@
 // mapping through an atomic pointer (release). The IO thread only ever does
 // an acquire load of that pointer (Current()). The connector thread also
 // refreshes driver_heartbeat_ns every 500 ms while a mapping is current,
-// IO or not (SPEC 3), so the engine reports an idle driver as connected.
+// IO or not (SPEC 3), so the engine reports an idle driver as connected,
+// and, right after publishing a mapping and then on every 500 ms tick,
+// hands the current mapping to its listener (the device), which reports the
+// Core Audio device's settings into the region and requests a configuration
+// change when the region asks for other counts or latencies (SPEC 9.3).
 //
 // Lifetime of mappings: a published mapping is never unmapped while IO is
 // running. When the connector replaces it (engine restarted), the old mapping
@@ -26,23 +30,26 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <thread>
 
 namespace etheraudio {
 
-/// One mapping of the engine's region in this process. Immutable once
-/// published.
-struct Mapping
-{
-    void* base = nullptr;      ///< mach_vm_map'ed address
-    uint64_t size = 0;         ///< mapped size in bytes (>= EA_SHM_TOTAL_SIZE)
-    uint64_t instance = 0;     ///< engine_instance read at validation time
+// struct Mapping (one immutable mapping of the engine's region, with its
+// channel counts) is defined in DriverCore.hpp.
 
-    ea_shm_header_t* Header() const noexcept
-    {
-        return static_cast<ea_shm_header_t*>(base);
-    }
+/// Receives the connector thread's ticks (SPEC 9.3). Called on the connector
+/// thread (non-real-time) with the current mapping, which stays mapped for
+/// the duration of the call.
+class EngineLinkListener
+{
+public:
+    virtual ~EngineLinkListener() = default;
+
+    /// Called right after a new mapping was published and then about every
+    /// 500 ms while a mapping is current.
+    virtual void OnRegionTick(const Mapping& mapping) = 0;
 };
 
 class EngineLink
@@ -63,6 +70,10 @@ public:
 
     EngineLink(const EngineLink&) = delete;
     EngineLink& operator=(const EngineLink&) = delete;
+
+    /// Sets the listener that receives the connector ticks (held weakly).
+    /// Call before Start(). Non-real-time.
+    void SetListener(std::weak_ptr<EngineLinkListener> listener);
 
     /// Starts the connector thread (idempotent). Non-real-time.
     void Start();
@@ -108,6 +119,9 @@ private:
     /// Stores driver_heartbeat_ns in the current mapping, if any. Connector
     /// thread only.
     void RefreshHeartbeat();
+    /// Hands the current mapping, if any, to the listener. Connector thread
+    /// only.
+    void TickListener();
     ConnectResult Connect(Mapping** out);
     void Publish(Mapping* m);
     static void Unmap(const Mapping* m);
@@ -125,6 +139,7 @@ private:
     bool ioRunning_ = false;
     std::array<const Mapping*, kMaxRetired> retired_{};
     size_t retiredCount_ = 0;
+    std::weak_ptr<EngineLinkListener> listener_;
     std::thread thread_;
 
     // Connector-thread-only state (log de-duplication).

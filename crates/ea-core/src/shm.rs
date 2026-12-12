@@ -20,16 +20,20 @@ use core::ptr::NonNull;
 use core::sync::atomic::{fence, AtomicU32, AtomicU64, Ordering};
 use thiserror::Error;
 
-/// Magic number, bytes "EAH1" in little-endian memory order.
+/// Magic number, bytes "EAH1" in little-endian memory order (unchanged).
 pub const EA_SHM_MAGIC: u32 = 0x3148_4145;
-/// Layout version.
-pub const EA_SHM_VERSION: u32 = 1;
+/// Layout version (1 in 0.0.1).
+pub const EA_SHM_VERSION: u32 = 2;
 /// Header size in bytes; the play ring starts here.
 pub const EA_SHM_HEADER_SIZE: usize = 4096;
 /// Sample rate in Hz.
 pub const EA_SAMPLE_RATE: u32 = 48_000;
-/// Channels per ring (both directions).
-pub const EA_MAX_CHANNELS: u32 = 64;
+/// Fewest channels per direction.
+pub const EA_MIN_CHANNELS: u32 = 1;
+/// Most channels per direction (in v1 this was the fixed count 64).
+pub const EA_MAX_CHANNELS: u32 = 256;
+/// Default channel count per direction.
+pub const EA_DEFAULT_CHANNELS: u32 = 64;
 /// Ring length in frames (power of two).
 pub const EA_RING_FRAMES: u32 = 16_384;
 /// HAL zero time stamp period in frames.
@@ -45,18 +49,62 @@ pub const EA_MAX_IO_FRAMES: u32 = 6_144;
 pub const EA_PLAY_VALID_FRAMES: u32 = EA_RING_FRAMES - EA_MAX_IO_FRAMES;
 /// `play_valid_from` value meaning "no play frame is valid" (SPEC 3.1).
 pub const EA_PLAY_WINDOW_CLOSED: u64 = u64::MAX;
+/// Time this Mac needs to put a frame on the wire: one packet plus one TX
+/// wake (SPEC 3.4). A margin used up inside the receiver's latency; not
+/// reported to Core Audio.
+pub const EA_TX_PATH_FRAMES: u32 = 96;
+/// Device safety offset reported to Core Audio (SPEC 3.4).
+pub const EA_IO_SAFETY_FRAMES: u32 = 48;
+/// Default receive buffer, 5 ms.
+pub const EA_DEFAULT_REC_LATENCY_FRAMES: u32 = 240;
+/// Default playout delay at the receiving device, 5 ms (SPEC 3.4).
+pub const EA_DEFAULT_PLAY_LATENCY_FRAMES: u32 = 240;
+/// Largest latency value in the header, 100 ms.
+pub const EA_MAX_LATENCY_FRAMES: u32 = 4_800;
+/// Smallest valid `rec_latency_frames` (`max(12, round(ms × 48))`, SPEC
+/// 3.4). Header values below it are clamped up.
+const MIN_REC_LATENCY_FRAMES: u32 = 12;
+/// `total_size(1, 1)`.
+pub const EA_SHM_MIN_TOTAL_SIZE: usize = 135_168;
+/// `total_size(256, 256)`.
+pub const EA_SHM_MAX_TOTAL_SIZE: usize = 33_558_528;
 
-/// Byte size of one ring: frames × channels × 4.
-pub const EA_RING_BYTES: usize = EA_RING_FRAMES as usize * EA_MAX_CHANNELS as usize * 4;
 /// Byte offset of the play ring from the region start.
 pub const EA_PLAY_RING_OFFSET: usize = EA_SHM_HEADER_SIZE;
-/// Byte offset of the rec ring (follows the play ring, 64-byte aligned).
-pub const EA_REC_RING_OFFSET: usize = align_up(EA_PLAY_RING_OFFSET + EA_RING_BYTES, 64);
-/// Total region size: 4096 + 2 × 16384 × 64 × 4 = 8,392,704 bytes.
-pub const EA_SHM_TOTAL_SIZE: usize = EA_REC_RING_OFFSET + EA_RING_BYTES;
+
+/// Bytes of one ring of `ch` channels: `EA_RING_FRAMES × ch × 4`
+/// (65536 × ch). The ring stride equals the channel count.
+pub const fn ring_bytes(ch: u32) -> usize {
+    EA_RING_FRAMES as usize * ch as usize * 4
+}
+
+/// Byte offset of the rec ring for `p` play channels: `4096 + 65536 × p`
+/// (always 64-byte aligned).
+pub const fn rec_ring_offset(p: u32) -> usize {
+    EA_PLAY_RING_OFFSET + ring_bytes(p)
+}
+
+/// Total region size for `p` play and `r` rec channels:
+/// `4096 + 65536 × (p + r)`.
+pub const fn total_size(p: u32, r: u32) -> usize {
+    rec_ring_offset(p) + ring_bytes(r)
+}
+
+/// True if `ch` is a valid per-direction channel count (1..=256).
+#[inline]
+pub const fn channels_valid(ch: u32) -> bool {
+    ch >= EA_MIN_CHANNELS && ch <= EA_MAX_CHANNELS
+}
+
+/// `driver_flags` bit 0: the settings the driver applied differ from the
+/// region's settings (a configuration change is wanted or in progress).
+pub const DRIVER_FLAG_CHANGE_PENDING: u32 = 1;
+/// `driver_flags` bit 1: the driver has written fields 240..259 at least
+/// once into this region.
+pub const DRIVER_FLAG_REPORTED: u32 = 2;
 
 /// Default POSIX shm name on Linux (SPEC 2).
-pub const EA_SHM_DEFAULT_NAME: &str = "/etheraudio-v1";
+pub const EA_SHM_DEFAULT_NAME: &str = "/etheraudio-v2";
 
 /// `engine_state`: engine stopped.
 pub const ENGINE_STATE_STOPPED: u32 = 0;
@@ -74,10 +122,6 @@ pub const SEQLOCK_RT_MAX_RETRIES: u32 = 4;
 /// The engine counts as absent if its heartbeat is older than this (SPEC 3.2).
 pub const ENGINE_STALE_NS: u64 = 2_000_000_000;
 
-const fn align_up(v: usize, a: usize) -> usize {
-    (v + a - 1) & !(a - 1)
-}
-
 /// The 4096-byte shared memory header (SPEC 3). Never constructed by value:
 /// obtain a reference through [`ShmView::header`].
 #[repr(C)]
@@ -90,9 +134,11 @@ pub struct ShmHeader {
     pub header_size: AtomicU32,
     /// 12: 48000.
     pub sample_rate: AtomicU32,
-    /// 16: channels apps play into (device output) = 64.
+    /// 16: P, channels apps play into (device output), 1..=256, fixed for
+    /// the region's life.
     pub channels_play: AtomicU32,
-    /// 20: channels apps record from (device input) = 64.
+    /// 20: R, channels apps record from (device input), 1..=256, fixed for
+    /// the region's life.
     pub channels_rec: AtomicU32,
     /// 24: [`EA_RING_FRAMES`].
     pub ring_frames: AtomicU32,
@@ -142,7 +188,29 @@ pub struct ShmHeader {
     /// 224: `clock_epoch` the current play timeline was written on (driver
     /// writes, SPEC 3.1).
     pub play_epoch: AtomicU32,
-    _reserved: [u8; EA_SHM_HEADER_SIZE - 228],
+    /// 228: the receive buffer in frames, 12..=4800 (engine writes; before
+    /// magic at init, then Release whenever `rx_latency_ms` changes).
+    pub rec_latency_frames: AtomicU32,
+    /// 232: output stream latency to report, 0..=4800 (engine writes).
+    pub play_latency_frames: AtomicU32,
+    /// 236: [`EA_IO_SAFETY_FRAMES`] (engine writes at init).
+    pub safety_offset_frames: AtomicU32,
+    /// 240: output channel count the Core Audio device currently has (0 =
+    /// the driver has not written this region yet). Driver writes.
+    pub driver_channels_play: AtomicU32,
+    /// 244: input channel count the Core Audio device currently has (0 =
+    /// not written yet). Driver writes.
+    pub driver_channels_rec: AtomicU32,
+    /// 248: input stream latency the Core Audio device currently reports.
+    /// Driver writes.
+    pub driver_rec_latency_frames: AtomicU32,
+    /// 252: [`DRIVER_FLAG_CHANGE_PENDING`] | [`DRIVER_FLAG_REPORTED`].
+    /// Driver writes, after 240..252 and 256 (Release).
+    pub driver_flags: AtomicU32,
+    /// 256: output stream latency the Core Audio device currently reports.
+    /// Driver writes.
+    pub driver_play_latency_frames: AtomicU32,
+    _reserved: [u8; EA_SHM_HEADER_SIZE - 260],
 }
 
 // Compile-time layout checks (also asserted in tests).
@@ -157,10 +225,46 @@ const _: () = {
     assert!(offset_of!(ShmHeader, rec_zeroed_until) == 208);
     assert!(offset_of!(ShmHeader, play_valid_from) == 216);
     assert!(offset_of!(ShmHeader, play_epoch) == 224);
+    assert!(offset_of!(ShmHeader, rec_latency_frames) == 228);
+    assert!(offset_of!(ShmHeader, driver_channels_play) == 240);
+    assert!(offset_of!(ShmHeader, driver_flags) == 252);
+    assert!(offset_of!(ShmHeader, driver_play_latency_frames) == 256);
     assert!(EA_PLAY_VALID_FRAMES + EA_MAX_IO_FRAMES == EA_RING_FRAMES);
-    assert!(EA_SHM_TOTAL_SIZE == 8_392_704);
-    assert!(EA_REC_RING_OFFSET & 63 == 0);
+    assert!(total_size(64, 64) == 8_392_704);
+    assert!(total_size(1, 1) == EA_SHM_MIN_TOTAL_SIZE);
+    assert!(total_size(EA_MAX_CHANNELS, EA_MAX_CHANNELS) == EA_SHM_MAX_TOTAL_SIZE);
+    assert!(ring_bytes(1) & 63 == 0);
 };
+
+/// What the driver reports about the Core Audio device in a region (header
+/// fields 240..259 and 80; SPEC 3, 7.8 `driver.*`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DriverReport {
+    /// 240: output channels the device has (0 = not written yet).
+    pub channels_play: u32,
+    /// 244: input channels the device has (0 = not written yet).
+    pub channels_rec: u32,
+    /// 248: input stream latency the device reports.
+    pub rec_latency_frames: u32,
+    /// 256: output stream latency the device reports.
+    pub play_latency_frames: u32,
+    /// 252: `DRIVER_FLAG_*` bits.
+    pub flags: u32,
+    /// 80: `driver_heartbeat_ns`.
+    pub heartbeat_ns: u64,
+}
+
+impl DriverReport {
+    /// `driver_flags` bit 1: the driver wrote its fields into this region.
+    pub fn reported(&self) -> bool {
+        self.flags & DRIVER_FLAG_REPORTED != 0
+    }
+
+    /// `driver_flags` bit 0: a configuration change is wanted or running.
+    pub fn change_pending(&self) -> bool {
+        self.flags & DRIVER_FLAG_CHANGE_PENDING != 0
+    }
+}
 
 /// The play ring frames the engine may send as audio (SPEC 3.1):
 /// `[lo, hi)`, all written by the driver's current play timeline. Every
@@ -402,8 +506,99 @@ impl ShmHeader {
                 <= ENGINE_STALE_NS
     }
 
-    /// Checks magic, version and that the geometry matches this build's
-    /// constants and fits in a mapping of `mapped_len` bytes.
+    /// P: device output channels (play ring stride). Relaxed: written once
+    /// before `magic`; trust it only after [`validate`](Self::validate).
+    pub fn channels_play(&self) -> u32 {
+        self.channels_play.load(Ordering::Relaxed)
+    }
+
+    /// R: device input channels (rec ring stride). See
+    /// [`channels_play`](Self::channels_play).
+    pub fn channels_rec(&self) -> u32 {
+        self.channels_rec.load(Ordering::Relaxed)
+    }
+
+    /// Engine side (SPEC 3, 3.4): stores the receive buffer in frames
+    /// (Release), clamped to 12..=4800. Call after the stream table that uses
+    /// the new value has been published.
+    pub fn set_rec_latency_frames(&self, v: u32) {
+        self.rec_latency_frames.store(
+            v.clamp(MIN_REC_LATENCY_FRAMES, EA_MAX_LATENCY_FRAMES),
+            Ordering::Release,
+        );
+    }
+
+    /// The receive buffer in frames (Acquire).
+    pub fn rec_latency_frames(&self) -> u32 {
+        self.rec_latency_frames.load(Ordering::Acquire)
+    }
+
+    /// Engine side (SPEC 3.4): stores the output stream latency to report
+    /// (Release), clamped to 0..=4800.
+    pub fn set_play_latency_frames(&self, v: u32) {
+        self.play_latency_frames
+            .store(v.min(EA_MAX_LATENCY_FRAMES), Ordering::Release);
+    }
+
+    /// The output stream latency to report (Acquire).
+    pub fn play_latency_frames(&self) -> u32 {
+        self.play_latency_frames.load(Ordering::Acquire)
+    }
+
+    /// The device safety offset to report (Acquire).
+    pub fn safety_offset_frames(&self) -> u32 {
+        self.safety_offset_frames.load(Ordering::Acquire)
+    }
+
+    /// What the driver reports about the Core Audio device (SPEC 3, 7.8):
+    /// Acquire loads of `driver_flags` first (the driver stores it last),
+    /// then 240..259 and `driver_heartbeat_ns`. Not RT-relevant.
+    pub fn driver_report(&self) -> DriverReport {
+        let a = Ordering::Acquire;
+        let flags = self.driver_flags.load(a);
+        DriverReport {
+            channels_play: self.driver_channels_play.load(a),
+            channels_rec: self.driver_channels_rec.load(a),
+            rec_latency_frames: self.driver_rec_latency_frames.load(a),
+            play_latency_frames: self.driver_play_latency_frames.load(a),
+            flags,
+            heartbeat_ns: self.driver_heartbeat_ns.load(a),
+        }
+    }
+
+    /// Driver side (SPEC 9.3 `WriteApplied`): stores what the Core Audio
+    /// device currently has into 240, 244, 248 and 256, then `driver_flags`
+    /// = [`DRIVER_FLAG_REPORTED`] | ([`DRIVER_FLAG_CHANGE_PENDING`] if
+    /// `differs`), all Release. Only for driver stand-ins (tests, tools); the
+    /// real driver is C++.
+    pub fn write_driver_applied(
+        &self,
+        channels_play: u32,
+        channels_rec: u32,
+        rec_latency_frames: u32,
+        play_latency_frames: u32,
+        differs: bool,
+    ) {
+        let r = Ordering::Release;
+        self.driver_channels_play.store(channels_play, r);
+        self.driver_channels_rec.store(channels_rec, r);
+        self.driver_rec_latency_frames.store(rec_latency_frames, r);
+        self.driver_play_latency_frames
+            .store(play_latency_frames, r);
+        let pending = if differs {
+            DRIVER_FLAG_CHANGE_PENDING
+        } else {
+            0
+        };
+        self.driver_flags.store(DRIVER_FLAG_REPORTED | pending, r);
+    }
+
+    /// Validates the header (SPEC 3, same rules as the driver's
+    /// `ValidateHeader`): magic (Acquire), version 2, header size, sample
+    /// rate, 1 ≤ P ≤ 256, 1 ≤ R ≤ 256, ring frames, play ring offset 4096,
+    /// rec ring offset = `rec_ring_offset(P)`, total size =
+    /// `total_size(P, R)`, `engine_instance` ≠ 0, and a mapping of
+    /// `mapped_len` bytes that covers the total size.
     pub fn validate(&self, mapped_len: usize) -> Result<(), ShmError> {
         let magic = self.magic.load(Ordering::Acquire);
         if magic != EA_SHM_MAGIC {
@@ -413,47 +608,41 @@ impl ShmHeader {
         if version != EA_SHM_VERSION {
             return Err(ShmError::BadVersion(version));
         }
-        let checks: [(bool, &'static str); 8] = [
+        let r = Ordering::Relaxed;
+        let p = self.channels_play.load(r);
+        let rec = self.channels_rec.load(r);
+        let counts_ok = channels_valid(p) && channels_valid(rec);
+        let checks: [(bool, &'static str); 9] = [
             (
-                self.header_size.load(Ordering::Relaxed) as usize == EA_SHM_HEADER_SIZE,
+                self.header_size.load(r) as usize == EA_SHM_HEADER_SIZE,
                 "header_size",
             ),
+            (self.sample_rate.load(r) == EA_SAMPLE_RATE, "sample_rate"),
+            (channels_valid(p), "channels_play"),
+            (channels_valid(rec), "channels_rec"),
+            (self.ring_frames.load(r) == EA_RING_FRAMES, "ring_frames"),
             (
-                self.sample_rate.load(Ordering::Relaxed) == EA_SAMPLE_RATE,
-                "sample_rate",
-            ),
-            (
-                self.channels_play.load(Ordering::Relaxed) == EA_MAX_CHANNELS,
-                "channels_play",
-            ),
-            (
-                self.channels_rec.load(Ordering::Relaxed) == EA_MAX_CHANNELS,
-                "channels_rec",
-            ),
-            (
-                self.ring_frames.load(Ordering::Relaxed) == EA_RING_FRAMES,
-                "ring_frames",
-            ),
-            (
-                self.play_ring_offset.load(Ordering::Relaxed) == EA_PLAY_RING_OFFSET as u64,
+                self.play_ring_offset.load(r) == EA_PLAY_RING_OFFSET as u64,
                 "play_ring_offset",
             ),
             (
-                self.rec_ring_offset.load(Ordering::Relaxed) == EA_REC_RING_OFFSET as u64,
+                counts_ok && self.rec_ring_offset.load(r) == rec_ring_offset(p) as u64,
                 "rec_ring_offset",
             ),
             (
-                self.total_size.load(Ordering::Relaxed) == EA_SHM_TOTAL_SIZE as u64,
+                counts_ok && self.total_size.load(r) == total_size(p, rec) as u64,
                 "total_size",
             ),
+            (self.engine_instance.load(r) != 0, "engine_instance"),
         ];
         if let Some((_, what)) = checks.iter().find(|(ok, _)| !ok) {
             return Err(ShmError::Layout(what));
         }
-        if mapped_len < EA_SHM_TOTAL_SIZE {
+        let needed = total_size(p, rec);
+        if mapped_len < needed {
             return Err(ShmError::TooSmall {
                 len: mapped_len,
-                needed: EA_SHM_TOTAL_SIZE,
+                needed,
             });
         }
         Ok(())
@@ -501,8 +690,8 @@ pub enum ShmError {
     },
 }
 
-/// A non-owning view of a mapped shared memory region of at least
-/// [`EA_SHM_TOTAL_SIZE`] bytes. `Send + Sync`: every access is atomic.
+/// A non-owning view of a mapped shared memory region (at least the
+/// 4096-byte header). `Send + Sync`: every access is atomic.
 #[derive(Debug)]
 pub struct ShmView {
     base: NonNull<u8>,
@@ -515,9 +704,10 @@ unsafe impl Send for ShmView {}
 unsafe impl Sync for ShmView {}
 
 impl ShmView {
-    /// Wraps a mapped region. Checks for null, 64-byte alignment and a
-    /// length of at least [`EA_SHM_TOTAL_SIZE`]; does not check contents
-    /// (see [`ShmView::validate`]).
+    /// Wraps a mapped region. Checks only for null, 64-byte alignment and a
+    /// length of at least [`EA_SHM_HEADER_SIZE`]; does not check contents
+    /// (see [`ShmView::validate`]; the rings are sized by the header's
+    /// channel counts).
     ///
     /// # Safety
     /// `ptr` must stay valid for reads and writes of `len` bytes for as long
@@ -529,10 +719,10 @@ impl ShmView {
         if ptr as usize & 63 != 0 {
             return Err(ShmError::Misaligned);
         }
-        if len < EA_SHM_TOTAL_SIZE {
+        if len < EA_SHM_HEADER_SIZE {
             return Err(ShmError::TooSmall {
                 len,
-                needed: EA_SHM_TOTAL_SIZE,
+                needed: EA_SHM_HEADER_SIZE,
             });
         }
         Ok(ShmView { base, len })
@@ -548,7 +738,7 @@ impl ShmView {
         self.len
     }
 
-    /// Always false (a view is at least [`EA_SHM_TOTAL_SIZE`] bytes).
+    /// Always false (a view is at least [`EA_SHM_HEADER_SIZE`] bytes).
     pub fn is_empty(&self) -> bool {
         self.len == 0
     }
@@ -560,77 +750,120 @@ impl ShmView {
         unsafe { &*self.base.as_ptr().cast::<ShmHeader>() }
     }
 
-    /// Validates the header against this build's layout (magic, version,
-    /// geometry, mapping size).
+    /// Validates the header (magic, version, geometry, mapping size).
     pub fn validate(&self) -> Result<(), ShmError> {
         self.header().validate(self.len)
     }
 
-    /// Initialises the region (engine only): zeroes the whole layout
-    /// (header and both rings), writes every header field, and stores
-    /// `magic` last with Release ordering. `engine_state` is left at
-    /// [`ENGINE_STATE_STOPPED`]; the clock block is unpublished (all zero).
+    /// Initialises the region (engine only): zeroes the header and both
+    /// rings (`total_size(channels_play, channels_rec)` bytes), writes every
+    /// header field including `rec_latency_frames` (clamped to 12..=4800),
+    /// `play_latency_frames` (clamped to 0..=4800) and
+    /// `safety_offset_frames` = [`EA_IO_SAFETY_FRAMES`], and stores `magic`
+    /// last with Release ordering. `engine_state` is left at
+    /// [`ENGINE_STATE_STOPPED`]; the clock block is unpublished (all zero);
+    /// the driver fields 240..259 are 0 (not written by a driver yet).
     ///
     /// Requires `&mut self` so no header references from this view are live.
     ///
     /// # Panics
-    /// If `engine_instance` is 0 (it must be a random nonzero id).
-    pub fn init_header(&mut self, engine_instance: u64) {
+    /// If `engine_instance` is 0, a count is outside 1..=256, or the mapping
+    /// is smaller than `total_size(channels_play, channels_rec)`.
+    pub fn init_header(
+        &mut self,
+        engine_instance: u64,
+        channels_play: u32,
+        channels_rec: u32,
+        rec_latency_frames: u32,
+        play_latency_frames: u32,
+    ) {
         assert!(engine_instance != 0, "engine_instance must be nonzero");
-        // SAFETY: the region is valid for EA_SHM_TOTAL_SIZE bytes (checked in
-        // from_raw) and no Rust reference into it is live (&mut self).
-        unsafe { core::ptr::write_bytes(self.base.as_ptr(), 0, EA_SHM_TOTAL_SIZE) };
+        assert!(
+            channels_valid(channels_play) && channels_valid(channels_rec),
+            "channel counts must be 1..=256 (got {channels_play} x {channels_rec})"
+        );
+        let total = total_size(channels_play, channels_rec);
+        assert!(
+            self.len >= total,
+            "shared memory mapping of {} bytes is smaller than {total}",
+            self.len
+        );
+        // SAFETY: the region is valid for `total` bytes (checked above) and
+        // no Rust reference into it is live (&mut self).
+        unsafe { core::ptr::write_bytes(self.base.as_ptr(), 0, total) };
         let h = self.header();
         let r = Ordering::Relaxed;
         h.version.store(EA_SHM_VERSION, r);
         h.header_size.store(EA_SHM_HEADER_SIZE as u32, r);
         h.sample_rate.store(EA_SAMPLE_RATE, r);
-        h.channels_play.store(EA_MAX_CHANNELS, r);
-        h.channels_rec.store(EA_MAX_CHANNELS, r);
+        h.channels_play.store(channels_play, r);
+        h.channels_rec.store(channels_rec, r);
         h.ring_frames.store(EA_RING_FRAMES, r);
         h.flags.store(0, r);
         h.play_ring_offset.store(EA_PLAY_RING_OFFSET as u64, r);
-        h.rec_ring_offset.store(EA_REC_RING_OFFSET as u64, r);
-        h.total_size.store(EA_SHM_TOTAL_SIZE as u64, r);
+        h.rec_ring_offset
+            .store(rec_ring_offset(channels_play) as u64, r);
+        h.total_size.store(total as u64, r);
         h.engine_instance.store(engine_instance, r);
         h.engine_state.store(ENGINE_STATE_STOPPED, r);
+        h.rec_latency_frames.store(
+            rec_latency_frames.clamp(MIN_REC_LATENCY_FRAMES, EA_MAX_LATENCY_FRAMES),
+            r,
+        );
+        h.play_latency_frames
+            .store(play_latency_frames.min(EA_MAX_LATENCY_FRAMES), r);
+        h.safety_offset_frames.store(EA_IO_SAFETY_FRAMES, r);
         h.magic.store(EA_SHM_MAGIC, Ordering::Release);
     }
 
-    /// Raw pointer to the play ring (interleaved f32, 64 ch × 16384 frames).
+    /// The channel counts (P, R) from the header.
+    ///
+    /// # Panics
+    /// If the counts are outside 1..=256 or the rings they describe do not
+    /// fit in the mapping (call [`validate`](Self::validate) or
+    /// [`init_header`](Self::init_header) first). This guard keeps every
+    /// ring access inside the mapping even for a corrupt header.
+    pub fn geometry(&self) -> (u32, u32) {
+        let h = self.header();
+        let (p, r) = (h.channels_play(), h.channels_rec());
+        assert!(
+            channels_valid(p) && channels_valid(r) && total_size(p, r) <= self.len,
+            "shared memory geometry {p} x {r} invalid for a {}-byte mapping",
+            self.len
+        );
+        (p, r)
+    }
+
+    /// Raw pointer to the play ring (interleaved f32, P channels × 16384
+    /// frames). Panics like [`geometry`](Self::geometry).
     pub fn play_ring_ptr(&self) -> *mut f32 {
-        // SAFETY: offset is within the region (len >= total size).
+        let _ = self.geometry();
+        // SAFETY: offset is within the region (geometry fits the mapping).
         unsafe { self.base.as_ptr().add(EA_PLAY_RING_OFFSET).cast::<f32>() }
     }
 
-    /// Raw pointer to the rec ring (interleaved f32, 64 ch × 16384 frames).
+    /// Raw pointer to the rec ring (interleaved f32, R channels × 16384
+    /// frames). Panics like [`geometry`](Self::geometry).
     pub fn rec_ring_ptr(&self) -> *mut f32 {
-        // SAFETY: offset is within the region (len >= total size).
-        unsafe { self.base.as_ptr().add(EA_REC_RING_OFFSET).cast::<f32>() }
+        let (p, _) = self.geometry();
+        // SAFETY: offset is within the region (geometry fits the mapping).
+        unsafe { self.base.as_ptr().add(rec_ring_offset(p)).cast::<f32>() }
     }
 
-    /// The play ring (apps → network; driver writes, engine reads).
+    /// The play ring (apps → network; driver writes, engine reads), stride
+    /// P. Panics like [`geometry`](Self::geometry).
     pub fn play_ring(&self) -> Ring<'_> {
+        let (p, _) = self.geometry();
         // SAFETY: the ring lies within the region, which outlives &self.
-        unsafe {
-            Ring::from_raw(
-                self.play_ring_ptr(),
-                EA_RING_FRAMES as usize,
-                EA_MAX_CHANNELS as usize,
-            )
-        }
+        unsafe { Ring::from_raw(self.play_ring_ptr(), EA_RING_FRAMES as usize, p as usize) }
     }
 
-    /// The rec ring (network → apps; engine writes, driver reads).
+    /// The rec ring (network → apps; engine writes, driver reads), stride
+    /// R. Panics like [`geometry`](Self::geometry).
     pub fn rec_ring(&self) -> Ring<'_> {
+        let (_, r) = self.geometry();
         // SAFETY: the ring lies within the region, which outlives &self.
-        unsafe {
-            Ring::from_raw(
-                self.rec_ring_ptr(),
-                EA_RING_FRAMES as usize,
-                EA_MAX_CHANNELS as usize,
-            )
-        }
+        unsafe { Ring::from_raw(self.rec_ring_ptr(), EA_RING_FRAMES as usize, r as usize) }
     }
 }
 
@@ -726,9 +959,25 @@ mod posix {
         /// Engine side: unlinks any stale region with this name, creates a
         /// new one (`O_CREAT|O_EXCL|O_RDWR`, mode 0660, enforced with fchmod
         /// except on macOS, which does not support fchmod on shm objects),
-        /// sizes it to [`EA_SHM_TOTAL_SIZE`], maps it and runs
-        /// [`ShmView::init_header`] with `engine_instance` (nonzero).
-        pub fn create(name: &str, engine_instance: u64) -> Result<PosixShm, ShmError> {
+        /// sizes it to `total_size(channels_play, channels_rec)`, maps it
+        /// and runs [`ShmView::init_header`] with the given values.
+        /// `engine_instance` must be nonzero; counts outside 1..=256 give
+        /// [`ShmError::Layout`].
+        pub fn create(
+            name: &str,
+            engine_instance: u64,
+            channels_play: u32,
+            channels_rec: u32,
+            rec_latency_frames: u32,
+            play_latency_frames: u32,
+        ) -> Result<PosixShm, ShmError> {
+            if !channels_valid(channels_play) {
+                return Err(ShmError::Layout("channels_play"));
+            }
+            if !channels_valid(channels_rec) {
+                return Err(ShmError::Layout("channels_rec"));
+            }
+            let size = total_size(channels_play, channels_rec);
             let cname = c_name(name)?;
             Self::unlink(name)?;
             let fd = shm_open(&cname, libc::O_CREAT | libc::O_EXCL | libc::O_RDWR, 0o660);
@@ -747,10 +996,10 @@ mod posix {
                     return Err(os_err("fchmod"));
                 }
                 // SAFETY: valid fd.
-                if unsafe { libc::ftruncate(fd, EA_SHM_TOTAL_SIZE as libc::off_t) } != 0 {
+                if unsafe { libc::ftruncate(fd, size as libc::off_t) } != 0 {
                     return Err(os_err("ftruncate"));
                 }
-                map(fd, EA_SHM_TOTAL_SIZE)
+                map(fd, size)
             })();
             // SAFETY: fd is valid; the mapping stays alive after close.
             unsafe { libc::close(fd) };
@@ -761,26 +1010,33 @@ mod posix {
                     return Err(e);
                 }
             };
-            // SAFETY: ptr maps EA_SHM_TOTAL_SIZE bytes until we munmap in Drop.
-            let view = match unsafe { ShmView::from_raw(ptr, EA_SHM_TOTAL_SIZE) } {
+            // SAFETY: ptr maps `size` bytes until we munmap in Drop.
+            let view = match unsafe { ShmView::from_raw(ptr, size) } {
                 Ok(v) => v,
                 Err(e) => {
                     // SAFETY: unmapping the mapping we just created.
-                    unsafe { libc::munmap(ptr.cast(), EA_SHM_TOTAL_SIZE) };
+                    unsafe { libc::munmap(ptr.cast(), size) };
                     return Err(e);
                 }
             };
             let mut shm = PosixShm {
                 view,
-                map_len: EA_SHM_TOTAL_SIZE,
+                map_len: size,
                 name: name.to_owned(),
             };
-            shm.view.init_header(engine_instance);
+            shm.view.init_header(
+                engine_instance,
+                channels_play,
+                channels_rec,
+                rec_latency_frames,
+                play_latency_frames,
+            );
             Ok(shm)
         }
 
-        /// Client side: opens an existing region read/write, maps it and
-        /// validates magic, version, geometry and size.
+        /// Client side: opens an existing region read/write, maps it (the
+        /// object's size, at most [`EA_SHM_MAX_TOTAL_SIZE`]) and validates
+        /// magic, version, geometry and size.
         pub fn open(name: &str) -> Result<PosixShm, ShmError> {
             let cname = c_name(name)?;
             let fd = shm_open(&cname, libc::O_RDWR, 0);
@@ -794,29 +1050,30 @@ mod posix {
                 if unsafe { libc::fstat(fd, &mut st) } != 0 {
                     return Err(os_err("fstat"));
                 }
-                let size = st.st_size as usize;
-                if size < EA_SHM_TOTAL_SIZE {
+                let size = usize::try_from(st.st_size).unwrap_or(0);
+                if size < EA_SHM_MIN_TOTAL_SIZE {
                     return Err(ShmError::TooSmall {
                         len: size,
-                        needed: EA_SHM_TOTAL_SIZE,
+                        needed: EA_SHM_MIN_TOTAL_SIZE,
                     });
                 }
-                map(fd, EA_SHM_TOTAL_SIZE)
+                let size = size.min(EA_SHM_MAX_TOTAL_SIZE);
+                map(fd, size).map(|p| (p, size))
             })();
             // SAFETY: valid fd; mapping survives close.
             unsafe { libc::close(fd) };
-            let ptr = result?;
+            let (ptr, size) = result?;
             let shm = PosixShm {
-                // SAFETY: ptr maps EA_SHM_TOTAL_SIZE bytes until Drop.
-                view: match unsafe { ShmView::from_raw(ptr, EA_SHM_TOTAL_SIZE) } {
+                // SAFETY: ptr maps `size` bytes until Drop.
+                view: match unsafe { ShmView::from_raw(ptr, size) } {
                     Ok(v) => v,
                     Err(e) => {
                         // SAFETY: unmapping our own mapping.
-                        unsafe { libc::munmap(ptr.cast(), EA_SHM_TOTAL_SIZE) };
+                        unsafe { libc::munmap(ptr.cast(), size) };
                         return Err(e);
                     }
                 },
-                map_len: EA_SHM_TOTAL_SIZE,
+                map_len: size,
                 name: name.to_owned(),
             };
             // On error `shm` is dropped and unmapped.
@@ -881,11 +1138,42 @@ mod tests {
     #[test]
     fn constants() {
         assert_eq!(EA_SHM_MAGIC.to_le_bytes(), *b"EAH1");
-        assert_eq!(EA_SHM_TOTAL_SIZE, 8_392_704);
+        assert_eq!(EA_SHM_VERSION, 2);
         assert_eq!(EA_PLAY_RING_OFFSET, 4096);
-        assert_eq!(EA_REC_RING_OFFSET, 4096 + 16_384 * 64 * 4);
-        assert_eq!(EA_REC_RING_OFFSET % 64, 0);
+        assert_eq!((EA_MIN_CHANNELS, EA_MAX_CHANNELS), (1, 256));
+        assert_eq!(EA_DEFAULT_CHANNELS, 64);
         assert!(EA_RING_FRAMES.is_power_of_two());
+        assert_eq!(EA_TX_PATH_FRAMES, 96);
+        assert_eq!(EA_IO_SAFETY_FRAMES, 48);
+        assert_eq!(EA_DEFAULT_REC_LATENCY_FRAMES, 240);
+        assert_eq!(EA_DEFAULT_PLAY_LATENCY_FRAMES, 240);
+        assert_eq!(EA_MAX_LATENCY_FRAMES, 4800);
+        assert_eq!(EA_SHM_MIN_TOTAL_SIZE, total_size(1, 1));
+        assert_eq!(EA_SHM_MAX_TOTAL_SIZE, total_size(256, 256));
+        assert_eq!(EA_SHM_DEFAULT_NAME, "/etheraudio-v2");
+        assert_eq!((DRIVER_FLAG_CHANGE_PENDING, DRIVER_FLAG_REPORTED), (1, 2));
+    }
+
+    /// The SPEC 3 geometry table.
+    #[test]
+    fn geometry_table() {
+        assert_eq!(ring_bytes(1), 65_536);
+        assert_eq!(ring_bytes(64), 4_194_304);
+        for (p, r, rec_off, total) in [
+            (1, 1, 69_632, 135_168),
+            (2, 2, 135_168, 266_240),
+            (64, 64, 4_198_400, 8_392_704),
+            (128, 32, 8_392_704, 10_489_856),
+            (256, 256, 16_781_312, 33_558_528),
+        ] {
+            assert_eq!(rec_ring_offset(p), rec_off, "{p} x {r}");
+            assert_eq!(total_size(p, r), total, "{p} x {r}");
+            assert_eq!(rec_ring_offset(p) % 64, 0);
+        }
+        // 8 x 4 (the engine's region geometry test, SPEC 13.5).
+        assert_eq!(total_size(8, 4), 790_528);
+        assert!(channels_valid(1) && channels_valid(256));
+        assert!(!channels_valid(0) && !channels_valid(257));
     }
 
     #[test]
@@ -917,27 +1205,57 @@ mod tests {
         assert_eq!(offset_of!(ShmHeader, rec_zeroed_until), 208);
         assert_eq!(offset_of!(ShmHeader, play_valid_from), 216);
         assert_eq!(offset_of!(ShmHeader, play_epoch), 224);
-        assert_eq!(offset_of!(ShmHeader, _reserved), 228);
+        assert_eq!(offset_of!(ShmHeader, rec_latency_frames), 228);
+        assert_eq!(offset_of!(ShmHeader, play_latency_frames), 232);
+        assert_eq!(offset_of!(ShmHeader, safety_offset_frames), 236);
+        assert_eq!(offset_of!(ShmHeader, driver_channels_play), 240);
+        assert_eq!(offset_of!(ShmHeader, driver_channels_rec), 244);
+        assert_eq!(offset_of!(ShmHeader, driver_rec_latency_frames), 248);
+        assert_eq!(offset_of!(ShmHeader, driver_flags), 252);
+        assert_eq!(offset_of!(ShmHeader, driver_play_latency_frames), 256);
+        assert_eq!(offset_of!(ShmHeader, _reserved), 260);
     }
 
     /// A 64-byte aligned heap buffer standing in for a mapping.
-    struct Region(Vec<AtomicU64>);
+    struct Region(Vec<AtomicU64>, usize);
     impl Region {
+        /// Room for a 64 x 64 region.
         fn new() -> Self {
-            let n = EA_SHM_TOTAL_SIZE.div_ceil(8) + 8;
+            Self::with_len(total_size(64, 64))
+        }
+        fn with_len(len: usize) -> Self {
+            let n = len.div_ceil(8) + 8;
             Region(
                 (0..n)
                     .map(|_| AtomicU64::new(0xDEAD_BEEF_DEAD_BEEF))
                     .collect(),
+                len,
             )
         }
         fn view(&self) -> ShmView {
             let p = self.0.as_ptr() as usize;
             let aligned = (p + 63) & !63;
-            // SAFETY: the buffer covers aligned..aligned+TOTAL and outlives
+            // SAFETY: the buffer covers aligned..aligned+len and outlives
             // the views in each test.
-            unsafe { ShmView::from_raw(aligned as *mut u8, EA_SHM_TOTAL_SIZE).unwrap() }
+            unsafe { ShmView::from_raw(aligned as *mut u8, self.1).unwrap() }
         }
+    }
+
+    /// `init_header` with the defaults of the 0.0.1 tests (64 x 64, 5 ms).
+    fn init64(v: &mut ShmView, instance: u64) {
+        v.init_header(instance, 64, 64, 240, 240);
+    }
+
+    fn raw_u32(v: &ShmView, off: usize) -> u32 {
+        // SAFETY: off + 4 <= 4096 and the header is mapped.
+        let raw = unsafe { core::slice::from_raw_parts(v.as_ptr(), 4096) };
+        u32::from_le_bytes(raw[off..off + 4].try_into().unwrap())
+    }
+
+    fn raw_u64(v: &ShmView, off: usize) -> u64 {
+        // SAFETY: as raw_u32.
+        let raw = unsafe { core::slice::from_raw_parts(v.as_ptr(), 4096) };
+        u64::from_le_bytes(raw[off..off + 8].try_into().unwrap())
     }
 
     #[test]
@@ -950,13 +1268,15 @@ mod tests {
         let v = r.view();
         let p = v.as_ptr();
         assert!(matches!(
-            unsafe { ShmView::from_raw(p.add(8), EA_SHM_TOTAL_SIZE) },
+            unsafe { ShmView::from_raw(p.add(8), total_size(64, 64)) },
             Err(ShmError::Misaligned)
         ));
         assert!(matches!(
-            unsafe { ShmView::from_raw(p, 4096) },
-            Err(ShmError::TooSmall { .. })
+            unsafe { ShmView::from_raw(p, 4095) },
+            Err(ShmError::TooSmall { needed: 4096, .. })
         ));
+        // Only the header is required by from_raw; validate checks the rest.
+        assert!(unsafe { ShmView::from_raw(p, 4096) }.is_ok());
     }
 
     #[test]
@@ -964,11 +1284,13 @@ mod tests {
         let r = Region::new();
         let mut v = r.view();
         assert!(matches!(v.validate(), Err(ShmError::BadMagic(_))));
-        v.init_header(0x1234_5678_9ABC_DEF0);
+        v.init_header(0x1234_5678_9ABC_DEF0, 64, 64, 240, 240);
         v.validate().unwrap();
         let h = v.header();
         assert_eq!(h.magic.load(Ordering::Relaxed), EA_SHM_MAGIC);
         assert_eq!(h.total_size.load(Ordering::Relaxed), 8_392_704);
+        assert_eq!((h.channels_play(), h.channels_rec()), (64, 64));
+        assert_eq!(v.geometry(), (64, 64));
         assert_eq!(
             h.engine_instance.load(Ordering::Relaxed),
             0x1234_5678_9ABC_DEF0
@@ -977,15 +1299,23 @@ mod tests {
         assert_eq!(h.clock_seq.load(Ordering::Relaxed), 0);
         assert!(h.read_clock(4).is_none(), "nothing published yet");
         assert!(h.read_clock_blocking().is_none());
+        assert_eq!(h.rec_latency_frames(), 240);
+        assert_eq!(h.play_latency_frames(), 240);
+        assert_eq!(h.safety_offset_frames(), EA_IO_SAFETY_FRAMES);
+        // The driver has not written anything yet.
+        assert_eq!(h.driver_report(), DriverReport::default());
+        assert!(!h.driver_report().reported());
         // Raw bytes check (as the C side would see them).
         let raw = unsafe { core::slice::from_raw_parts(v.as_ptr(), 4096) };
         assert_eq!(&raw[0..4], b"EAH1");
-        assert_eq!(u32::from_le_bytes(raw[24..28].try_into().unwrap()), 16_384);
-        assert_eq!(
-            u64::from_le_bytes(raw[40..48].try_into().unwrap()),
-            EA_REC_RING_OFFSET as u64
-        );
-        assert!(raw[216..].iter().all(|&b| b == 0));
+        assert_eq!(raw_u32(&v, 4), 2);
+        assert_eq!(raw_u32(&v, 24), 16_384);
+        assert_eq!(raw_u64(&v, 40), rec_ring_offset(64) as u64);
+        assert_eq!(raw_u32(&v, 228), 240);
+        assert_eq!(raw_u32(&v, 232), 240);
+        assert_eq!(raw_u32(&v, 236), 48);
+        assert!(raw[216..228].iter().all(|&b| b == 0));
+        assert!(raw[240..].iter().all(|&b| b == 0));
         // Rings zeroed.
         assert_eq!(v.play_ring().read_sample(16_383, 63), 0.0);
         assert_eq!(v.rec_ring().read_sample(0, 0), 0.0);
@@ -993,43 +1323,237 @@ mod tests {
         assert_eq!(v.play_ring_ptr() as usize - v.as_ptr() as usize, 4096);
         assert_eq!(
             v.rec_ring_ptr() as usize - v.as_ptr() as usize,
-            EA_REC_RING_OFFSET
+            rec_ring_offset(64)
         );
         // Corrupt geometry is detected.
         h.ring_frames.store(8192, Ordering::Relaxed);
         assert!(matches!(v.validate(), Err(ShmError::Layout("ring_frames"))));
         h.ring_frames.store(EA_RING_FRAMES, Ordering::Relaxed);
-        h.version.store(2, Ordering::Relaxed);
-        assert!(matches!(v.validate(), Err(ShmError::BadVersion(2))));
+        h.version.store(1, Ordering::Relaxed);
+        assert!(matches!(v.validate(), Err(ShmError::BadVersion(1))));
+        h.version.store(EA_SHM_VERSION, Ordering::Relaxed);
+        v.validate().unwrap();
+    }
+
+    /// `init_header` with (1,1), (64,64), (256,256) and an odd shape: the
+    /// header describes the geometry, validates, and the latency fields are
+    /// in place when `magic` is (they are stored before it).
+    #[test]
+    fn init_header_shapes() {
+        for (p, rc, rl, pl) in [
+            (1, 1, 12, 0),
+            (64, 64, 240, 240),
+            (256, 256, 4800, 4800),
+            (128, 32, 480, 96),
+            (3, 7, 240, 240),
+        ] {
+            let r = Region::with_len(total_size(p, rc));
+            let mut v = r.view();
+            v.init_header(77, p, rc, rl, pl);
+            v.validate().unwrap();
+            let h = v.header();
+            assert_eq!(h.magic.load(Ordering::Acquire), EA_SHM_MAGIC);
+            assert_eq!(h.rec_latency_frames(), rl);
+            assert_eq!(h.play_latency_frames(), pl);
+            assert_eq!(h.safety_offset_frames(), 48);
+            assert_eq!(v.geometry(), (p, rc));
+            assert_eq!(raw_u32(&v, 16), p);
+            assert_eq!(raw_u32(&v, 20), rc);
+            assert_eq!(raw_u64(&v, 32), 4096);
+            assert_eq!(raw_u64(&v, 40), rec_ring_offset(p) as u64);
+            assert_eq!(raw_u64(&v, 48), total_size(p, rc) as u64);
+            assert_eq!(v.play_ring().channels(), p as usize);
+            assert_eq!(v.rec_ring().channels(), rc as usize);
+            assert_eq!(
+                v.rec_ring_ptr() as usize - v.as_ptr() as usize,
+                rec_ring_offset(p)
+            );
+            // A mapping one byte short does not validate.
+            assert!(matches!(
+                h.validate(total_size(p, rc) - 1),
+                Err(ShmError::TooSmall { .. })
+            ));
+        }
+        // Out-of-range latencies are clamped into the header's ranges.
+        let r = Region::with_len(total_size(1, 1));
+        let mut v = r.view();
+        v.init_header(1, 1, 1, 0, 99_999);
+        assert_eq!(v.header().rec_latency_frames(), 12);
+        assert_eq!(v.header().play_latency_frames(), 4800);
     }
 
     #[test]
     #[should_panic]
     fn zero_instance_panics() {
         let r = Region::new();
-        r.view().init_header(0);
+        init64(&mut r.view(), 0);
+    }
+
+    #[test]
+    #[should_panic]
+    fn zero_channels_panic() {
+        let r = Region::new();
+        r.view().init_header(1, 0, 64, 240, 240);
+    }
+
+    #[test]
+    #[should_panic]
+    fn too_many_channels_panic() {
+        let r = Region::with_len(EA_SHM_MAX_TOTAL_SIZE + 65_536);
+        r.view().init_header(1, 64, 257, 240, 240);
+    }
+
+    #[test]
+    #[should_panic]
+    fn short_mapping_panics() {
+        let r = Region::new();
+        // 64 x 64 fits, 64 x 65 does not.
+        r.view().init_header(1, 64, 65, 240, 240);
+    }
+
+    /// SPEC 3 validation rules, one by one.
+    #[test]
+    fn validation_rejects() {
+        let r = Region::with_len(total_size(256, 256));
+        let mut v = r.view();
+        v.init_header(9, 8, 4, 240, 240);
+        v.validate().unwrap();
+        let h = v.header();
+        let rel = Ordering::Relaxed;
+        let expect = |what: &str| match v.validate() {
+            Err(ShmError::Layout(w)) => assert_eq!(w, what),
+            other => panic!("expected Layout({what}), got {other:?}"),
+        };
+        // Counts 0 and 257.
+        for bad in [0, 257] {
+            h.channels_play.store(bad, rel);
+            expect("channels_play");
+            h.channels_play.store(8, rel);
+            h.channels_rec.store(bad, rel);
+            expect("channels_rec");
+            h.channels_rec.store(4, rel);
+        }
+        v.validate().unwrap();
+        // A count change without the matching offsets is caught.
+        h.channels_play.store(9, rel);
+        expect("rec_ring_offset");
+        h.rec_ring_offset.store(rec_ring_offset(9) as u64, rel);
+        expect("total_size");
+        h.total_size.store(total_size(9, 4) as u64, rel);
+        v.validate().unwrap();
+        // Wrong rec offset, wrong total, wrong play offset.
+        h.rec_ring_offset.store(rec_ring_offset(8) as u64, rel);
+        expect("rec_ring_offset");
+        h.rec_ring_offset.store(rec_ring_offset(9) as u64, rel);
+        h.total_size.store(total_size(9, 4) as u64 + 64, rel);
+        expect("total_size");
+        h.total_size.store(total_size(9, 4) as u64, rel);
+        h.play_ring_offset.store(4160, rel);
+        expect("play_ring_offset");
+        h.play_ring_offset.store(4096, rel);
+        h.sample_rate.store(44_100, rel);
+        expect("sample_rate");
+        h.sample_rate.store(48_000, rel);
+        h.header_size.store(8192, rel);
+        expect("header_size");
+        h.header_size.store(4096, rel);
+        h.engine_instance.store(0, rel);
+        expect("engine_instance");
+        h.engine_instance.store(9, rel);
+        v.validate().unwrap();
+        // Mapping smaller than total, and version 1.
+        assert!(matches!(
+            h.validate(total_size(9, 4) - 4),
+            Err(ShmError::TooSmall { needed, .. }) if needed == total_size(9, 4)
+        ));
+        h.version.store(1, rel);
+        assert!(matches!(v.validate(), Err(ShmError::BadVersion(1))));
+    }
+
+    /// A corrupt header never yields a ring outside the mapping.
+    #[test]
+    #[should_panic]
+    fn rings_refuse_a_geometry_beyond_the_mapping() {
+        let r = Region::with_len(total_size(2, 2));
+        let mut v = r.view();
+        v.init_header(1, 2, 2, 240, 240);
+        v.header().channels_rec.store(3, Ordering::Relaxed);
+        let _ = v.rec_ring();
     }
 
     #[test]
     fn rings_do_not_overlap() {
+        for (p, rc) in [(1u32, 1u32), (2, 2), (64, 64), (128, 32), (3, 256)] {
+            let r = Region::with_len(total_size(p, rc));
+            let mut v = r.view();
+            v.init_header(1, p, rc, 240, 240);
+            let (pu, ru) = (p as usize, rc as usize);
+            v.play_ring().fill_with(0, 16_384, 0, pu, |_, _| 1.0);
+            assert_eq!(v.rec_ring().read_sample(0, 0), 0.0);
+            assert_eq!(v.header().magic.load(Ordering::Relaxed), EA_SHM_MAGIC);
+            v.rec_ring().fill_with(0, 16_384, 0, ru, |_, _| 2.0);
+            assert_eq!(v.play_ring().read_sample(16_383, pu - 1), 1.0);
+            // The play ring's last float is just before the rec ring; the rec
+            // ring's last float is the last float of the region.
+            let at = |off: usize| unsafe { *(v.as_ptr().add(off) as *const f32) };
+            assert_eq!(at(rec_ring_offset(p) - 4), 1.0);
+            assert_eq!(at(rec_ring_offset(p)), 2.0);
+            assert_eq!(at(total_size(p, rc) - 4), 2.0);
+            // Interleaving: channel c of frame t sits at t * ch + c.
+            v.rec_ring().write_sample(5, ru - 1, 0.5);
+            assert_eq!(at(rec_ring_offset(p) + (5 * ru + ru - 1) * 4), 0.5);
+        }
+    }
+
+    #[test]
+    fn latency_fields_and_driver_report() {
         let r = Region::new();
         let mut v = r.view();
-        v.init_header(1);
-        v.play_ring().fill_with(0, 16_384, 0, 64, |_, _| 1.0);
-        assert_eq!(v.rec_ring().read_sample(0, 0), 0.0);
-        assert_eq!(v.header().magic.load(Ordering::Relaxed), EA_SHM_MAGIC);
-        v.rec_ring().fill_with(0, 16_384, 0, 64, |_, _| 2.0);
-        assert_eq!(v.play_ring().read_sample(16_383, 63), 1.0);
-        // The rec ring's last float is the last float of the region.
-        let last = unsafe { *(v.as_ptr().add(EA_SHM_TOTAL_SIZE - 4) as *const f32) };
-        assert_eq!(last, 2.0);
+        init64(&mut v, 3);
+        let h = v.header();
+        h.set_rec_latency_frames(480);
+        h.set_play_latency_frames(0);
+        assert_eq!((h.rec_latency_frames(), h.play_latency_frames()), (480, 0));
+        assert_eq!((raw_u32(&v, 228), raw_u32(&v, 232)), (480, 0));
+        // Clamped to the SPEC ranges.
+        h.set_rec_latency_frames(1);
+        assert_eq!(h.rec_latency_frames(), 12);
+        h.set_rec_latency_frames(10_000);
+        assert_eq!(h.rec_latency_frames(), 4800);
+        h.set_play_latency_frames(4801);
+        assert_eq!(h.play_latency_frames(), 4800);
+        // Driver side, as WriteApplied in the C++ driver.
+        h.driver_heartbeat_ns.store(123, Ordering::Release);
+        h.write_driver_applied(32, 8, 240, 96, true);
+        let rep = h.driver_report();
+        assert_eq!(
+            rep,
+            DriverReport {
+                channels_play: 32,
+                channels_rec: 8,
+                rec_latency_frames: 240,
+                play_latency_frames: 96,
+                flags: DRIVER_FLAG_REPORTED | DRIVER_FLAG_CHANGE_PENDING,
+                heartbeat_ns: 123,
+            }
+        );
+        assert!(rep.reported() && rep.change_pending());
+        assert_eq!(
+            (raw_u32(&v, 240), raw_u32(&v, 244), raw_u32(&v, 248)),
+            (32, 8, 240)
+        );
+        assert_eq!((raw_u32(&v, 252), raw_u32(&v, 256)), (3, 96));
+        h.write_driver_applied(64, 64, 480, 0, false);
+        let rep = h.driver_report();
+        assert!(rep.reported() && !rep.change_pending());
+        assert_eq!(rep.flags, DRIVER_FLAG_REPORTED);
     }
 
     #[test]
     fn seqlock_roundtrip_and_concurrency() {
         let r = Region::new();
         let mut v = r.view();
-        v.init_header(7);
+        init64(&mut v, 7);
         let h = v.header();
         let a = ClockAnchor::new(123, 456, NOMINAL_NS_PER_SAMPLE, 3);
         h.write_clock(&a);
@@ -1083,12 +1607,66 @@ mod tests {
             .unwrap_or_else(|| panic!("{name} not defined in etheraudio_shm.h"))
     }
 
-    /// SPEC 3.1: the driver and the engine use the same play window
-    /// constants and field offsets.
+    /// SPEC 3: every constant and header offset of the C mirror agrees with
+    /// this file (`play_constants_match_c_header`, extended for v2).
     #[test]
     fn play_constants_match_c_header() {
-        assert_eq!(c_define("EA_RING_FRAMES"), format!("{EA_RING_FRAMES}u"));
-        assert_eq!(c_define("EA_MAX_IO_FRAMES"), format!("{EA_MAX_IO_FRAMES}u"));
+        let u = |v: u64| format!("{v}u");
+        for (name, v) in [
+            ("EA_SHM_VERSION", u64::from(EA_SHM_VERSION)),
+            ("EA_SHM_HEADER_SIZE", EA_SHM_HEADER_SIZE as u64),
+            ("EA_SAMPLE_RATE", u64::from(EA_SAMPLE_RATE)),
+            ("EA_MIN_CHANNELS", u64::from(EA_MIN_CHANNELS)),
+            ("EA_MAX_CHANNELS", u64::from(EA_MAX_CHANNELS)),
+            ("EA_DEFAULT_CHANNELS", u64::from(EA_DEFAULT_CHANNELS)),
+            ("EA_RING_FRAMES", u64::from(EA_RING_FRAMES)),
+            ("EA_ZERO_TS_PERIOD", u64::from(EA_ZERO_TS_PERIOD)),
+            ("EA_MAX_IO_FRAMES", u64::from(EA_MAX_IO_FRAMES)),
+            ("EA_TX_PATH_FRAMES", u64::from(EA_TX_PATH_FRAMES)),
+            ("EA_IO_SAFETY_FRAMES", u64::from(EA_IO_SAFETY_FRAMES)),
+            (
+                "EA_DEFAULT_REC_LATENCY_FRAMES",
+                u64::from(EA_DEFAULT_REC_LATENCY_FRAMES),
+            ),
+            (
+                "EA_DEFAULT_PLAY_LATENCY_FRAMES",
+                u64::from(EA_DEFAULT_PLAY_LATENCY_FRAMES),
+            ),
+            ("EA_MAX_LATENCY_FRAMES", u64::from(EA_MAX_LATENCY_FRAMES)),
+            ("EA_SHM_MIN_TOTAL_SIZE", EA_SHM_MIN_TOTAL_SIZE as u64),
+            ("EA_SHM_MAX_TOTAL_SIZE", EA_SHM_MAX_TOTAL_SIZE as u64),
+            (
+                "EA_DRIVER_FLAG_CHANGE_PENDING",
+                u64::from(DRIVER_FLAG_CHANGE_PENDING),
+            ),
+            ("EA_DRIVER_FLAG_REPORTED", u64::from(DRIVER_FLAG_REPORTED)),
+            ("EA_ENGINE_STATE_STOPPED", u64::from(ENGINE_STATE_STOPPED)),
+            ("EA_ENGINE_STATE_FREERUN", u64::from(ENGINE_STATE_FREERUN)),
+            (
+                "EA_ENGINE_STATE_PTP_LOCKED",
+                u64::from(ENGINE_STATE_PTP_LOCKED),
+            ),
+            ("EA_DRIVER_STATE_IDLE", u64::from(DRIVER_STATE_IDLE)),
+            (
+                "EA_DRIVER_STATE_IO_RUNNING",
+                u64::from(DRIVER_STATE_IO_RUNNING),
+            ),
+            (
+                "EA_SEQLOCK_RT_MAX_RETRIES",
+                u64::from(SEQLOCK_RT_MAX_RETRIES),
+            ),
+        ] {
+            assert_eq!(c_define(name), u(v), "{name}");
+        }
+        assert_eq!(c_define("EA_SHM_MAGIC"), format!("{EA_SHM_MAGIC:#010x}u"));
+        assert_eq!(
+            c_define("EA_ENGINE_STALE_NS"),
+            format!("{ENGINE_STALE_NS}ull")
+        );
+        assert_eq!(
+            c_define("EA_PLAY_RING_OFFSET"),
+            "((uint64_t)EA_SHM_HEADER_SIZE)"
+        );
         assert_eq!(
             c_define("EA_PLAY_VALID_FRAMES"),
             "(EA_RING_FRAMES - EA_MAX_IO_FRAMES)"
@@ -1096,10 +1674,35 @@ mod tests {
         assert_eq!(c_define("EA_PLAY_WINDOW_CLOSED"), "UINT64_MAX");
         assert_eq!(EA_PLAY_WINDOW_CLOSED, u64::MAX);
         assert_eq!(EA_PLAY_VALID_FRAMES, 10_240);
+        // The v1 fixed-layout constants are gone on both sides.
+        for gone in ["EA_RING_BYTES", "EA_REC_RING_OFFSET", "EA_SHM_TOTAL_SIZE"] {
+            assert!(
+                !C_SHM_HEADER.contains(&format!("#define {gone} ")),
+                "{gone} must not be defined in etheraudio_shm.h"
+            );
+        }
         for (field, off) in [
+            ("magic", 0),
+            ("channels_play", 16),
+            ("channels_rec", 20),
+            ("rec_ring_offset", 40),
+            ("total_size", 48),
+            ("engine_state", 64),
+            ("driver_heartbeat_ns", 80),
+            ("clock_seq", 128),
             ("play_written_until", 192),
+            ("rec_zeroed_until", 208),
             ("play_valid_from", 216),
             ("play_epoch", 224),
+            ("rec_latency_frames", 228),
+            ("play_latency_frames", 232),
+            ("safety_offset_frames", 236),
+            ("driver_channels_play", 240),
+            ("driver_channels_rec", 244),
+            ("driver_rec_latency_frames", 248),
+            ("driver_flags", 252),
+            ("driver_play_latency_frames", 256),
+            ("_reserved", 260),
         ] {
             let assert_line = format!("offsetof(ea_shm_header_t, {field}) == {off}");
             assert!(
@@ -1107,7 +1710,18 @@ mod tests {
                 "etheraudio_shm.h must assert {assert_line}"
             );
         }
-        assert!(C_SHM_HEADER.contains("_reserved[EA_SHM_HEADER_SIZE - 228]"));
+        assert!(C_SHM_HEADER.contains("_reserved[EA_SHM_HEADER_SIZE - 260]"));
+        // The C geometry functions compute the same formulas.
+        for f in [
+            "static inline uint64_t ea_shm_ring_bytes(uint32_t ch)",
+            "return (uint64_t)EA_RING_FRAMES * (uint64_t)ch * 4u;",
+            "static inline uint64_t ea_shm_rec_ring_offset(uint32_t p)",
+            "return (uint64_t)EA_SHM_HEADER_SIZE + ea_shm_ring_bytes(p);",
+            "static inline uint64_t ea_shm_total_size(uint32_t p, uint32_t r)",
+            "return ea_shm_rec_ring_offset(p) + ea_shm_ring_bytes(r);",
+        ] {
+            assert!(C_SHM_HEADER.contains(f), "etheraudio_shm.h: {f}");
+        }
     }
 
     #[test]
@@ -1146,7 +1760,7 @@ mod tests {
     fn play_timeline_protocol() {
         let r = Region::new();
         let mut v = r.view();
-        v.init_header(5);
+        init64(&mut v, 5);
         let h = v.header();
         let ring = v.play_ring();
         // Fresh region: nothing valid even with driver_state = 1.
@@ -1189,7 +1803,7 @@ mod tests {
     fn play_window_never_mixes_timelines() {
         let r = Region::new();
         let mut v = r.view();
-        v.init_header(11);
+        init64(&mut v, 11);
         let h = v.header();
         h.driver_state
             .store(DRIVER_STATE_IO_RUNNING, Ordering::Release);
@@ -1247,7 +1861,7 @@ mod tests {
     fn play_window_intact_rejects_a_lapped_copy() {
         let r = Region::new();
         let mut v = r.view();
-        v.init_header(3);
+        init64(&mut v, 3);
         let h = v.header();
         let ring = v.play_ring();
         h.driver_state
@@ -1293,7 +1907,7 @@ mod tests {
         for (epoch2, back) in [(0u32, 0u64), (1u32, 1_000_000u64)] {
             let r = Region::new();
             let mut v = r.view();
-            v.init_header(5);
+            init64(&mut v, 5);
             let h = v.header();
             let ring = v.play_ring();
             h.driver_state
@@ -1340,7 +1954,7 @@ mod tests {
     fn play_window_never_sends_a_later_lap() {
         let r = Region::new();
         let mut v = r.view();
-        v.init_header(13);
+        init64(&mut v, 13);
         let h = v.header();
         h.driver_state
             .store(DRIVER_STATE_IO_RUNNING, Ordering::Release);
@@ -1407,7 +2021,7 @@ mod tests {
     fn engine_alive_check() {
         let r = Region::new();
         let mut v = r.view();
-        v.init_header(9);
+        init64(&mut v, 9);
         let h = v.header();
         assert!(!h.engine_alive(1_000));
         h.engine_state

@@ -23,12 +23,13 @@
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! use std::sync::Arc;
 //! use ea_core::mach_ipc::{spawn_shm_server, MachShm, EA_MACH_SERVICE};
-//! use ea_core::shm::{random_engine_instance, ShmView, EA_SHM_TOTAL_SIZE};
+//! use ea_core::shm::{random_engine_instance, total_size, ShmView};
 //!
-//! let shm = Arc::new(MachShm::allocate(EA_SHM_TOTAL_SIZE)?);
+//! let (outputs, inputs) = (64, 64);
+//! let shm = Arc::new(MachShm::allocate(total_size(outputs, inputs))?);
 //! // SAFETY: the region lives as long as `shm`.
 //! let mut view = unsafe { ShmView::from_raw(shm.as_ptr(), shm.len())? };
-//! view.init_header(random_engine_instance());
+//! view.init_header(random_engine_instance(), outputs, inputs, 240, 240);
 //! match spawn_shm_server(shm.clone(), EA_MACH_SERVICE) {
 //!     Ok(_thread) => {}
 //!     Err(e) => log::warn!("driver IPC disabled: {e}"),
@@ -551,7 +552,10 @@ fn release_right(name: mach_port_t) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shm::{ShmView, EA_SHM_TOTAL_SIZE};
+    use crate::shm::{total_size, ShmView};
+
+    /// The region size the tests use (64 x 64, as 0.0.1).
+    const EA_SHM_TOTAL_SIZE: usize = total_size(64, 64);
     use mach2::mach_port::{mach_port_allocate, mach_port_insert_right};
     use mach2::message::{
         MACH_MSG_PORT_DESCRIPTOR, MACH_MSG_TYPE_MAKE_SEND, MACH_MSG_TYPE_MAKE_SEND_ONCE,
@@ -801,13 +805,16 @@ mod tests {
 
         // SAFETY: the region outlives the view.
         let mut view = unsafe { ShmView::from_raw(shm.as_ptr(), shm.len()).unwrap() };
-        view.init_header(0x1234_5678_9abc_def0);
+        view.init_header(0x1234_5678_9abc_def0, 64, 64, 240, 240);
 
-        // Wrong protocol version.
-        let r = request(server.port, 99, EA_MSG_ID_REQUEST).unwrap();
-        let (status, name) = (r.status, r.entry.name);
-        assert_eq!(status, EA_SHM_STATUS_BAD_VERSION);
-        assert_eq!(name, MACH_PORT_NULL);
+        // Wrong protocol versions: a 0.0.1 driver (1) and garbage.
+        for v in [1, 99] {
+            let r = request(server.port, v, EA_MSG_ID_REQUEST).unwrap();
+            let (status, name, ver) = (r.status, r.entry.name, r.shm_version);
+            assert_eq!(status, EA_SHM_STATUS_BAD_VERSION, "proto {v}");
+            assert_eq!(name, MACH_PORT_NULL);
+            assert_eq!(ver, EA_SHM_VERSION);
+        }
 
         // Malformed message (wrong id): destroyed, the server keeps running.
         // Destroying our send-once reply right makes the kernel send a
@@ -841,6 +848,7 @@ mod tests {
         unsafe {
             let peer = ShmView::from_raw(mapped, EA_SHM_TOTAL_SIZE).unwrap();
             peer.validate().unwrap();
+            assert_eq!(peer.geometry(), (64, 64));
             assert_eq!(
                 peer.header().engine_instance.load(Ordering::Relaxed),
                 0x1234_5678_9abc_def0

@@ -3,7 +3,8 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
 /*
- * etheraudio_shm.h - engine <-> driver shared memory layout (docs/SPEC.md §3).
+ * etheraudio_shm.h - engine <-> driver shared memory layout, version 2
+ * (docs/SPEC.md §3).
  *
  * This is the C mirror of the Rust definition in crates/ea-core/src/shm.rs.
  * Both sides assert every offset at compile time; if you change one, change
@@ -31,6 +32,12 @@
  *    ring has a single writer (the driver); the engine never writes it. The
  *    engine's play window is play_valid_from / play_epoch /
  *    play_written_until, read as described in SPEC §3.1.
+ *  - Version 2: the channel counts P (channels_play) and R (channels_rec)
+ *    are 1..256 each and fixed for the life of a region; the ring strides
+ *    equal the counts (see ea_shm_total_size). The engine publishes the
+ *    latencies the device should report (228..239); the driver reports
+ *    what the Core Audio device currently has (240..259): values first,
+ *    then driver_flags, all with release ordering.
  */
 
 #ifndef ETHERAUDIO_SHM_H
@@ -49,16 +56,20 @@
 
 /* ---- Constants (SPEC §3) ---------------------------------------------- */
 
-/** Magic number, bytes "EAH1" in little-endian memory order. */
+/** Magic number, bytes "EAH1" in little-endian memory order (unchanged). */
 #define EA_SHM_MAGIC 0x31484145u
-/** Layout version. */
-#define EA_SHM_VERSION 1u
+/** Layout version (1 in 0.0.1). */
+#define EA_SHM_VERSION 2u
 /** Header size in bytes; the play ring starts here. */
 #define EA_SHM_HEADER_SIZE 4096u
 /** Device and network sample rate in Hz. */
 #define EA_SAMPLE_RATE 48000u
-/** Channels per ring (both directions). */
-#define EA_MAX_CHANNELS 64u
+/** Fewest channels per direction. */
+#define EA_MIN_CHANNELS 1u
+/** Most channels per direction (in v1 this was the fixed count 64). */
+#define EA_MAX_CHANNELS 256u
+/** Default channel count per direction. */
+#define EA_DEFAULT_CHANNELS 64u
 /** Ring length in frames (power of two). */
 #define EA_RING_FRAMES 16384u
 /** HAL zero time stamp period in frames. */
@@ -71,15 +82,31 @@
 #define EA_PLAY_VALID_FRAMES (EA_RING_FRAMES - EA_MAX_IO_FRAMES)
 /** play_valid_from value meaning "no play frame is valid" (SPEC 3.1). */
 #define EA_PLAY_WINDOW_CLOSED UINT64_MAX
+/** Time this Mac needs to put a frame on the wire (one packet plus one TX
+ *  wake). A margin inside the receiver's latency, not reported (SPEC 3.4). */
+#define EA_TX_PATH_FRAMES 96u
+/** Device safety offset reported to Core Audio (SPEC 3.4). */
+#define EA_IO_SAFETY_FRAMES 48u
+/** Default receive buffer: 5 ms. */
+#define EA_DEFAULT_REC_LATENCY_FRAMES 240u
+/** Default playout delay at the receiving device: 5 ms (SPEC 3.4). */
+#define EA_DEFAULT_PLAY_LATENCY_FRAMES 240u
+/** Largest latency value in the header: 100 ms. */
+#define EA_MAX_LATENCY_FRAMES 4800u
+/** ea_shm_total_size(1, 1). */
+#define EA_SHM_MIN_TOTAL_SIZE 135168u
+/** ea_shm_total_size(256, 256). */
+#define EA_SHM_MAX_TOTAL_SIZE 33558528u
 
-/** Bytes of one interleaved float32 ring: frames x channels x 4. */
-#define EA_RING_BYTES ((uint64_t)EA_RING_FRAMES * EA_MAX_CHANNELS * 4u)
 /** Byte offset of the play ring from the region start. */
 #define EA_PLAY_RING_OFFSET ((uint64_t)EA_SHM_HEADER_SIZE)
-/** Byte offset of the rec ring: follows the play ring, 64-byte aligned. */
-#define EA_REC_RING_OFFSET ((EA_PLAY_RING_OFFSET + EA_RING_BYTES + 63u) & ~(uint64_t)63u)
-/** Total region size: 4096 + 2 x 16384 x 64 x 4 = 8,392,704 bytes. */
-#define EA_SHM_TOTAL_SIZE (EA_REC_RING_OFFSET + EA_RING_BYTES)
+
+/** driver_flags bit 0: the settings the driver applied differ from the
+ *  region's settings (a configuration change is wanted or in progress). */
+#define EA_DRIVER_FLAG_CHANGE_PENDING 1u
+/** driver_flags bit 1: the driver has written fields 240..259 at least once
+ *  into this region. */
+#define EA_DRIVER_FLAG_REPORTED 2u
 
 /** engine_state values. */
 #define EA_ENGINE_STATE_STOPPED 0u
@@ -106,13 +133,13 @@ typedef struct ea_shm_header {
     uint32_t version;                   /*   4 engine: EA_SHM_VERSION */
     uint32_t header_size;               /*   8 engine: 4096 */
     uint32_t sample_rate;               /*  12 engine: 48000 */
-    uint32_t channels_play;             /*  16 engine: device output channels (64) */
-    uint32_t channels_rec;              /*  20 engine: device input channels (64) */
+    uint32_t channels_play;             /*  16 engine: P, device output channels, 1..256 */
+    uint32_t channels_rec;              /*  20 engine: R, device input channels, 1..256 */
     uint32_t ring_frames;               /*  24 engine: EA_RING_FRAMES */
     uint32_t flags;                     /*  28 engine: 0 */
     uint64_t play_ring_offset;          /*  32 engine: 4096 */
-    uint64_t rec_ring_offset;           /*  40 engine: EA_REC_RING_OFFSET */
-    uint64_t total_size;                /*  48 engine: EA_SHM_TOTAL_SIZE */
+    uint64_t rec_ring_offset;           /*  40 engine: ea_shm_rec_ring_offset(P) */
+    uint64_t total_size;                /*  48 engine: ea_shm_total_size(P, R) */
     uint64_t engine_instance;           /*  56 engine: random nonzero id per start */
     EA_ATOMIC(uint32_t) engine_state;   /*  64 engine: EA_ENGINE_STATE_* */
     EA_ATOMIC(uint32_t) driver_state;   /*  68 driver: EA_DRIVER_STATE_* */
@@ -130,8 +157,40 @@ typedef struct ea_shm_header {
     EA_ATOMIC(uint64_t) rec_zeroed_until;   /* 208 engine: see SPEC §3 (release) */
     EA_ATOMIC(uint64_t) play_valid_from;    /* 216 driver: start of the play timeline (SPEC §3.1) */
     EA_ATOMIC(uint32_t) play_epoch;         /* 224 driver: clock_epoch of the play timeline */
-    uint8_t _reserved[EA_SHM_HEADER_SIZE - 228]; /* 228..4095: zero */
+    EA_ATOMIC(uint32_t) rec_latency_frames;   /* 228 engine: receive buffer, 12..4800 (SPEC 3.4) */
+    EA_ATOMIC(uint32_t) play_latency_frames;  /* 232 engine: output stream latency, 0..4800 */
+    EA_ATOMIC(uint32_t) safety_offset_frames; /* 236 engine: EA_IO_SAFETY_FRAMES */
+    EA_ATOMIC(uint32_t) driver_channels_play; /* 240 driver: output channels of the device (0 = not written) */
+    EA_ATOMIC(uint32_t) driver_channels_rec;  /* 244 driver: input channels of the device (0 = not written) */
+    EA_ATOMIC(uint32_t) driver_rec_latency_frames;  /* 248 driver: input stream latency reported */
+    EA_ATOMIC(uint32_t) driver_flags;               /* 252 driver: EA_DRIVER_FLAG_* (written last) */
+    EA_ATOMIC(uint32_t) driver_play_latency_frames; /* 256 driver: output stream latency reported */
+    uint8_t _reserved[EA_SHM_HEADER_SIZE - 260]; /* 260..4095: zero */
 } ea_shm_header_t;
+
+/* ---- Geometry (SPEC 3) -------------------------------------------------- */
+
+/* Rings are float32 interleaved with a stride equal to the channel count:
+ * the play ring (P channels) at EA_PLAY_RING_OFFSET, the rec ring (R
+ * channels) right after it. Counts are fixed for the life of a region. */
+
+/** Bytes of one ring of `ch` channels: EA_RING_FRAMES x ch x 4 = 65536 x ch. */
+static inline uint64_t ea_shm_ring_bytes(uint32_t ch)
+{
+    return (uint64_t)EA_RING_FRAMES * (uint64_t)ch * 4u;
+}
+
+/** Byte offset of the rec ring for P play channels (always 64-byte aligned). */
+static inline uint64_t ea_shm_rec_ring_offset(uint32_t p)
+{
+    return (uint64_t)EA_SHM_HEADER_SIZE + ea_shm_ring_bytes(p);
+}
+
+/** Total region size for P play and R rec channels. */
+static inline uint64_t ea_shm_total_size(uint32_t p, uint32_t r)
+{
+    return ea_shm_rec_ring_offset(p) + ea_shm_ring_bytes(r);
+}
 
 /* ---- Layout assertions -------------------------------------------------- */
 
@@ -181,15 +240,27 @@ EA_STATIC_ASSERT(offsetof(ea_shm_header_t, rec_written_until) == 200, "rec_writt
 EA_STATIC_ASSERT(offsetof(ea_shm_header_t, rec_zeroed_until) == 208, "rec_zeroed_until");
 EA_STATIC_ASSERT(offsetof(ea_shm_header_t, play_valid_from) == 216, "play_valid_from");
 EA_STATIC_ASSERT(offsetof(ea_shm_header_t, play_epoch) == 224, "play_epoch");
+EA_STATIC_ASSERT(offsetof(ea_shm_header_t, rec_latency_frames) == 228, "rec_latency_frames");
+EA_STATIC_ASSERT(offsetof(ea_shm_header_t, play_latency_frames) == 232, "play_latency_frames");
+EA_STATIC_ASSERT(offsetof(ea_shm_header_t, safety_offset_frames) == 236, "safety_offset_frames");
+EA_STATIC_ASSERT(offsetof(ea_shm_header_t, driver_channels_play) == 240, "driver_channels_play");
+EA_STATIC_ASSERT(offsetof(ea_shm_header_t, driver_channels_rec) == 244, "driver_channels_rec");
+EA_STATIC_ASSERT(offsetof(ea_shm_header_t, driver_rec_latency_frames) == 248, "driver_rec_latency_frames");
+EA_STATIC_ASSERT(offsetof(ea_shm_header_t, driver_flags) == 252, "driver_flags");
+EA_STATIC_ASSERT(offsetof(ea_shm_header_t, driver_play_latency_frames) == 256, "driver_play_latency_frames");
+EA_STATIC_ASSERT(offsetof(ea_shm_header_t, _reserved) == 260, "reserved");
 EA_STATIC_ASSERT(sizeof(ea_shm_header_t) == EA_SHM_HEADER_SIZE, "header size");
 
 EA_STATIC_ASSERT((EA_RING_FRAMES & (EA_RING_FRAMES - 1u)) == 0, "ring_frames power of two");
-EA_STATIC_ASSERT(EA_RING_BYTES == 4194304u, "ring bytes");
 EA_STATIC_ASSERT(EA_PLAY_RING_OFFSET == 4096u, "play ring offset");
-EA_STATIC_ASSERT(EA_REC_RING_OFFSET == 4198400u, "rec ring offset");
-EA_STATIC_ASSERT((EA_REC_RING_OFFSET & 63u) == 0, "rec ring 64-byte aligned");
-EA_STATIC_ASSERT(EA_SHM_TOTAL_SIZE == 8392704u, "total size");
+EA_STATIC_ASSERT((uint64_t)EA_RING_FRAMES * 4u == 65536u, "ring bytes per channel");
+EA_STATIC_ASSERT((65536u % 64u) == 0 && (EA_SHM_HEADER_SIZE % 64u) == 0, "rec ring 64-byte aligned");
+EA_STATIC_ASSERT(EA_SHM_MIN_TOTAL_SIZE == 4096u + 65536u * (1u + 1u), "min total size");
+EA_STATIC_ASSERT(EA_SHM_MAX_TOTAL_SIZE == 4096u + 65536u * (256u + 256u), "max total size");
+EA_STATIC_ASSERT(EA_MIN_CHANNELS == 1u && EA_MAX_CHANNELS == 256u, "channel range");
 EA_STATIC_ASSERT(EA_PLAY_VALID_FRAMES == 10240u, "play valid frames");
 EA_STATIC_ASSERT(EA_MAX_IO_FRAMES + EA_PLAY_VALID_FRAMES == EA_RING_FRAMES, "play window");
+EA_STATIC_ASSERT(EA_DEFAULT_REC_LATENCY_FRAMES <= EA_MAX_LATENCY_FRAMES, "rec latency default");
+EA_STATIC_ASSERT(EA_DEFAULT_PLAY_LATENCY_FRAMES <= EA_MAX_LATENCY_FRAMES, "play latency default");
 
 #endif /* ETHERAUDIO_SHM_H */
