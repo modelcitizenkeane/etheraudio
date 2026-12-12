@@ -9,8 +9,8 @@
 //! 1. Timeline on the engine's clock epoch, signal variant 1: sent.
 //! 2. The driver begins a timeline on another epoch (`play_epoch` =
 //!    clock epoch + 1), variant 2: the engine must send silence and count
-//!    underruns (IO runs but nothing valid), and must never send a frame
-//!    of variant 2 or a leftover variant-1 frame.
+//!    it as start silence (IO runs but no playable timeline), and must
+//!    never send a frame of variant 2 or a leftover variant-1 frame.
 //! 3. Back on the right epoch with variant 3: sent again, from the new
 //!    timeline's start only.
 //!
@@ -59,8 +59,12 @@ fn classify(t: u64, f: &[f32; CHANNELS]) -> Option<u32> {
     })
 }
 
-fn tx_underruns(a: &EngineProc) -> u64 {
-    a.get("status")["tx"][0]["underruns"].as_u64().unwrap()
+fn tx_counters(a: &EngineProc) -> (u64, u64) {
+    let st = a.get("status");
+    (
+        st["tx"][0]["underruns"].as_u64().unwrap(),
+        st["tx"][0]["start_silence"].as_u64().unwrap(),
+    )
 }
 
 #[test]
@@ -70,10 +74,12 @@ fn driver_epoch_change_mid_run() {
         .unwrap();
     let port = sink.local_addr().unwrap().port();
     let mut cfg = base_config("auto");
-    cfg["tx_streams"] = json!([
-        { "id": "tx-1", "name": format!("play {port}"), "enabled": true, "first_channel": 5,
-          "channels": CHANNELS, "dest": "127.0.0.1", "port": port }
-    ]);
+    cfg["sends"] = json!([common::send_json(
+        "tx-1",
+        &format!("play {port}"),
+        &[5, 6],
+        &[("127.0.0.1", port)]
+    )]);
     let a = EngineProc::start("play-a", cfg, &["--no-ptp"]);
 
     // Collect every packet.
@@ -116,10 +122,10 @@ fn driver_epoch_change_mid_run() {
     });
     let phase = Duration::from_millis(400);
     std::thread::sleep(phase);
-    let under1 = tx_underruns(&a);
+    let (under1, start1) = tx_counters(&a);
     ctl.set(1, 2);
     std::thread::sleep(phase);
-    let under2 = tx_underruns(&a);
+    let (under2, start2) = tx_counters(&a);
     ctl.set(0, 3);
     std::thread::sleep(phase);
     let st = a.get("status");
@@ -199,10 +205,16 @@ fn driver_epoch_change_mid_run() {
         audio3 * 100 >= total3 * 95,
         "after the switch back only {audio3} of {total3} packets carry audio"
     );
-    // While IO runs with nothing valid to send, every packet is an
-    // underrun.
+    // While IO runs with nothing valid to send (a timeline on another
+    // epoch is not one the engine can play), every packet counts as start
+    // silence, not as an underrun (SPEC 7.7).
     assert!(
-        under2 - under1 >= 250,
+        start2 - start1 >= 250,
+        "start silence on the foreign epoch: {}",
+        start2 - start1
+    );
+    assert!(
+        under2 - under1 <= 5,
         "underruns on the foreign epoch: {}",
         under2 - under1
     );

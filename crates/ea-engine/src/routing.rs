@@ -10,7 +10,7 @@ use std::net::Ipv4Addr;
 
 use ea_core::sdp::SdpStream;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+
 
 use crate::config::{check_rx_sdp, Config, Preset, RememberedSource, Route, MAX_RX_STREAMS};
 use crate::sources::{self, Catalog, Source};
@@ -289,6 +289,7 @@ pub fn before(old: &[Route], new: &[Route]) -> Vec<Before> {
 }
 
 /// The inverse operations of a change (what the UI sends to undo).
+#[cfg(test)]
 pub fn inverse_ops(before: &[Before]) -> Vec<Op> {
     before
         .iter()
@@ -720,15 +721,11 @@ pub fn feeds(plan: &Plan, active: &HashSet<String>) -> BTreeMap<u32, (String, u3
     out
 }
 
-/// JSON of `before` entries.
-pub fn before_json(b: &[Before]) -> Value {
-    json!(b)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sources::tests::{base_cfg, dante, ea_part, local_parts};
+    use serde_json::json;
+    use crate::sources::tests::{bare_cfg, base_cfg, dante, ea_part, local_parts};
     use crate::sources::{build, to_remembered};
     use crate::config::Route;
 
@@ -863,7 +860,7 @@ mod tests {
 
     #[test]
     fn tombstoned_source_is_restored() {
-        let mut c = base_cfg();
+        let mut c = bare_cfg();
         let d = dante("Pulpit", [10, 0, 0, 40], 1, [239, 1, 1, 1], 2);
         let cat = build(&c, &[], std::slice::from_ref(&d));
         let t = vec![to_remembered(&cat.sources[0], 1)];
@@ -960,7 +957,7 @@ mod tests {
 
     #[test]
     fn plan_limit_of_256_subscriptions() {
-        let mut c = base_cfg();
+        let mut c = bare_cfg();
         c.channels.inputs = 256;
         let remote: Vec<_> = (0..257u64)
             .map(|k| dante(&format!("S{k}"), [10, 0, 1, (k % 250) as u8], k + 1, [239, 2, (k / 200) as u8, (k % 200) as u8 + 1], 1))
@@ -983,7 +980,7 @@ mod tests {
 
     #[test]
     fn route_states_in_order() {
-        let mut c = base_cfg();
+        let mut c = bare_cfg();
         let remote = vec![dante("CL5 : 1", [10, 0, 0, 40], 1, [239, 1, 1, 1], 8)];
         let cat = build(&c, &[], &remote);
         c.sources.push(to_remembered(&cat.sources[0], 1));

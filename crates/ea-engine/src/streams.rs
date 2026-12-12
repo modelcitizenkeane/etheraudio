@@ -330,7 +330,8 @@ pub struct StreamTable {
     pub rx: Vec<RxEntry>,
     /// Receive latency in samples (SPEC 3.1, default 240).
     pub rx_latency_samples: u64,
-    /// P (play ring stride).
+    /// P (play ring stride; send slots outside it are silent).
+    #[allow(dead_code)]
     pub channels_play: usize,
     /// R (rec ring stride).
     pub channels_rec: usize,

@@ -378,6 +378,12 @@ impl Discovery {
         inner.entries.remove(&discovered_id(key));
     }
 
+    /// One entry by id.
+    #[cfg(test)]
+    pub fn get(&self, id: &str) -> Option<Discovered> {
+        self.lock().entries.get(id).cloned()
+    }
+
     /// Drops entries not refreshed for 120 s.
     pub fn expire(&self, now_host_ns: u64) {
         let mut inner = self.lock();
@@ -393,11 +399,6 @@ impl Discovery {
     /// A snapshot of all entries.
     pub fn list(&self) -> Vec<Discovered> {
         self.lock().entries.values().cloned().collect()
-    }
-
-    /// One entry by id.
-    pub fn get(&self, id: &str) -> Option<Discovered> {
-        self.lock().entries.get(id).cloned()
     }
 }
 

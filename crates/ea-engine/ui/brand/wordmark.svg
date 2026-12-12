@@ -1,0 +1,4 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="260" viewBox="0 0 1200 260" role="img" aria-label="EtherAudio">
+  <defs><linearGradient id="word" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#36D8D2"/><stop offset=".48" stop-color="#7776FF"/><stop offset=".76" stop-color="#D45AF2"/><stop offset="1" stop-color="#FFAB50"/></linearGradient></defs>
+  <text x="600" y="171" text-anchor="middle" fill="#F5F7FF" font-family="Avenir Next, Avenir, SF Pro Display, Helvetica Neue, sans-serif" font-size="120" font-weight="500" letter-spacing="-4">Ether<tspan fill="url(#word)" font-weight="600">Audio</tspan></text>
+</svg>

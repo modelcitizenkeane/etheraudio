@@ -18,15 +18,21 @@ mod config;
 mod engine;
 mod engine_shm;
 mod heartbeat;
+mod migrate;
+mod natsort;
 mod net;
 mod netif;
 mod rcu;
+mod routing;
 mod rx;
 mod sap;
+mod sends;
+mod sources;
 mod streams;
 #[cfg(test)]
 mod testutil;
 mod tx;
+mod views;
 
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
@@ -119,9 +125,23 @@ fn run(args: args::Args) -> Result<(), String> {
     let (cfg, outcome) = config::load_or_create(&config_path, &hostname)
         .map_err(|e| format!("config {}: {e}", config_path.display()))?;
     match &outcome {
-        config::LoadOutcome::Loaded => {}
+        config::LoadOutcome::Loaded { warnings } => {
+            for w in warnings {
+                log::warn!("config {}: {w}", config_path.display());
+            }
+        }
         config::LoadOutcome::Created => {
             log::info!("created default config {}", config_path.display())
+        }
+        config::LoadOutcome::Migrated { notes, backup } => {
+            log::info!(
+                "config {} was a 0.0.1 file; migrated it (original kept as {})",
+                config_path.display(),
+                backup.display()
+            );
+            for n in notes {
+                log::info!("migration: {n}");
+            }
         }
         config::LoadOutcome::Replaced { error, moved_to } => log::error!(
             "config {} is invalid ({error}); moved it to {} and started with defaults",
@@ -161,7 +181,13 @@ fn run(args: args::Args) -> Result<(), String> {
     let shm_name = args.shm_name.clone();
     #[cfg(not(target_os = "macos"))]
     let shm_name = Some(shm_name.unwrap_or_else(|| ea_core::shm::EA_SHM_DEFAULT_NAME.to_owned()));
-    let shm = EngineShm::create(shm_name.as_deref())?;
+    let shm = EngineShm::create(
+        shm_name.as_deref(),
+        cfg.channels.outputs,
+        cfg.channels.inputs,
+        cfg.rec_latency_frames(),
+        cfg.play_latency_frames(),
+    )?;
     let realtime_offset = hostclock::realtime_ns() as i64 - hostclock::host_ns() as i64;
     let now = hostclock::host_ns();
     let media_clock = MediaClock::new(
@@ -232,6 +258,7 @@ fn run(args: args::Args) -> Result<(), String> {
         auto_selected: selected.auto,
         loopback_fallback: selected.loopback_fallback,
         interface_override: args.interface.clone(),
+        exit_on_restart: true,
     };
     let engine = Arc::new(Engine::new(info, shm, Arc::clone(&clock_shared)));
     // Streams whose sockets cannot be created (port in use, failed join)
@@ -299,12 +326,10 @@ fn run(args: args::Args) -> Result<(), String> {
     let e = Arc::clone(&engine);
     threads.push(spawn("ea-api", move || api::run(server, api_port, e))?);
 
-    let restart_reason: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let e = Arc::clone(&engine);
-    let reason = Arc::clone(&restart_reason);
     let current = iface.clone();
     threads.push(spawn("ea-netwatch", move || {
-        watch_interface(&e, &current, started_wanted, &reason)
+        watch_interface(&e, &current, started_wanted)
     })?);
 
     log::info!(
@@ -334,15 +359,16 @@ fn run(args: args::Args) -> Result<(), String> {
         .store(ENGINE_STATE_STOPPED, Ordering::Release);
     engine.shm.unlink();
     engine.reclaim();
+    log::info!(
+        "rt: tx max wake {} us, rx max wake {} us",
+        tx::MAX_WAKE_NS.load(Ordering::Relaxed) / 1000,
+        rx::MAX_WAKE_NS.load(Ordering::Relaxed) / 1000
+    );
     log::info!("stopped");
-    let reason = restart_reason
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .take();
-    match reason {
+    match engine.take_restart_reason() {
         // A non-zero exit makes launchd (KeepAlive) start us again with a
-        // fresh interface selection.
-        Some(r) => Err(format!("{r}; exiting so the engine restarts")),
+        // fresh interface selection or the new channel counts (SPEC 3.3).
+        Some(r) => Err(r),
         None => Ok(()),
     }
 }
@@ -415,12 +441,7 @@ fn wait_for_interface(
 /// `started_wanted` is the configured name the interface was selected
 /// with, so a change of the setting since then is seen at the first check
 /// ([`netif::reselect_reason_after`]).
-fn watch_interface(
-    engine: &Engine,
-    current: &netif::NetInterface,
-    started_wanted: String,
-    reason: &Mutex<Option<String>>,
-) {
+fn watch_interface(engine: &Engine, current: &netif::NetInterface, started_wanted: String) {
     let mut last_wanted = started_wanted;
     let mut next = hostclock::host_ns() + NETWATCH_PERIOD_NS;
     while !engine.shutdown.load(Ordering::Relaxed) {
@@ -436,7 +457,7 @@ fn watch_interface(
         last_wanted = wanted;
         if let Some(r) = r {
             log::warn!("{r}; restarting the engine to select the network interface again");
-            *reason.lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+            engine.set_restart_reason(format!("{r}; exiting so the engine restarts"));
             // SAFETY: sends a signal to our own process.
             unsafe { libc::kill(libc::getpid(), libc::SIGTERM) };
             return;

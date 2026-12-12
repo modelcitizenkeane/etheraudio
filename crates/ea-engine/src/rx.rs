@@ -45,6 +45,10 @@ pub const RX_BUF_LEN: usize = 65_536;
 /// At most this many datagrams per socket per wake.
 const MAX_PACKETS_PER_SOCKET: usize = 64;
 
+/// Longest time one rx wake spent after `poll` returned (ns), for the
+/// load test report (logged at shutdown). One atomic `fetch_max` per wake.
+pub static MAX_WAKE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Rec ring maintenance state, owned by the rx thread.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct RecState {
@@ -89,7 +93,7 @@ pub fn clear_released(h: &ShmHeader, rec: &Ring<'_>, table: &StreamTable, m_now:
         return;
     }
     for &ch in table.released_inputs.iter() {
-        if (ch as usize) < rec.channels() {
+        if (ch as usize) < rec.channels() && (ch as usize) < table.channels_rec {
             rec.zero_range_channels(m_now, end, ch as usize, 1);
         }
     }
@@ -309,6 +313,7 @@ pub fn run(
             }
         }
         reader.quiescent();
+        MAX_WAKE_NS.fetch_max(hostclock::host_ns().saturating_sub(now), Relaxed);
     }
 }
 
@@ -529,6 +534,7 @@ mod tests {
         h.rec_written_until.store(m + 2000, Release);
         let table = StreamTable {
             rx_latency_samples: 240,
+            channels_rec: 8,
             released_inputs: vec![4u16].into_boxed_slice(),
             ..StreamTable::default()
         };

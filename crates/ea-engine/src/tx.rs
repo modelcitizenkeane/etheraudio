@@ -37,6 +37,11 @@ use crate::config::MAX_TX_CHANNELS;
 use crate::rcu::RcuReader;
 use crate::streams::{StreamTable, TxEntry, TX_FRAMES_PER_PACKET};
 
+/// Longest time one tx wake spent servicing streams (ns), for the load
+/// test report (logged at shutdown). Written with one atomic `fetch_max`
+/// per wake (RT-safe).
+pub static MAX_WAKE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Tx thread period.
 pub const TX_PERIOD_NS: u64 = 1_000_000;
 /// At most this many packets per stream per wake (catch-up after a stall).
@@ -261,6 +266,7 @@ pub fn run(
             }
         }
         reader.quiescent();
+        MAX_WAKE_NS.fetch_max(hostclock::host_ns().saturating_sub(now), Relaxed);
     }
 }
 

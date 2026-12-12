@@ -30,7 +30,7 @@ usage: etheraudiod [--config PATH] [--interface NAME] [--api-bind ADDR]
   --config PATH      config file (created with defaults if missing)
   --interface NAME   network interface (overrides the config file)
   --api-bind ADDR    HTTP API address, e.g. 127.0.0.1:47800 (overrides config)
-  --shm-name NAME    POSIX shared memory name (default /etheraudio-v1 on Linux;
+  --shm-name NAME    POSIX shared memory name (default /etheraudio-v2 on Linux;
                      on macOS this selects POSIX shm instead of the Mach service)
   --no-ptp           do not run PTP; use the free-running local clock
   --log-level LEVEL  error | warn | info | debug | trace (default info)

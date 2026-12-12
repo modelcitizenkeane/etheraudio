@@ -414,6 +414,7 @@ impl Config {
 
     /// Parses JSON text; missing fields take defaults, unknown ones are
     /// ignored (see [`unknown_fields`]).
+    #[cfg(test)]
     pub fn from_json(text: &str) -> Result<Config, ConfigError> {
         serde_json::from_str(text).map_err(|e| ConfigError::Parse(e.to_string()))
     }

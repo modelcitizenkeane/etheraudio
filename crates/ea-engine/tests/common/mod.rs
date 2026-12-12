@@ -183,9 +183,9 @@ impl EngineProc {
         let mut s = TcpStream::connect(("127.0.0.1", self.api_port)).unwrap();
         s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
         s.write_all(request.as_bytes()).unwrap();
-        let mut out = String::new();
-        let _ = s.read_to_string(&mut out);
-        out
+        let mut out = Vec::new();
+        let _ = s.read_to_end(&mut out);
+        String::from_utf8_lossy(&out).into_owned()
     }
 
     /// Opens the engine's shared memory as a client.
@@ -400,7 +400,7 @@ impl FakeDriver {
                         let mut c = from;
                         while c < target {
                             let e = (c + WRITE_CHUNK_FRAMES).min(target);
-                            ring.fill_with(c, (e - c) as usize, 0, 64, |tt, ch| {
+                            ring.fill_with(c, (e - c) as usize, 0, ring.channels(), |tt, ch| {
                                 signal(tt, ch, variant)
                             });
                             h.publish_play_written_until(e);
@@ -465,15 +465,43 @@ pub fn sine_1k(t: u64) -> f32 {
     ((t % 48) as f64 / 48.0 * std::f64::consts::TAU).sin() as f32 * 0.5
 }
 
-/// Base config: no streams, given PTP mode.
+/// Base config (version 2): no sends, given PTP mode.
 pub fn base_config(ptp_mode: &str) -> Value {
     serde_json::json!({
-        "version": 1,
-        "device_name": "EtherAudio",
+        "version": 2,
+        "device_name": "test-mac",
         "interface": LOOPBACK,
         "rx_latency_ms": 5.0,
         "ptp": { "mode": ptp_mode, "domain": 0, "priority1": 250, "priority2": 250 },
-        "tx_streams": [],
-        "rx_streams": []
+        "sends": []
     })
+}
+
+/// A send of a version 2 config: `slots` places, one stream per 8 places
+/// with explicit addresses `dests` (one per part).
+pub fn send_json(id: &str, name: &str, slots: &[u32], dests: &[(&str, u16)]) -> Value {
+    let parts = slots.len().div_ceil(8);
+    assert_eq!(parts, dests.len());
+    let streams: Vec<Value> = (0..parts)
+        .map(|k| {
+            serde_json::json!({ "part": k + 1, "id": format!("{id}.{}", k + 1), "name": null,
+                "dest": dests[k].0, "port": dests[k].1 })
+        })
+        .collect();
+    serde_json::json!({ "id": id, "name": name, "enabled": true, "channels_per_stream": 8,
+        "port": dests[0].1, "slots": slots, "streams": streams })
+}
+
+/// Writes the driver's report into the header like the real driver's
+/// connector tick (SPEC 3, 9.3): values first, then `driver_flags`.
+pub fn driver_report(shm: &PosixShm, play: u32, rec: u32, rec_lat: u32, play_lat: u32, pending: bool) {
+    let h = shm.header();
+    h.driver_heartbeat_ns
+        .store(hostclock::host_ns(), Ordering::Release);
+    h.driver_channels_play.store(play, Ordering::Release);
+    h.driver_channels_rec.store(rec, Ordering::Release);
+    h.driver_rec_latency_frames.store(rec_lat, Ordering::Release);
+    h.driver_play_latency_frames.store(play_lat, Ordering::Release);
+    h.driver_flags
+        .store(2 | u32::from(pending), Ordering::Release);
 }

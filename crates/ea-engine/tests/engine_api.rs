@@ -2,16 +2,18 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! HTTP API behaviour of a running engine (SPEC 7).
+//! HTTP API integration tests (SPEC 7.8, 13.5, 13.6): every endpoint's
+//! success shape and error codes, the Host/Origin/Content-Type guards, the
+//! lock, `if_revision`, the UI files, the region geometry, channel count
+//! changes with the engine restart, the driver report, migration of a
+//! 0.0.1 config file and socket failures.
 
 mod common;
 
 use std::time::Duration;
 
-use common::{base_config, EngineProc, LOOPBACK};
+use common::{base_config, driver_report, EngineProc, FakeDriver, LOOPBACK};
 use serde_json::{json, Value};
-
-const SDP: &str = "v=0\r\no=- 42 1 IN IP4 10.9.8.7\r\ns=Remote desk\r\nc=IN IP4 239.69.222.5/16\r\nt=0 0\r\nm=audio 5240 RTP/AVP 97\r\na=rtpmap:97 L16/48000/4\r\na=ptime:0.250\r\n";
 
 fn keys(v: &Value) -> Vec<String> {
     let mut k: Vec<String> = v.as_object().unwrap().keys().cloned().collect();
@@ -19,416 +21,498 @@ fn keys(v: &Value) -> Vec<String> {
     k
 }
 
+fn has_keys(v: &Value, want: &[&str]) {
+    for k in want {
+        assert!(v.get(k).is_some(), "missing {k} in {v}");
+    }
+}
+
+fn raw_req(e: &EngineProc, method: &str, path: &str, extra: &str, body: &str) -> String {
+    e.raw(&format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len(),
+        p = e.api_port
+    ))
+}
+
+const SDP: &str = "v=0\r\no=- 77 1 IN IP4 10.9.8.7\r\ns=CL5 : 1\r\ni=2 channels: Pastor, Choir\r\nc=IN IP4 239.1.2.3/32\r\nt=0 0\r\nm=audio 5004 RTP/AVP 98\r\na=rtpmap:98 L24/48000/2\r\na=ptime:1\r\na=ts-refclk:ptp=IEEE1588-2008:00-11-22-FF-FE-33-44-55:0\r\n";
+
 #[test]
 fn api_endpoints() {
     let mut cfg = base_config("auto");
-    cfg["tx_streams"] =
-        json!([{ "id": "tx-1", "name": "Main", "first_channel": 1, "channels": 8 }]);
+    cfg["sends"] = json!([common::send_json(
+        "send-1",
+        "Main",
+        &(1..=8).collect::<Vec<_>>(),
+        &[("239.69.1.1", 5004)]
+    )]);
     let mut e = EngineProc::start("api", cfg, &["--no-ptp"]);
 
-    // --- status shape
+    // --- status
     let st = e.get("status");
-    for k in [
-        "version",
-        "hostname",
-        "interface",
-        "ip",
-        "engine_state",
-        "sample_rate",
-        "channels_play",
-        "channels_rec",
-        "uptime_s",
-        "clock",
-        "driver",
-        "tx",
-        "rx",
-    ] {
-        assert!(st.get(k).is_some(), "status lacks {k}: {st}");
-    }
-    assert_eq!(st["version"], "0.0.1");
-    assert_eq!(st["interface"], LOOPBACK);
-    assert_eq!(st["ip"], "127.0.0.1");
-    assert_eq!(st["engine_state"], 1);
-    assert_eq!(st["sample_rate"], 48000);
+    has_keys(
+        &st,
+        &[
+            "version", "hostname", "device_name", "node_id", "node_id_conflict", "interface",
+            "ip", "interface_error", "interface_wireless", "engine_state", "sample_rate",
+            "channels_play", "channels_rec", "channels_configured", "restart_pending",
+            "rx_latency_ms", "playout_latency_ms", "latency", "routing_locked",
+            "config_revision", "uptime_s", "discovered_dropped", "clock", "driver",
+            "tx_bandwidth_mbps", "tx", "rx", "routes",
+        ],
+    );
+    assert_eq!(st["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(st["channels_play"], 64);
-    assert_eq!(st["channels_rec"], 64);
-    for k in [
-        "mode",
-        "role",
-        "locked",
-        "gm_identity",
-        "offset_ns",
-        "mean_path_delay_ns",
-        "epoch",
-    ] {
-        assert!(st["clock"].get(k).is_some(), "clock lacks {k}");
-    }
-    assert_eq!(st["clock"]["role"], "freerun");
-    assert_eq!(st["clock"]["locked"], false);
-    assert_eq!(st["clock"]["mode"], "auto");
-    let gm = st["clock"]["gm_identity"].as_str().unwrap();
-    assert_eq!(gm.len(), 23);
-    assert_eq!(gm.matches('-').count(), 7);
-    assert_eq!(
-        st["driver"],
-        json!({ "connected": false, "io_running": false })
-    );
-    let tx = &st["tx"][0];
-    for k in [
-        "id",
-        "name",
-        "enabled",
-        "dest",
-        "port",
-        "channels",
-        "first_channel",
-        "packets",
-        "bytes",
-        "underruns",
-    ] {
-        assert!(tx.get(k).is_some(), "tx lacks {k}");
-    }
-    // Automatic multicast destination 239.69.{octet4}.{index+1}.
-    assert_eq!(tx["dest"], "239.69.1.1");
-    assert_eq!(tx["port"], 5004);
+    assert_eq!(st["latency"], json!({ "input_frames": 240, "output_frames": 240, "safety_offset_frames": 48 }));
+    assert_eq!(st["tx_bandwidth_mbps"], 9.6);
+    has_keys(&st["tx"][0], &["id", "send", "part", "name", "enabled", "error", "warning", "dest",
+        "port", "channels", "outputs", "bandwidth_mbps", "packets", "bytes", "underruns",
+        "start_silence", "skipped", "send_errors"]);
+    assert_eq!(st["tx"][0]["name"], "Main 1-8");
+    assert_eq!(st["driver"]["connected"], false);
+    assert_eq!(keys(&st["routes"]), ["connecting", "error", "no_audio", "out_of_time", "receiving", "total", "waiting"]);
+    let node = st["node_id"].as_str().unwrap().to_owned();
+    let local = format!("ea-{node}-send-1");
+    let rev0 = st["config_revision"].as_str().unwrap().to_owned();
+    assert!(rev0.ends_with("-0"), "{rev0}");
 
-    // --- config GET / PUT
-    let cfg = e.get("config");
-    assert_eq!(cfg["version"], 1);
-    assert_eq!(cfg["tx_streams"][0]["id"], "tx-1");
-    let mut bad = cfg.clone();
-    bad["tx_streams"][0]["channels"] = json!(9);
-    let (code, v) = e.request("PUT", "config", Some(&bad));
-    assert_eq!(code, 400);
-    assert!(v["error"].as_str().unwrap().contains("channels"), "{v}");
-    let mut bad = cfg.clone();
-    bad["tx_streams"] = json!([cfg["tx_streams"][0], cfg["tx_streams"][0]]);
-    let (code, v) = e.request("PUT", "config", Some(&bad));
-    assert_eq!(code, 400);
-    assert!(v["error"].as_str().unwrap().contains("duplicate"), "{v}");
-    let mut bad = cfg.clone();
-    bad["tx_streams"][0]["dest"] = json!("300.1.1.1");
-    assert_eq!(e.request("PUT", "config", Some(&bad)).0, 400);
-    let mut bad = cfg.clone();
-    bad["tx_streams"][0]["port"] = json!(0);
-    assert_eq!(e.request("PUT", "config", Some(&bad)).0, 400);
-    let mut bad = cfg.clone();
-    bad["rx_streams"] = json!([{ "id": "r", "first_channel": 62, "sdp": SDP }]);
-    let (code, v) = e.request("PUT", "config", Some(&bad));
-    assert_eq!(code, 400, "{v}");
-    let (code, v) = e.request("PUT", "config", Some(&json!({ "version": "one" })));
-    assert_eq!(code, 400, "{v}");
-    let raw = e.raw(&format!(
-        "PUT /api/v1/config HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nContent-Type: application/json\r\nContent-Length: 5\r\nConnection: close\r\n\r\n{{bad}}",
-        p = e.api_port
-    ));
-    assert!(raw.starts_with("HTTP/1.1 400"), "{raw}");
-    let mut good = cfg.clone();
-    good["rx_latency_ms"] = json!(7.5);
-    good["ptp"]["priority1"] = json!(200);
-    let (code, v) = e.request("PUT", "config", Some(&good));
-    assert_eq!(code, 200, "{v}");
-    assert_eq!(v["rx_latency_ms"], 7.5);
-    assert_eq!(e.get("config")["ptp"]["priority1"], 200);
-    let on_disk: Value =
-        serde_json::from_str(&std::fs::read_to_string(e.dir.join("config.json")).unwrap()).unwrap();
-    assert_eq!(on_disk["rx_latency_ms"], 7.5);
+    // --- device
+    let d = e.get("device");
+    has_keys(&d, &["outputs", "inputs", "running", "restart_pending", "rx_latency_ms",
+        "playout_latency_ms", "latency", "core_audio", "warning", "limits"]);
+    assert_eq!(d["latency"]["input_ms"], 6.0);
+    assert_eq!(d["limits"]["channels_max"], 256);
+    for (body, msg) in [
+        (json!({ "rx_latency_ms": 0.1 }), "The receive buffer must be between 0.25 and 100 ms."),
+        (json!({ "playout_latency_ms": 101 }), "The delay at the receiving device must be between 0 and 100 ms."),
+    ] {
+        let (code, v) = e.request("PUT", "device/latency", Some(&body));
+        assert_eq!((code, v["error"].as_str().unwrap()), (400, msg));
+    }
+    assert_eq!(e.request("PUT", "device/latency", Some(&json!({}))).0, 400);
+    let (code, d) = e.request("PUT", "device/latency", Some(&json!({ "playout_latency_ms": 10 })));
+    assert_eq!(code, 200, "{d}");
+    assert_eq!(d["latency"]["output_frames"], 480);
+    assert_eq!(d["warning"], Value::Null);
+    assert_eq!(e.request("PUT", "device/channels", Some(&json!({ "outputs": 0, "inputs": 8 }))).0, 400);
+    let (code, d) = e.request("PUT", "device/channels", Some(&json!({ "outputs": 64, "inputs": 64 })));
+    assert_eq!((code, &d["restart_pending"]), (200, &json!(false)), "unchanged: no restart");
 
-    // --- tx add / patch / remove
-    let (code, v) = e.request(
-        "POST",
-        "tx",
-        Some(&json!({ "name": "Aux", "first_channel": 9, "channels": 2, "dest": "239.69.77.7", "port": 5010 })),
-    );
-    assert_eq!(code, 201, "{v}");
-    assert_eq!(v["id"], "tx-2");
-    assert_eq!(v["enabled"], true);
-    let sdp = v["sdp"].as_str().unwrap();
-    assert!(
-        sdp.contains("s=Aux\r\n") && sdp.contains("m=audio 5010 RTP/AVP 98"),
-        "{sdp}"
-    );
-    assert!(sdp.contains("a=rtpmap:98 L24/48000/2"));
-    let (code, v) = e.request(
-        "POST",
-        "tx",
-        Some(&json!({ "first_channel": 60, "channels": 8 })),
-    );
-    assert_eq!(code, 400, "{v}");
-    let (code, _) = e.request(
-        "POST",
-        "tx",
-        Some(&json!({ "first_channel": 1, "channels": 9 })),
-    );
-    assert_eq!(code, 400);
-    let (code, _) = e.request("POST", "tx", Some(&json!({ "first_channel": 1 })));
-    assert_eq!(code, 400);
-    let (code, v) = e.request(
-        "PATCH",
-        "tx/tx-2",
-        Some(&json!({ "name": "Aux 2", "enabled": false })),
-    );
-    assert_eq!(code, 200, "{v}");
-    assert_eq!(v["name"], "Aux 2");
-    assert_eq!(v["enabled"], false);
-    let (code, _) = e.request("PATCH", "tx/tx-2", Some(&json!({ "channels": 0 })));
-    assert_eq!(code, 400);
-    let (code, _) = e.request("PATCH", "tx/nope", Some(&json!({ "name": "x" })));
-    assert_eq!(code, 404);
-    let st = e.get("status");
-    assert_eq!(st["tx"].as_array().unwrap().len(), 2);
-    assert_eq!(st["tx"][1]["enabled"], false);
-    // Re-enabling after a pause restarts the stream's packet clock rather
-    // than counting the pause as skipped packets.
-    std::thread::sleep(Duration::from_millis(300));
-    let (code, _) = e.request("PATCH", "tx/tx-2", Some(&json!({ "enabled": true })));
+    // --- channel names
+    let (code, n) = e.request("PUT", "channel-names", Some(&json!({ "outputs": { "1": "Kick", "2": "Snare" }, "inputs": { "9": "FOH L" } })));
+    assert_eq!(code, 200, "{n}");
+    assert_eq!(n["outputs"]["2"], "Snare");
+    let (code, n) = e.request("PUT", "channel-names", Some(&json!({ "outputs": { "2": "" } })));
     assert_eq!(code, 200);
-    std::thread::sleep(Duration::from_millis(200));
-    let st = e.get("status");
-    assert_eq!(st["tx"][1]["skipped"], 0, "{}", st["tx"][1]);
-    assert!(st["tx"][1]["packets"].as_u64().unwrap() > 100);
-    let (code, _) = e.request("PATCH", "tx/tx-2", Some(&json!({ "enabled": false })));
-    assert_eq!(code, 200);
+    assert_eq!(n["outputs"], json!({ "1": "Kick" }));
+    assert_eq!(e.request("PUT", "channel-names", Some(&json!({ "inputs": { "65": "x" } }))).0, 400);
+    assert_eq!(e.get("channel-names")["inputs"]["9"], "FOH L");
 
-    // Our streams appear in /discovered as local (disabled ones do not).
-    let d = e
-        .wait_for(Duration::from_secs(3), |e| {
-            let d = e.get("discovered");
-            d.as_array()
-                .unwrap()
-                .iter()
-                .find(|x| x["name"] == "Main" && x["local"] == true)
-                .cloned()
-        })
-        .expect("local stream listed");
-    for k in [
-        "id",
-        "name",
-        "origin_ip",
-        "dest",
-        "port",
-        "channels",
-        "encoding",
-        "sample_rate",
-        "ptime_ms",
-        "local",
-        "last_seen_s",
-        "sdp",
-    ] {
-        assert!(d.get(k).is_some(), "discovered lacks {k}");
-    }
-    assert_eq!(d["channels"], 8);
-    assert_eq!(d["encoding"], "L24");
-    let (code, _) = e.request("DELETE", "tx/tx-2", None);
-    assert_eq!(code, 204);
-    let (code, _) = e.request("DELETE", "tx/tx-2", None);
-    assert_eq!(code, 404);
-
-    // --- rx add / patch / remove
-    let (code, v) = e.request(
-        "POST",
-        "rx",
-        Some(&json!({ "first_channel": 33, "sdp": SDP })),
-    );
-    assert_eq!(code, 201, "{v}");
-    assert_eq!(v["id"], "rx-1");
-    assert_eq!(v["name"], "Remote desk");
-    let (code, v) = e.request(
-        "POST",
-        "rx",
-        Some(&json!({ "first_channel": 1, "sdp": "nonsense" })),
-    );
-    assert_eq!(code, 400, "{v}");
-    let (code, _) = e.request("POST", "rx", Some(&json!({ "first_channel": 1 })));
+    // --- sends
+    let (code, s) = e.request("POST", "sends", Some(&json!({ "name": "Stage Mix", "outputs": "1-20" })));
+    assert_eq!(code, 201, "{s}");
+    has_keys(&s, &["id", "name", "enabled", "channels_per_stream", "port", "slots", "outputs",
+        "channel_count", "empty_places", "bandwidth_mbps", "local_source_key", "streams"]);
+    assert_eq!(s["id"], "send-2");
+    assert_eq!(s["outputs"], "1-20");
+    assert_eq!(s["streams"].as_array().unwrap().len(), 3);
+    assert_eq!(s["streams"][2]["name"], "Stage Mix 17-24");
+    assert_eq!(s["streams"][2]["channels"], 4);
+    has_keys(&s["streams"][0], &["part", "id", "name", "custom_name", "first", "channels", "dest",
+        "port", "outputs", "outputs_text", "bandwidth_mbps", "sdp", "packets", "underruns",
+        "start_silence", "skipped", "send_errors", "error", "warning"]);
+    let sdp0 = s["streams"][0]["sdp"].as_str().unwrap().to_owned();
+    assert!(sdp0.contains("a=x-etheraudio-group:send-2 1 1"), "{sdp0}");
+    assert!(sdp0.contains("a=x-etheraudio-labels:Kick|"), "{sdp0}");
+    let dests: Vec<Value> = s["streams"].as_array().unwrap().iter().map(|x| x["dest"].clone()).collect();
+    assert_eq!(e.request("POST", "sends", Some(&json!({ "name": "stage mix", "outputs": [1] }))).0, 400);
+    assert_eq!(e.request("POST", "sends", Some(&json!({ "name": "X", "outputs": "65" }))).0, 400);
+    assert_eq!(e.request("POST", "sends", Some(&json!({ "name": "X", "outputs": [1], "bogus": 1 }))).0, 400);
+    // add, remove, place, rename.
+    let (code, s) = e.request("PATCH", "sends/send-2", Some(&json!({ "remove_outputs": [3], "add_outputs": "21-24" })));
+    assert_eq!(code, 200, "{s}");
+    assert_eq!(s["empty_places"], json!([3]));
+    assert_eq!(s["channel_count"], 23);
+    let d2: Vec<Value> = s["streams"].as_array().unwrap().iter().map(|x| x["dest"].clone()).collect();
+    assert_eq!(&d2[..3], &dests[..], "addresses never move");
+    assert_eq!(s["streams"][0]["outputs_text"], "1-2, 4-8");
+    let (code, v) = e.request("PATCH", "sends/send-2", Some(&json!({ "place": [{ "position": 4, "output": 40 }] })));
     assert_eq!(code, 400);
-    let (code, _) = e.request(
-        "POST",
-        "rx",
-        Some(&json!({ "first_channel": 1, "discovered_id": "1.2.3.4-5" })),
-    );
-    assert_eq!(code, 404);
-    let (code, _) = e.request(
-        "POST",
-        "rx",
-        Some(&json!({ "first_channel": 62, "sdp": SDP })),
-    );
-    assert_eq!(code, 400, "4 channels from 62 exceed 64");
-    let (code, v) = e.request(
-        "POST",
-        "rx",
-        Some(&json!({ "first_channel": 1, "discovered_id": d["id"] })),
-    );
-    assert_eq!(code, 201, "{v}");
-    assert_eq!(v["id"], "rx-2");
-    let (code, v) = e.request(
-        "PATCH",
-        "rx/rx-1",
-        Some(&json!({ "first_channel": 40, "name": "Desk" })),
-    );
-    assert_eq!(code, 200, "{v}");
-    let st = e.get("status");
-    let r = &st["rx"][0];
-    for k in [
-        "id",
-        "name",
-        "enabled",
-        "first_channel",
-        "channels",
-        "source",
-        "packets",
-        "lost",
-        "late",
-        "early",
-        "malformed",
-        "receiving",
-    ] {
-        assert!(r.get(k).is_some(), "rx lacks {k}");
-    }
-    assert_eq!(r["first_channel"], 40);
-    assert_eq!(r["channels"], 4);
-    assert_eq!(r["receiving"], false);
-    assert!(r["source"].as_str().unwrap().contains("10.9.8.7"));
-    // rx-2 receives our own multicast stream over loopback.
-    let got = e.wait_for(Duration::from_secs(3), |e| {
-        let st = e.get("status");
-        (st["rx"][1]["packets"].as_u64().unwrap() > 100).then_some(st)
-    });
-    assert!(
-        got.is_some(),
-        "own multicast stream not received: {}",
-        e.get("status")
-    );
-    let (code, _) = e.request("PATCH", "rx/rx-2", Some(&json!({ "enabled": false })));
-    assert_eq!(code, 200);
-    let (code, _) = e.request("DELETE", "rx/rx-1", None);
-    assert_eq!(code, 204);
-    let (code, _) = e.request("DELETE", "rx/missing", None);
-    assert_eq!(code, 404);
+    assert_eq!(v["error"], "Place 4 of Stage Mix already carries output 4.");
+    let (code, s) = e.request("PATCH", "sends/send-2", Some(&json!({ "place": [{ "position": 3, "output": 40 }] })));
+    assert_eq!((code, &s["empty_places"]), (200, &json!([])));
+    assert_eq!(e.request("PATCH", "sends/send-2", Some(&json!({ "slots": [1], "add_outputs": [2] }))).0, 400);
+    let (code, s) = e.request("PATCH", "sends/send-2/streams/1", Some(&json!({ "name": "Front" })));
+    assert_eq!((code, &s["streams"][0]["name"]), (200, &json!("Front")));
+    let (code, s) = e.request("PATCH", "sends/send-2/streams/1", Some(&json!({ "name": null })));
+    assert_eq!((code, &s["streams"][0]["custom_name"]), (200, &json!(false)));
+    assert_eq!(e.request("PATCH", "sends/send-2/streams/9", Some(&json!({ "port": 6000 }))).0, 404);
+    let (code, v) = e.request("PATCH", "sends/send-2/streams/1", Some(&json!({ "dest": "239.69.1.1" })));
+    assert_eq!(code, 400, "{v}");
+    assert!(v["error"].as_str().unwrap().contains("Another stream already sends to 239.69.1.1:5004."));
+    let (code, s) = e.request("POST", "sends/send-2/compact", None);
+    assert_eq!(code, 200, "{s}");
+    assert_eq!(e.get("sends/send-2")["name"], "Stage Mix");
+    let all = e.get("sends");
+    assert_eq!(all["sends"].as_array().unwrap().len(), 2);
+    assert!(all["total_bandwidth_mbps"].as_f64().unwrap() > 38.0);
+    assert_eq!(e.request("GET", "sends/nope", None).0, 404);
 
-    // --- meters
+    // --- sources
+    let (code, src) = e.request("POST", "sources", Some(&json!({ "sdp": SDP })));
+    assert_eq!(code, 201, "{src}");
+    has_keys(&src, &["key", "kind", "name", "label", "display_name", "host", "host_key", "local",
+        "present", "remembered", "manual", "state", "clock", "warning", "origin_ip",
+        "last_seen_unix_ms", "packet_time_ms", "min_rx_latency_ms", "channels", "channel_info",
+        "streams"]);
+    assert_eq!(src["channel_info"][1], json!({ "channel": 2, "label": "Choir", "label_source": "sender", "unused": false, "available": true }));
+    assert_eq!(src["min_rx_latency_ms"], 3.0);
+    assert_eq!(src["state"], "waiting");
+    let key = src["key"].as_str().unwrap().to_owned();
+    assert_eq!(e.request("POST", "sources", Some(&json!({ "sdp": "garbage" }))).0, 400);
+    let (code, src) = e.request("PATCH", &format!("sources/{key}"), Some(&json!({ "label": "Desk", "channel_labels": { "1": "Pulpit" } })));
+    assert_eq!(code, 200, "{src}");
+    assert_eq!(src["display_name"], "Desk");
+    assert_eq!(src["channel_info"][0]["label"], "Pulpit");
+    assert_eq!(src["channel_info"][0]["label_source"], "user");
+    assert_eq!(e.request("PATCH", "sources/aes67-nope", Some(&json!({ "label": "x" }))).0, 404);
+    let srcs = e.get("sources");
+    assert_eq!(srcs[0]["key"], local, "this Mac first");
+    // hosts
+    let host_key = srcs.as_array().unwrap().iter().find(|s| s["key"] == key.as_str()).unwrap()["host_key"].as_str().unwrap().to_owned();
+    assert_eq!(host_key, "ip-10.9.8.7");
+    let (code, h) = e.request("PATCH", &format!("hosts/{host_key}"), Some(&json!({ "label": "Yamaha CL5 (FOH)" })));
+    assert_eq!(code, 200, "{h}");
+    assert_eq!((h["label"].as_str(), h["custom_label"].as_bool()), (Some("Yamaha CL5 (FOH)"), Some(true)));
+    let (code, v) = e.request("PATCH", "hosts/local", Some(&json!({ "label": "x" })));
+    assert_eq!((code, v["error"].as_str().unwrap()), (400, "Change this Mac's name in Settings."));
+    assert_eq!(e.request("PATCH", "hosts/ip-1.1.1.1", Some(&json!({ "label": "x" }))).0, 404);
+
+    // --- routes
+    let rev = e.get("routes")["config_revision"].clone();
+    let (code, r) = e.request("POST", "routes/batch", Some(&json!({ "if_revision": rev, "ops": [
+        { "op": "map", "source": local, "first_input": 1 },
+        { "op": "set", "input": 64, "source": key, "channel": 2 },
+        { "op": "map", "source": key, "first_input": 63, "count": 5 },
+    ]})));
+    assert_eq!(code, 200, "{r}");
+    has_keys(&r, &["inputs", "config_revision", "routes", "changed", "before", "mapped", "notes"]);
+    assert_eq!(r["changed"], 10);
+    assert_eq!(r["notes"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(r["mapped"][1], json!({ "source": key, "first_channel": 1, "first_input": 63, "count": 2 }));
+    has_keys(&r["routes"][0], &["input", "source", "channel", "state", "error", "warning"]);
+    // A stale revision is refused and nothing is applied.
+    let (code, v) = e.request("POST", "routes/batch", Some(&json!({ "if_revision": rev, "ops": [{ "op": "clear_all" }] })));
+    assert_eq!(code, 409, "{v}");
+    assert!(v["error"].as_str().unwrap().starts_with("Routing was changed somewhere else"));
+    assert_eq!(v["config_revision"], r["config_revision"]);
+    assert_eq!(e.get("routes")["routes"].as_array().unwrap().len(), 10);
+    let (code, v) = e.request("POST", "routes/batch", Some(&json!({ "ops": [{ "op": "clear_all" }, { "op": "set", "input": 1, "source": "x", "channel": 1 }] })));
+    assert_eq!((code, v["error"].as_str().unwrap()), (400, "ops[1]: no source \"x\""));
+    assert_eq!(e.get("routes")["routes"].as_array().unwrap().len(), 10, "all or nothing");
+    let (code, v) = e.request("POST", "routes/batch", Some(&json!({ "ops": [{ "op": "set", "input": 300, "source": key, "channel": 1 }] })));
+    assert_eq!((code, v["error"].as_str().unwrap()), (400, "ops[0]: Input 300 does not exist. This Mac has 64 inputs."));
+    let (code, r) = e.request("PUT", "routes", Some(&json!({ "routes": [{ "input": 5, "source": key, "channel": 1 }] })));
+    assert_eq!(code, 200, "{r}");
+    assert_eq!(r["routes"].as_array().unwrap().len(), 1);
+    assert_eq!(r["before"].as_array().unwrap().len(), 10);
+    assert_eq!(e.get("routes")["routes"][0]["state"], "waiting");
+
+    // --- matrix
+    let m = e.get("matrix");
+    has_keys(&m, &["revision", "config_revision", "routing_locked", "device_name", "rx_latency_ms", "inputs", "hosts", "sources"]);
+    assert_eq!(m["inputs"].as_array().unwrap().len(), 64);
+    assert_eq!(m["inputs"][8]["name"], "FOH L");
+    assert_eq!(m["inputs"][4]["route"]["source"], key.as_str());
+    assert_eq!(m["hosts"][0]["label"], "This Mac (test-mac)");
+    std::thread::sleep(Duration::from_millis(1100));
+    assert_eq!(e.get("matrix")["revision"], m["revision"], "unchanged without a change");
+    e.request("PUT", "channel-names", Some(&json!({ "inputs": { "5": "Lectern" } })));
+    assert_ne!(e.get("matrix")["revision"], m["revision"]);
+
+    // --- presets
+    let (code, p) = e.request("POST", "presets", Some(&json!({ "name": "Sunday" })));
+    assert_eq!((code, &p["routes"]), (201, &json!(1)));
+    assert_eq!(e.request("POST", "presets", Some(&json!({ "name": "sunday" }))).0, 409);
+    assert_eq!(e.request("POST", "presets", Some(&json!({ "name": "sunday", "replace": true }))).0, 201);
+    e.request("POST", "routes/batch", Some(&json!({ "ops": [{ "op": "clear_all" }, { "op": "set", "input": 7, "source": local, "channel": 2 }] })));
+    let (code, dry) = e.request("POST", "presets/Sunday/apply", Some(&json!({ "dry_run": true })));
+    assert_eq!(code, 200, "{dry}");
+    assert_eq!((dry["added"].as_u64(), dry["removed"].as_u64()), (Some(1), Some(1)));
+    assert_eq!(e.get("routes")["routes"][0]["input"], 7, "dry run changes nothing");
+    let (code, ap) = e.request("POST", "presets/Sunday/apply", None);
+    assert_eq!(code, 200, "{ap}");
+    assert_eq!(ap["before"].as_array().unwrap().len(), 2);
+    assert_eq!(e.get("routes")["routes"][0]["input"], 5);
+    assert_eq!(e.get("presets")["presets"][0], json!({ "name": "sunday", "saved_unix_ms": e.get("presets")["presets"][0]["saved_unix_ms"], "routes": 1 }));
+    assert_eq!(e.request("POST", "presets/none/apply", None).0, 404);
+
+    // --- lock: 423 for everything that changes audio
+    let (code, l) = e.request("PUT", "lock", Some(&json!({ "locked": true })));
+    assert_eq!((code, l), (200, json!({ "locked": true })));
+    let cfg_now = e.get("config");
+    for (m, p, b) in [
+        ("PUT", "config", cfg_now.clone()),
+        ("PUT", "device/channels", json!({ "outputs": 8, "inputs": 8 })),
+        ("PUT", "device/latency", json!({ "rx_latency_ms": 10 })),
+        ("POST", "sends", json!({ "name": "L", "outputs": [1] })),
+        ("PATCH", "sends/send-2", json!({ "enabled": false })),
+        ("POST", "sends/send-2/compact", json!({})),
+        ("PATCH", "sends/send-2/streams/1", json!({ "port": 6000 })),
+        ("DELETE", "sends/send-2", json!({})),
+        ("POST", "sources", json!({ "sdp": SDP })),
+        ("DELETE", &format!("sources/{key}"), json!({})),
+        ("PUT", "routes", json!({ "routes": [] })),
+        ("POST", "routes/batch", json!({ "ops": [] })),
+        ("POST", "presets/Sunday/apply", json!({})),
+        ("POST", "node-id/regenerate", json!({ "confirm": true })),
+    ] {
+        let (code, v) = e.request(m, p, Some(&b));
+        assert_eq!(code, 423, "{m} {p}: {v}");
+        assert_eq!(v["error"], "Routing is locked. Unlock it in Settings or from the EtherAudio menu.");
+    }
+    // Still allowed while locked.
+    assert_eq!(e.request("PUT", "channel-names", Some(&json!({ "inputs": { "6": "x" } }))).0, 200);
+    assert_eq!(e.request("PATCH", &format!("hosts/{host_key}"), Some(&json!({ "label": null }))).0, 200);
+    assert_eq!(e.request("PATCH", &format!("sources/{key}"), Some(&json!({ "label": null }))).0, 200);
+    assert_eq!(e.request("POST", "presets", Some(&json!({ "name": "Locked" }))).0, 201);
+    assert_eq!(e.request("DELETE", "presets/Locked", None).0, 204);
+    assert_eq!(e.get("lock"), json!({ "locked": true }));
+    assert_eq!(e.request("PUT", "lock", Some(&json!({ "locked": false }))).0, 200);
+
+    // --- node id
+    assert_eq!(e.request("POST", "node-id/regenerate", Some(&json!({}))).0, 400);
+    e.request("POST", "routes/batch", Some(&json!({ "ops": [{ "op": "set", "input": 9, "source": local, "channel": 1 }] })));
+    let (code, v) = e.request("POST", "node-id/regenerate", Some(&json!({ "confirm": true })));
+    assert_eq!(code, 200, "{v}");
+    let new_node = v["node_id"].as_str().unwrap();
+    assert_ne!(new_node, node);
+    let r9 = e.get("routes")["routes"].as_array().unwrap().iter().find(|r| r["input"] == 9).unwrap().clone();
+    assert_eq!(r9["source"], format!("ea-{new_node}-send-1"));
+    let mut c = e.get("config");
+    c["node_id"] = json!("0000000000000000");
+    assert_eq!(e.request("PUT", "config", Some(&c)).0, 400, "node_id is not changed by PUT");
+
+    // --- config
+    let mut c = e.get("config");
+    assert_eq!(c["version"], 2);
+    c["device_name"] = json!("Booth");
+    let (code, v) = e.request("PUT", "config", Some(&c));
+    assert_eq!((code, &v["device_name"]), (200, &json!("Booth")));
+    c["bogus"] = json!(1);
+    assert_eq!(e.request("PUT", "config", Some(&c)).0, 400, "unknown field");
+    let mut c = e.get("config");
+    c["api"]["bind"] = json!("127.0.0.1:47999");
+    assert_eq!(e.request("PUT", "config", Some(&c)).0, 400);
+
+    // --- delete send with local routes
+    let (code, v) = e.request("DELETE", "sends/send-1", None);
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["removed_routes"], 1);
+    assert_eq!(v["before"][0]["input"], 9);
+    assert_eq!(e.request("DELETE", "sends/send-1", None).0, 404);
+
+    // --- discovered, meters, removed endpoints, methods
+    assert!(e.get("discovered").is_array());
     let m = e.get("meters");
-    assert_eq!(keys(&m), vec!["play".to_string(), "rec".to_string()]);
     assert_eq!(m["play"].as_array().unwrap().len(), 64);
-    assert!(m["play"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .all(|v| v.as_f64() == Some(-120.0)));
-
-    // --- methods and paths
+    assert_eq!(m["rec"].as_array().unwrap().len(), 64);
+    for p in ["tx", "rx", "tx/tx-1", "rx/x"] {
+        let (code, v) = e.request("GET", p, None);
+        assert_eq!(code, 410, "{p}");
+        assert_eq!(v["error"], "This endpoint was removed in 0.0.2. Use /api/v1/sends and /api/v1/routes.");
+    }
     assert_eq!(e.request("POST", "status", Some(&json!({}))).0, 405);
+    assert_eq!(e.request("DELETE", "routes", None).0, 405);
     assert_eq!(e.request("GET", "nothing", None).0, 404);
 
-    // --- web UI
-    let index = e.raw(&format!(
-        "GET / HTTP/1.1\r\nHost: localhost:{}\r\nConnection: close\r\n\r\n",
-        e.api_port
-    ));
-    assert!(index.starts_with("HTTP/1.1 200"), "{index}");
-    assert!(index
-        .to_ascii_lowercase()
-        .contains("content-type: text/html"));
+    // --- web UI: exactly the listed files with their types and headers
     for (path, ct) in [
-        ("/app.js", "application/javascript"),
-        ("/style.css", "text/css"),
+        ("/", "text/html; charset=utf-8"),
+        ("/index.html", "text/html; charset=utf-8"),
+        ("/app.js", "text/javascript; charset=utf-8"),
+        ("/matrix.js", "text/javascript; charset=utf-8"),
+        ("/style.css", "text/css; charset=utf-8"),
+        ("/brand/brand.css", "text/css; charset=utf-8"),
+        ("/brand/wordmark.svg", "image/svg+xml; charset=utf-8"),
+        ("/brand/symbol-32.png", "image/png"),
+        ("/brand/symbol-64.png", "image/png"),
+        ("/brand/symbol-128.png", "image/png"),
     ] {
-        let r = e.raw(&format!(
-            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
-            e.api_port
-        ));
+        let r = raw_req(&e, "GET", path, "", "");
         assert!(r.starts_with("HTTP/1.1 200"), "{path}: {r}");
-        assert!(
-            r.to_ascii_lowercase()
-                .contains(&format!("content-type: {ct}")),
-            "{path}"
-        );
+        let lower = r.to_ascii_lowercase();
+        assert!(lower.contains(&format!("content-type: {ct}")), "{path}");
+        assert!(lower.contains("content-security-policy: default-src 'self'; img-src 'self' data:; style-src 'self'; script-src 'self'; connect-src 'self'; frame-ancestors 'none'"), "{path}");
+        assert!(lower.contains("x-frame-options: deny") && lower.contains("cache-control: no-store") && lower.contains("x-content-type-options: nosniff"));
     }
+    assert!(raw_req(&e, "GET", "/brand/other.png", "", "").starts_with("HTTP/1.1 404"));
+    assert!(raw_req(&e, "GET", "/test/e2e-real.js", "", "").starts_with("HTTP/1.1 404"));
 
-    // --- Host / Origin / Content-Type guards
-    let evil = e.raw(&format!(
-        "GET /api/v1/status HTTP/1.1\r\nHost: evil.example:{}\r\nConnection: close\r\n\r\n",
-        e.api_port
-    ));
+    // --- Host / Origin / Content-Type guards on mutating endpoints
+    let evil = e.raw(&format!("GET /api/v1/status HTTP/1.1\r\nHost: evil.example:{}\r\nConnection: close\r\n\r\n", e.api_port));
     assert!(evil.starts_with("HTTP/1.1 403"), "{evil}");
-    let no_port =
-        e.raw("GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
-    assert!(no_port.starts_with("HTTP/1.1 403"), "{no_port}");
-    let body = r#"{"first_channel":1,"channels":2}"#;
-    let origin = e.raw(&format!(
-        "POST /api/v1/tx HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nOrigin: http://evil.example\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len(),
-        p = e.api_port
-    ));
-    assert!(origin.starts_with("HTTP/1.1 403"), "{origin}");
-    let plain = e.raw(&format!(
-        "POST /api/v1/tx HTTP/1.1\r\nHost: 127.0.0.1:{p}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len(),
-        p = e.api_port
-    ));
-    assert!(plain.starts_with("HTTP/1.1 415"), "{plain}");
-    let same_origin = e.raw(&format!(
-        "POST /api/v1/tx HTTP/1.1\r\nHost: localhost:{p}\r\nOrigin: http://localhost:{p}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-        body.len(),
-        p = e.api_port
-    ));
-    assert!(same_origin.starts_with("HTTP/1.1 201"), "{same_origin}");
-    assert_eq!(e.get("config")["tx_streams"].as_array().unwrap().len(), 2);
+    let body = r#"{"ops":[]}"#;
+    for path in ["/api/v1/routes/batch", "/api/v1/presets", "/api/v1/lock", "/api/v1/sends"] {
+        let r = raw_req(&e, "POST", path, "Origin: http://evil.example\r\nContent-Type: application/json\r\n", body);
+        assert!(r.starts_with("HTTP/1.1 403"), "{path}: {r}");
+        let r = raw_req(&e, "POST", path, "Content-Type: text/plain\r\n", body);
+        assert!(r.starts_with("HTTP/1.1 415"), "{path}: {r}");
+    }
+    let ok = raw_req(&e, "POST", "/api/v1/routes/batch", &format!("Origin: http://localhost:{}\r\nContent-Type: application/json\r\n", e.api_port), body);
+    assert!(ok.starts_with("HTTP/1.1 200"), "{ok}");
+    // Percent-decoded keys and names with dots.
+    let (code, _) = e.request("GET", "sends/send%2D2", None);
+    assert_eq!(code, 200);
 
-    // --- clean shutdown
     let shm = e.shm();
-    let status = e.terminate();
-    assert!(status.success(), "exit {status}");
-    assert_eq!(
-        shm.header()
-            .engine_state
-            .load(std::sync::atomic::Ordering::Acquire),
-        0
+    assert!(e.terminate().success());
+    assert_eq!(shm.header().engine_state.load(std::sync::atomic::Ordering::Acquire), 0);
+}
+
+#[test]
+fn region_geometry_and_driver_report() {
+    let mut cfg = base_config("auto");
+    cfg["channels"] = json!({ "outputs": 8, "inputs": 4 });
+    let e = EngineProc::start("geom", cfg, &["--no-ptp"]);
+    let shm = e.shm();
+    let h = shm.header();
+    assert_eq!(h.total_size.load(std::sync::atomic::Ordering::Relaxed), 790_528);
+    assert_eq!(shm.view().geometry(), (8, 4));
+    let st = e.get("status");
+    assert_eq!((st["channels_play"].as_u64(), st["channels_rec"].as_u64()), (Some(8), Some(4)));
+    let m = e.get("meters");
+    assert_eq!(m["play"].as_array().unwrap().len(), 8);
+    assert_eq!(m["rec"].as_array().unwrap().len(), 4);
+    assert_eq!(e.get("matrix")["inputs"].as_array().unwrap().len(), 4);
+    // A driver that reports the region's settings is in sync; one with a
+    // change pending is updating.
+    driver_report(&shm, 8, 4, 240, 240, false);
+    let d = e.get("status")["driver"].clone();
+    assert_eq!(d, json!({ "connected": true, "io_running": false, "channels_play": 8,
+        "channels_rec": 4, "rec_latency_frames": 240, "play_latency_frames": 240,
+        "updating": false, "in_sync": true }));
+    driver_report(&shm, 8, 4, 240, 240, true);
+    let d = e.get("status")["driver"].clone();
+    assert_eq!((d["updating"].as_bool(), d["in_sync"].as_bool()), (Some(true), Some(false)));
+    // A latency change makes the driver out of step until it reports it.
+    driver_report(&shm, 8, 4, 240, 240, false);
+    e.request("PUT", "device/latency", Some(&json!({ "rx_latency_ms": 10 })));
+    assert_eq!(h.rec_latency_frames(), 480);
+    let dev = e.get("device");
+    assert_eq!(dev["core_audio"]["in_sync"], false);
+    assert_eq!(dev["core_audio"]["input_latency_frames"], 240);
+    driver_report(&shm, 8, 4, 480, 240, false);
+    assert_eq!(e.get("device")["core_audio"]["in_sync"], true);
+}
+
+#[test]
+fn channel_count_change_restarts_the_engine() {
+    let mut cfg = base_config("auto");
+    cfg["sends"] = json!([common::send_json(
+        "send-1",
+        "Main",
+        &(1..=16).collect::<Vec<_>>(),
+        &[("239.69.1.1", 5004), ("239.69.1.2", 5004)]
+    )]);
+    cfg["channel_names"] = json!({ "outputs": { "12": "Sax" }, "inputs": {} });
+    let mut e = EngineProc::start("chans", cfg, &["--no-ptp"]);
+    let node = e.get("status")["node_id"].as_str().unwrap().to_owned();
+    let local = format!("ea-{node}-send-1");
+    e.request("POST", "routes/batch", Some(&json!({ "ops": [
+        { "op": "set", "input": 40, "source": local, "channel": 1 },
+        { "op": "set", "input": 2, "source": local, "channel": 2 }] })));
+    let (code, v) = e.request("PUT", "device/channels", Some(&json!({ "outputs": 10, "inputs": 32 })));
+    assert_eq!(code, 409, "{v}");
+    assert_eq!(v["error"], "Some routes and sends use channels that would no longer exist.");
+    assert_eq!(v["conflicts"]["routes"], json!([40]));
+    assert_eq!(v["conflicts"]["send_outputs"], json!([{ "send": "send-1", "outputs": [11, 12, 13, 14, 15, 16] }]));
+    assert_eq!(v["conflicts"]["names"], json!({ "outputs": 1, "inputs": 0 }));
+    assert_eq!(e.get("status")["restart_pending"], false);
+    let (code, d) = e.request("PUT", "device/channels", Some(&json!({ "outputs": 10, "inputs": 32, "prune": true })));
+    assert_eq!(code, 200, "{d}");
+    assert_eq!(d["restart_pending"], true);
+    assert_eq!((d["outputs"].as_u64(), d["running"]["outputs"].as_u64()), (Some(10), Some(64)));
+    let saved: Value = serde_json::from_str(&std::fs::read_to_string(e.dir.join("config.json")).unwrap()).unwrap();
+    assert_eq!(saved["channels"], json!({ "outputs": 10, "inputs": 32 }));
+    assert_eq!(saved["routes"].as_array().unwrap().len(), 1);
+    assert_eq!(saved["sends"][0]["slots"].as_array().unwrap().len(), 10);
+    assert_eq!(saved["channel_names"]["outputs"], json!({}));
+    // The engine exits non-zero about 500 ms later (launchd restarts it).
+    let st = e.wait_exit(Duration::from_secs(5)).unwrap_or_else(|| panic!("no restart:\n{}", e.log()));
+    assert_eq!(st.code(), Some(1));
+    assert!(e.log().contains("channel counts changed; exiting so the engine restarts with 10 outputs and 32 inputs"), "{}", e.log());
+}
+
+/// The owner's verified 0.0.1 loop (TX outputs 1-8 multicast, RX of its
+/// own stream on inputs 9-16) as a 0.0.1 config file: after migration the
+/// routes come from "This Mac" and are receiving.
+#[test]
+fn migrated_0_0_1_loop_keeps_receiving() {
+    let port = common::free_udp_port();
+    let sid = ea_core::sdp::session_id_for("tx-1");
+    let sdp = format!(
+        "v=0\r\no=- {sid} 1 IN IP4 127.0.0.1\r\ns=box 1-8\r\nc=IN IP4 239.69.88.1/16\r\nt=0 0\r\n\
+         m=audio {port} RTP/AVP 98\r\nc=IN IP4 239.69.88.1/16\r\na=rtpmap:98 L24/48000/8\r\n\
+         a=framecount:48\r\na=ptime:1\r\na=mediaclk:direct=0\r\na=recvonly\r\n\
+         a=source-filter: incl IN IP4 239.69.88.1 127.0.0.1\r\n"
     );
+    let v1 = json!({
+        "version": 1, "device_name": "EtherAudio", "interface": LOOPBACK, "rx_latency_ms": 5.0,
+        "ptp": { "mode": "auto", "domain": 0, "priority1": 250, "priority2": 250 },
+        "tx_streams": [{ "id": "tx-1", "name": "box 1-8", "enabled": true, "first_channel": 1,
+                         "channels": 8, "dest": "239.69.88.1", "port": port }],
+        "rx_streams": [{ "id": "rx-1", "name": "loop", "enabled": true, "first_channel": 9, "sdp": sdp }]
+    });
+    let e = EngineProc::start("migrate", v1, &["--no-ptp"]);
+    assert!(e.dir.join("config.json.v1-backup").exists());
+    let c = e.get("config");
+    assert_eq!(c["version"], 2);
+    assert_eq!(c["sends"][0]["streams"][0]["name"], "box 1-8");
+    assert_eq!(c["sources"], json!([]));
+    let node = c["node_id"].as_str().unwrap();
+    let routes = c["routes"].as_array().unwrap();
+    assert_eq!(routes.len(), 8);
+    assert_eq!(routes[0], json!({ "input": 9, "source": format!("ea-{node}-tx-1"), "channel": 1 }));
+    let _driver = FakeDriver::start(&e.shm_name, |t, ch, _| common::noise(t, ch as u64));
+    let got = e.wait_for(Duration::from_secs(8), |e| {
+        let r = e.get("routes");
+        r["routes"].as_array().unwrap().iter().all(|x| x["state"] == "receiving").then_some(r)
+    });
+    assert!(got.is_some(), "{}", e.get("routes"));
+    assert_eq!(e.get("matrix")["sources"][0]["display_name"], "box");
 }
 
 #[test]
 fn invalid_config_file_is_moved_aside_and_args_checked() {
-    // API-5: a bad config file must not keep the daemon (and its API) down;
-    // it is renamed and the engine starts with defaults.
     let dir = std::env::temp_dir().join(format!("ea-it-badcfg-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("config.json");
-    let bad = r#"{"version":1,"tx_streams":[{"id":"a","channels":12}]}"#;
+    let bad = r#"{"version":2,"channels":{"outputs":300,"inputs":2}}"#;
     std::fs::write(&path, bad).unwrap();
     let api_port = common::free_tcp_port();
     let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_etheraudiod"))
         .args([
-            "--config",
-            path.to_str().unwrap(),
-            "--interface",
-            LOOPBACK,
-            "--shm-name",
-            &format!("/eait-bad-{}", std::process::id()),
-            "--api-bind",
-            &format!("127.0.0.1:{api_port}"),
-            "--no-ptp",
+            "--config", path.to_str().unwrap(), "--interface", LOOPBACK,
+            "--shm-name", &format!("/eait-bad-{}", std::process::id()),
+            "--api-bind", &format!("127.0.0.1:{api_port}"), "--no-ptp",
         ])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    let agent = ureq::AgentBuilder::new()
-        .timeout(Duration::from_secs(2))
-        .build();
+    let agent = ureq::AgentBuilder::new().timeout(Duration::from_secs(2)).build();
     let t0 = std::time::Instant::now();
     let status: Value = loop {
-        if let Ok(r) = agent
-            .get(&format!("http://127.0.0.1:{api_port}/api/v1/status"))
-            .call()
-        {
+        if let Ok(r) = agent.get(&format!("http://127.0.0.1:{api_port}/api/v1/status")).call() {
             break r.into_json().unwrap();
         }
         assert!(child.try_wait().unwrap().is_none(), "engine exited");
         assert!(t0.elapsed() < Duration::from_secs(10), "API never came up");
         std::thread::sleep(Duration::from_millis(50));
     };
-    assert_eq!(status["tx"].as_array().unwrap().len(), 1);
+    assert_eq!(status["tx"].as_array().unwrap().len(), 1, "initial config with send-1");
     let moved: Vec<_> = std::fs::read_dir(&dir)
         .unwrap()
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
@@ -436,162 +520,98 @@ fn invalid_config_file_is_moved_aside_and_args_checked() {
         .collect();
     assert_eq!(moved.len(), 1, "{moved:?}");
     assert_eq!(std::fs::read_to_string(dir.join(&moved[0])).unwrap(), bad);
-    let now: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    assert_eq!(now["tx_streams"][0]["id"], "tx-1");
     // SAFETY: signalling our child process.
     unsafe { libc::kill(child.id() as i32, libc::SIGTERM) };
     let out = child.wait_with_output().unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(String::from_utf8_lossy(&out.stderr).contains("channels"));
-
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_etheraudiod"))
-        .arg("--bogus")
-        .output()
-        .unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("between 1 and 256"));
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_etheraudiod")).arg("--bogus").output().unwrap();
     assert_eq!(out.status.code(), Some(2));
-    // API-9: only 127.0.0.1 is accepted for the API.
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_etheraudiod"))
         .args(["--api-bind", "127.0.0.2:47815"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
-    let out = std::process::Command::new(env!("CARGO_BIN_EXE_etheraudiod"))
-        .arg("--version")
-        .output()
-        .unwrap();
-    assert!(out.status.success());
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_etheraudiod")).arg("--version").output().unwrap();
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
-        "etheraudiod 0.0.1"
+        format!("etheraudiod {}", env!("CARGO_PKG_VERSION"))
     );
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
-fn other_streams_keep_running_when_a_socket_fails() {
-    // API-1: occupy a UDP port without SO_REUSEPORT so the engine cannot
-    // bind it. Only that stream is affected; the config is never altered.
+fn routes_show_socket_errors_and_recover() {
+    // Occupy a UDP port without SO_REUSEPORT so the engine cannot bind it:
+    // only that subscription is affected and it is retried.
     let blocker = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
     let port = blocker.local_addr().unwrap().port();
     let sdp = format!(
         "v=0\r\no=- 7 1 IN IP4 10.1.1.1\r\ns=Blocked\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\nm=audio {port} RTP/AVP 98\r\na=rtpmap:98 L24/48000/2\r\na=ptime:1\r\n"
     );
     let mut cfg = base_config("auto");
-    cfg["tx_streams"] = json!([
-        { "id": "tx-1", "name": "T", "first_channel": 1, "channels": 2, "dest": "127.0.0.1", "port": 5999 },
-        { "id": "tx-2", "name": "U", "first_channel": 3, "channels": 2, "dest": "127.0.0.1", "port": 5998 }
-    ]);
-    cfg["rx_streams"] = json!([{ "id": "rx-1", "name": "R", "first_channel": 1, "sdp": sdp }]);
+    cfg["sends"] = json!([common::send_json("send-1", "T", &[1, 2], &[("127.0.0.1", 5999)])]);
     let mut e = EngineProc::start("degraded", cfg, &["--no-ptp"]);
+    let (code, s) = e.request("POST", "sources", Some(&json!({ "sdp": sdp })));
+    assert_eq!(code, 201, "{s}");
+    let key = s["key"].as_str().unwrap();
+    e.request("POST", "routes/batch", Some(&json!({ "ops": [{ "op": "set", "input": 1, "source": key, "channel": 1 }] })));
+    let r = &e.get("routes")["routes"][0];
+    assert_eq!(r["state"], "error", "{r}");
+    assert!(r["error"].as_str().unwrap().contains(&port.to_string()), "{r}");
     std::thread::sleep(Duration::from_millis(300));
     let st = e.get("status");
-    assert_eq!(st["rx"][0]["enabled"], true, "{st}");
-    assert!(
-        st["rx"][0]["error"].as_str().unwrap().contains("rx-1"),
-        "{st}"
-    );
-    assert_eq!(st["tx"][0]["enabled"], true, "{st}");
-    assert!(st["tx"][0]["error"].is_null(), "{st}");
     assert!(st["tx"][0]["packets"].as_u64().unwrap() > 50, "{st}");
-    // An unrelated edit saves the user's flags, not a degraded copy.
-    let (code, v) = e.request("PATCH", "tx/tx-2", Some(&json!({ "name": "Aux renamed" })));
-    assert_eq!(code, 200, "{v}");
-    let on_disk: Value =
-        serde_json::from_str(&std::fs::read_to_string(e.dir.join("config.json")).unwrap()).unwrap();
-    assert_eq!(on_disk["tx_streams"][0]["enabled"], true);
-    assert_eq!(on_disk["tx_streams"][1]["enabled"], true);
-    assert_eq!(on_disk["tx_streams"][1]["name"], "Aux renamed");
-    assert_eq!(on_disk["rx_streams"][0]["enabled"], true);
-    // Once the port is free the stream is retried and starts by itself.
     drop(blocker);
     let ok = e.wait_for(Duration::from_secs(12), |e| {
-        let st = e.get("status");
-        st["rx"][0]["error"].is_null().then_some(())
+        (e.get("routes")["routes"][0]["state"] != "error").then_some(())
     });
-    assert!(ok.is_some(), "rx-1 never recovered:\n{}", e.log());
+    assert!(ok.is_some(), "never recovered:\n{}", e.log());
     assert!(e.terminate().success());
 }
 
 #[test]
-fn auto_destinations_are_resolved_once_and_validated() {
-    // SPEC 7: an empty dest is resolved to the lowest free 239.69.{o4}.n
-    // when the stream is created and saved, so deleting another stream
-    // never moves it.
-    let mut cfg = base_config("auto");
-    cfg["tx_streams"] = json!([
-        { "id": "tx-1", "name": "A", "first_channel": 1, "channels": 2 },
-        { "id": "tx-2", "name": "B", "first_channel": 3, "channels": 2 }
-    ]);
-    let mut e = EngineProc::start("autodest", cfg, &["--no-ptp"]);
+fn auto_destinations_are_resolved_once() {
+    let mut e = EngineProc::start("autodest", base_config("auto"), &["--no-ptp"]);
     let on_disk = |e: &EngineProc| -> Value {
         serde_json::from_str(&std::fs::read_to_string(e.dir.join("config.json")).unwrap()).unwrap()
     };
-    let d = on_disk(&e);
-    assert_eq!(d["tx_streams"][0]["dest"], "239.69.1.1");
-    assert_eq!(d["tx_streams"][1]["dest"], "239.69.1.2");
-    let (code, _) = e.request("DELETE", "tx/tx-1", None);
-    assert_eq!(code, 204);
-    let st = e.get("status");
-    assert_eq!(st["tx"][0]["id"], "tx-2");
-    assert_eq!(st["tx"][0]["dest"], "239.69.1.2");
-    // A new automatic stream takes the freed .1 and is returned concrete.
-    let (code, v) = e.request(
-        "POST",
-        "tx",
-        Some(&json!({ "first_channel": 5, "channels": 2 })),
-    );
-    assert_eq!(code, 201, "{v}");
-    assert_eq!(v["dest"], "239.69.1.1");
-    assert_eq!(on_disk(&e)["tx_streams"][1]["dest"], "239.69.1.1");
-    // Duplicate (dest, port), reserved groups/ports and blank names fail.
-    for body in [
-        json!({ "first_channel": 7, "channels": 2, "dest": "239.69.1.2" }),
-        json!({ "first_channel": 7, "channels": 2, "dest": "239.255.255.255", "port": 9875 }),
-        json!({ "first_channel": 7, "channels": 2, "dest": "224.0.1.129" }),
-        json!({ "first_channel": 7, "channels": 2, "name": "  " }),
-    ] {
-        let (code, v) = e.request("POST", "tx", Some(&body));
-        assert_eq!(code, 400, "{body} -> {v}");
+    for (name, outs) in [("A", "1-2"), ("B", "3-4")] {
+        let (code, v) = e.request("POST", "sends", Some(&json!({ "name": name, "outputs": outs })));
+        assert_eq!(code, 201, "{v}");
     }
-    let (code, v) = e.request("PATCH", "tx/tx-2", Some(&json!({ "name": "" })));
-    assert_eq!(code, 400, "{v}");
-    // PATCH dest "" re-resolves to a free automatic address.
-    let (code, v) = e.request("PATCH", "tx/tx-2", Some(&json!({ "dest": "" })));
-    assert_eq!(code, 200, "{v}");
-    assert_eq!(v["dest"], "239.69.1.2");
-    // api.bind cannot be moved away from the default through the API.
-    let mut c = e.get("config");
-    c["api"]["bind"] = json!("127.0.0.1:47999");
-    let (code, v) = e.request("PUT", "config", Some(&c));
-    assert_eq!(code, 400, "{v}");
+    // Other engines of this test run announce groups on the same
+    // loopback (SAP), which automatic addresses avoid: check the rules,
+    // not fixed numbers.
+    let d = on_disk(&e);
+    let a = d["sends"][0]["streams"][0]["dest"].as_str().unwrap().to_owned();
+    let b = d["sends"][1]["streams"][0]["dest"].as_str().unwrap().to_owned();
+    assert!(a.starts_with("239.69.1.") && b.starts_with("239.69.1.") && a != b, "{d}");
+    assert_eq!(e.request("DELETE", "sends/send-1", None).0, 200);
+    assert_eq!(e.get("sends/send-2")["streams"][0]["dest"], b.as_str(), "never moves");
+    assert_eq!(on_disk(&e)["retired_streams"][0]["dest"], a.as_str());
+    // A new send does not get the retired address of the deleted one.
+    let (code, v) = e.request("POST", "sends", Some(&json!({ "name": "C", "outputs": [5] })));
+    assert_eq!(code, 201, "{v}");
+    assert_eq!(v["id"], "send-3");
+    let c = v["streams"][0]["dest"].as_str().unwrap();
+    assert!(c != a && c != b, "{v}");
     assert!(e.terminate().success());
 }
 
-/// F4: changing `interface` through the API makes netwatch restart the
-/// engine (exit status 1, launchd starts it again) when the new name is an
-/// available interface, unless `--interface` overrides the config.
+/// Changing `interface` through the API makes netwatch restart the engine
+/// (exit status 1) when the new name is an available interface, unless
+/// `--interface` overrides the config.
 #[test]
 fn interface_change_through_api_restarts_engine() {
     let mut e = EngineProc::start_opts("ifchange", base_config("auto"), &["--no-ptp"], false);
     let mut pinned = EngineProc::start("ifpinned", base_config("auto"), &["--no-ptp"]);
-
-    // GET /api/v1/interfaces lists the running interface as selected.
     let list = e.get("interfaces");
     let list = list.as_array().expect("array");
-    let lo = list
-        .iter()
-        .find(|i| i["name"] == LOOPBACK)
-        .unwrap_or_else(|| panic!("no lo in {list:?}"));
+    let lo = list.iter().find(|i| i["name"] == LOOPBACK).unwrap_or_else(|| panic!("no lo in {list:?}"));
     assert_eq!(lo["selected"], true);
-    assert_eq!(lo["ip"], "127.0.0.1");
-    // Configured loopback is the one in use: no problem reported.
     assert_eq!(e.get("status")["interface_error"], Value::Null);
-    let (code, _) = e.request("POST", "interfaces", None);
-    assert_eq!(code, 405);
+    assert_eq!(e.request("POST", "interfaces", None).0, 405);
     let Some(other) = list
         .iter()
         .find(|i| i["loopback"] == false && i["up"] == true)
@@ -601,27 +621,14 @@ fn interface_change_through_api_restarts_engine() {
         eprintln!("no non-loopback IPv4 interface here; skipping the restart check");
         return;
     };
-
     for p in [&e, &pinned] {
         let mut c = p.get("config");
         c["interface"] = json!(other);
         let (code, v) = p.request("PUT", "config", Some(&c));
         assert_eq!(code, 200, "{v}");
     }
-    // Netwatch checks every 3 s.
-    let st = e
-        .wait_exit(Duration::from_secs(12))
-        .unwrap_or_else(|| panic!("engine did not restart:\n{}", e.log()));
+    let st = e.wait_exit(Duration::from_secs(12)).unwrap_or_else(|| panic!("engine did not restart:\n{}", e.log()));
     assert_eq!(st.code(), Some(1), "{}", e.log());
-    assert!(
-        e.log().contains(&format!(
-            "configured network interface {other} is available"
-        )),
-        "{}",
-        e.log()
-    );
-    // With --interface lo the override wins: no restart, and the changed
-    // config is no interface problem (the status follows the override).
     assert!(pinned.wait_exit(Duration::from_millis(3500)).is_none());
     let st = pinned.get("status");
     assert_eq!(st["interface"], LOOPBACK);

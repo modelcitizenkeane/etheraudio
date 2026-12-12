@@ -1083,15 +1083,6 @@ pub fn host_clock<'a>(clocks: impl Iterator<Item = (&'a Source, &'static str)>) 
     }
 }
 
-/// Keys of the sources present now.
-pub fn present_keys(cat: &Catalog) -> HashSet<String> {
-    cat.sources
-        .iter()
-        .filter(|s| s.present)
-        .map(|s| s.key.clone())
-        .collect()
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1179,6 +1170,13 @@ pub(crate) mod tests {
         c
     }
 
+    /// [`base_cfg`] without sends (no local sources).
+    pub fn bare_cfg() -> Config {
+        let mut c = base_cfg();
+        c.sends.clear();
+        c
+    }
+
     pub fn local_parts(c: &Config) -> Vec<LocalPart> {
         let ip = Ipv4Addr::new(10, 0, 0, 20);
         let dests = c.resolved_dests(ip);
@@ -1252,7 +1250,7 @@ pub(crate) mod tests {
 
     #[test]
     fn absent_sources_keep_their_place() {
-        let mut c = base_cfg();
+        let mut c = bare_cfg();
         let a = dante("Pulpit", [10, 0, 0, 40], 1, [239, 1, 1, 1], 2);
         let b = dante("Choir", [10, 0, 0, 40], 2, [239, 1, 1, 2], 2);
         let cat = build(&c, &[], &[a.clone(), b.clone()]);
@@ -1268,7 +1266,7 @@ pub(crate) mod tests {
 
     #[test]
     fn matching_and_moves() {
-        let mut c = base_cfg();
+        let mut c = bare_cfg();
         let a = dante("Pulpit", [10, 0, 0, 40], 1, [239, 1, 1, 1], 2);
         let cat = build(&c, &[], std::slice::from_ref(&a));
         c.sources.push(to_remembered(&cat.sources[0], 1));
@@ -1284,7 +1282,7 @@ pub(crate) mod tests {
         assert_eq!(c.sources[0].origin_ip, "10.0.0.41");
         assert_eq!(build(&c, &[], std::slice::from_ref(&moved)).sources[0].key, key);
         // Ambiguous names do not match.
-        let mut c2 = base_cfg();
+        let mut c2 = bare_cfg();
         let x = dante("Mic", [10, 0, 0, 50], 1, [239, 1, 1, 5], 2);
         let y = dante("Mic", [10, 0, 0, 51], 1, [239, 1, 1, 6], 2);
         let cat = build(&c2, &[], &[x.clone(), y.clone()]);
@@ -1296,7 +1294,7 @@ pub(crate) mod tests {
         let zs = cat.sources.iter().find(|s| s.present).unwrap();
         assert!(!zs.remembered, "ambiguous: new source");
         // Collision suffix: a remembered source holds the computed key.
-        let mut c3 = base_cfg();
+        let mut c3 = bare_cfg();
         let p = dante("Pulpit", [10, 0, 0, 40], 1, [239, 1, 1, 1], 2);
         let mut r = to_remembered(&build(&c3, &[], std::slice::from_ref(&p)).sources[0], 1);
         r.session = Some("other 1".into());
@@ -1312,7 +1310,7 @@ pub(crate) mod tests {
     fn rekey_upgraded_sender() {
         // A 0.0.1 sender's stream remembered as aes67 (part 2 of its send
         // after the upgrade, first 9), routes and presets to it.
-        let mut c = base_cfg();
+        let mut c = bare_cfg();
         let up = ea_part(NODE, "stage-mac", "tx-2", "Band", 2, 8, [10, 0, 0, 31], [239, 69, 31, 2]);
         let mut old = up.stream.clone();
         old.ea = None;
@@ -1350,7 +1348,8 @@ pub(crate) mod tests {
         old.ea = None;
         old.raw = old.generate();
         let old = disc(SdpStream::parse(&old.raw).unwrap());
-        let r = to_remembered(&build(&c, &[], std::slice::from_ref(&old)).sources[0], 1);
+        let cat = build(&c, &[], std::slice::from_ref(&old));
+        let r = to_remembered(cat.sources.iter().find(|s| !s.local).unwrap(), 1);
         let akey = r.key.clone();
         c.sources.push(r);
         c.routes.push(Route { input: 9, source: akey, channel: 3 });
@@ -1362,7 +1361,7 @@ pub(crate) mod tests {
 
     #[test]
     fn node_conflict_warning() {
-        let mut c = base_cfg();
+        let mut c = bare_cfg();
         let a = ea_part(NODE, "stage-mac", "send-1", "Band", 1, 8, [10, 0, 0, 31], [239, 69, 31, 1]);
         let b = ea_part(NODE, "stage-mac", "send-1", "Band", 1, 8, [10, 0, 0, 32], [239, 69, 32, 1]);
         let cat = build(&c, &[], &[a.clone(), b.clone()]);
@@ -1379,7 +1378,7 @@ pub(crate) mod tests {
 
     #[test]
     fn pruning_rules() {
-        let mut c = base_cfg();
+        let mut c = bare_cfg();
         let a = dante("Pulpit", [10, 0, 0, 40], 1, [239, 1, 1, 1], 2);
         let r = to_remembered(&build(&c, &[], std::slice::from_ref(&a)).sources[0], 0);
         c.sources.push(r.clone());
@@ -1429,7 +1428,7 @@ pub(crate) mod tests {
 
     #[test]
     fn deletion_of_unrouted_part_removes_it() {
-        let mut c = base_cfg();
+        let mut c = bare_cfg();
         let p1 = ea_part(NODE, "m", "s", "Band", 1, 8, [10, 0, 0, 31], [239, 69, 31, 1]);
         let p2 = ea_part(NODE, "m", "s", "Band", 2, 4, [10, 0, 0, 31], [239, 69, 31, 2]);
         let cat = build(&c, &[], &[p1.clone(), p2.clone()]);

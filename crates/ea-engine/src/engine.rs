@@ -27,7 +27,6 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use ea_core::hostclock;
 use ea_core::ptp::{ClockIdentity, PtpRole};
-use ea_core::sdp::SdpStream;
 use serde_json::Value;
 
 use crate::clock::{ClockShared, ClockStatus, PtpSettings};
@@ -483,6 +482,7 @@ impl Engine {
     }
 
     /// The current `config_revision`.
+    #[cfg(test)]
     pub fn config_revision(&self) -> String {
         self.revision_string(&self.lock())
     }
@@ -1129,10 +1129,6 @@ impl Engine {
         })
     }
 
-    /// The SDP we announce (or would announce) for a send part.
-    pub fn part_sdp_text(&self, part_id: &str) -> Option<String> {
-        self.snapshot().sdps.get(part_id).cloned()
-    }
 }
 
 /// True if send part `id` is new in `new` or differs from `old` (or its
@@ -1227,11 +1223,6 @@ fn check_api_only_fields(old: &Config, new: &Config) -> Result<(), ApiError> {
         )));
     }
     Ok(())
-}
-
-/// The SDP of a part as parsed, for views.
-pub fn parsed(text: &str) -> Option<SdpStream> {
-    SdpStream::parse(text).ok()
 }
 
 #[cfg(test)]

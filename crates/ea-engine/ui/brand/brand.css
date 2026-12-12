@@ -1,0 +1,55 @@
+/* This Source Code Form is subject to the terms of the Mozilla Public
+ * License, v. 2.0. If a copy of the MPL was not distributed with this
+ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
+
+/* EtherAudio brand values (SPEC 12.9, EtherAudio-Brand-Kit/brand-guide.md).
+ * Loaded after style.css. When the brand kit changes, only this file and
+ * the copied assets in this folder change. Derived tones keep WCAG AA:
+ * text 4.5:1, icons, borders and the focus ring 3:1 (test/contrast.js). */
+
+:root {
+  --brand-band: #080B1D;
+  --brand-band-fg: #F5F7FF;
+  --brand-band-fg-2: #C9CEE6;
+  --brand-gradient: linear-gradient(90deg, #36D8D2 0%, #7776FF 48%, #D45AF2 76%, #FFAB50 100%);
+  --brand-font: "Avenir Next", Avenir, -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+
+  /* light */
+  --bg: #F5F7FF;
+  --panel: #FFFFFF;
+  --panel-2: #ECEFFA;
+  --line: #D6DAEA;
+  --grid: #868CA6;
+  --fg: #080B1D;
+  --fg-2: #3D4260;
+  --fg-3: #565C7A;
+  --accent: #0A62D0;
+  --accent-ink: #FFFFFF;
+  --accent-soft: #DCE8FB;
+  --focus: #5452E0;
+  --warn: #9A5A00;
+  --lead: #5452E0;
+  --hover: #E8ECFA;
+  --m-hot: #E08F1E;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #080B1D;
+    --panel: #10152E;
+    --panel-2: #171D3B;
+    --line: #262D52;
+    --grid: #646C96;
+    --fg: #F5F7FF;
+    --fg-2: #C2C7DE;
+    --fg-3: #A3A9C6;
+    --accent: #36D8D2;
+    --accent-ink: #080B1D;
+    --accent-soft: #123A4A;
+    --focus: #36D8D2;
+    --warn: #FFAB50;
+    --lead: #9D9CFF;
+    --hover: #1A2144;
+    --m-track: #262D52;
+    --m-hot: #FFAB50;
+  }
+}

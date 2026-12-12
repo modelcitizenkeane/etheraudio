@@ -3,7 +3,8 @@
   This Source Code Form is subject to the terms of the Mozilla Public
   License, v. 2.0. If a copy of the MPL was not distributed with this
   file, You can obtain one at https://mozilla.org/MPL/2.0/.
-  EtherAudio routing UI (SPEC 7). No external resources.
+  EtherAudio routing page (SPEC 12). No external resources, no inline
+  scripts or style attributes (CSP).
 -->
 <html lang="en">
 <head>
@@ -11,202 +12,408 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="color-scheme" content="light dark">
 <title>EtherAudio</title>
+<link rel="icon" href="/brand/symbol-64.png" type="image/png">
 <link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/brand/brand.css">
 <script src="/app.js" defer></script>
+<script src="/matrix.js" defer></script>
 </head>
 <body>
+<svg class="sprite" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
+  <symbol id="i-check" viewBox="0 0 16 16"><path d="M3.2 8.6l3.1 3.1 6.5-7.4" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="i-cross" viewBox="0 0 16 16"><path d="M4 4l8 8M12 4l-8 8" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.2" fill="none" stroke="currentColor" stroke-width="1.8"/><path d="M8 4.4V8l2.6 1.6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+  <symbol id="i-excl" viewBox="0 0 16 16"><path fill="currentColor" fill-rule="evenodd" d="M8 1a7 7 0 100 14A7 7 0 108 1zM7 3.6h2v5.4H7zM8 10.4a1.2 1.2 0 100 2.4 1.2 1.2 0 100-2.4z"/></symbol>
+  <symbol id="i-tri" viewBox="0 0 16 16"><path fill="currentColor" fill-rule="evenodd" d="M8 1.2L15.4 14.4H.6zM7.1 5.6h1.8v4.6H7.1zM8 11.2a1 1 0 100 2 1 1 0 100-2z"/></symbol>
+  <symbol id="i-pencil" viewBox="0 0 16 16"><path d="M10.6 2.6l2.8 2.8-7.9 7.9-3.4.6.6-3.4z" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linejoin="round"/></symbol>
+  <symbol id="i-chev" viewBox="0 0 16 16"><path d="M4 6l4 4 4-4" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+  <symbol id="i-dots" viewBox="0 0 16 16"><circle cx="3.5" cy="8" r="1.5" fill="currentColor"/><circle cx="8" cy="8" r="1.5" fill="currentColor"/><circle cx="12.5" cy="8" r="1.5" fill="currentColor"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 16 16"><rect x="3" y="7" width="10" height="7.5" rx="1.5" fill="currentColor"/><path d="M5.2 7V5a2.8 2.8 0 015.6 0v2" fill="none" stroke="currentColor" stroke-width="1.8"/></symbol>
+  <symbol id="i-unlock" viewBox="0 0 16 16"><rect x="3" y="7" width="10" height="7.5" rx="1.5" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M5.2 7V5a2.8 2.8 0 015.5-.7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></symbol>
+  <symbol id="i-dot" viewBox="0 0 16 16"><circle cx="8" cy="8" r="3.4" fill="currentColor"/></symbol>
+  <symbol id="i-same" viewBox="0 0 16 16"><circle cx="8" cy="8" r="6.6" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M5 8.3l2 2 4-4.4" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></symbol>
+</svg>
+
 <a class="skip" href="#main">Skip to content</a>
 
-<header class="top" id="top">
-  <div class="brand">
-    <svg class="logo" viewBox="0 0 32 32" aria-hidden="true" focusable="false">
-      <rect x="1" y="1" width="30" height="30" rx="7" fill="currentColor"/>
-      <path d="M6 16h3l2.5-6 4 12 3-9 2 3H26" fill="none" stroke="var(--panel)" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round"/>
-    </svg>
-    <div class="brand-text">
-      <h1 id="dev-name">EtherAudio</h1>
-      <span class="sub" id="dev-sub">AES67 virtual soundcard</span>
-    </div>
-  </div>
-
-  <dl class="facts">
-    <div><dt>Host</dt><dd id="f-host">—</dd></div>
-    <div><dt>Address</dt><dd id="f-ip" class="mono">—</dd></div>
-    <div><dt>Format</dt><dd id="f-format" class="mono">—</dd></div>
-  </dl>
-
-  <div class="pills">
-    <div class="pill" id="p-clock" data-tone="idle" role="status" aria-live="polite">
-      <span class="dot" aria-hidden="true"></span>
-      <div class="pill-body">
-        <span class="pill-k">PTP clock</span>
-        <span class="pill-v" id="clock-state">—</span>
-      </div>
-      <div class="pill-detail mono" id="clock-detail"></div>
-    </div>
-    <div class="pill" id="p-driver" data-tone="idle" role="status" aria-live="polite">
-      <span class="dot" aria-hidden="true"></span>
-      <div class="pill-body">
-        <span class="pill-k">Driver</span>
-        <span class="pill-v" id="driver-state">—</span>
-      </div>
-    </div>
-  </div>
+<header class="band" id="top">
+  <a class="brand" href="#receive"><img class="brand-symbol" id="brand-symbol" src="/brand/symbol-32.png" srcset="/brand/symbol-64.png 2x" alt="" width="32" height="32"><img class="brand-wordmark" src="/brand/wordmark.svg" alt="EtherAudio" height="40"></a>
+  <span class="on-dev">on <strong id="h-dev">this Mac</strong></span>
+  <ul class="pills" aria-label="Status">
+    <li class="pill" id="pill-clock" data-tone="idle"><span class="dot" aria-hidden="true"></span><span class="pill-t">Clock: -</span></li>
+    <li class="pill" id="pill-dev" data-tone="idle"><span class="dot" aria-hidden="true"></span><span class="pill-t">Audio device: -</span></li>
+    <li class="pill" id="pill-net" data-tone="idle"><span class="dot" aria-hidden="true"></span><span class="pill-t">Network: -</span></li>
+  </ul>
+  <span class="ver" id="h-ver"></span>
+  <button class="lockbtn" id="lock-btn" type="button" aria-pressed="false"><svg class="ic" aria-hidden="true"><use href="#i-unlock"/></svg><span>Routing unlocked</span></button>
 </header>
+<div class="rule" aria-hidden="true"></div>
 
-<div class="banner" id="offline" role="alert" hidden>
-  <strong>Engine not reachable.</strong>
-  <span id="offline-msg">Retrying every second.</span>
+<div class="banners" id="banners">
+  <div class="banner bad" id="b-offline" role="alert" hidden><strong>EtherAudio is not reachable.</strong> <span id="b-offline-msg">Retrying every second.</span></div>
+  <div class="banner info" id="b-restart" role="status" hidden>EtherAudio is restarting to change the channel count. This takes a few seconds.</div>
+  <div class="banner ok" id="b-done" role="status" hidden><span id="b-done-msg"></span> <button class="link" type="button" id="b-done-x">Dismiss</button></div>
+  <div class="banner warn" id="b-iface" role="status" hidden><strong>Network:</strong> <span id="b-iface-msg"></span></div>
+  <div class="banner warn" id="b-wifi" role="status" hidden>This Mac sends and receives audio over Wi-Fi. Use a wired connection for more than a few channels.</div>
+  <div class="banner warn" id="b-conflict" role="status" hidden><strong>Another Mac uses this Mac's EtherAudio identity</strong> (<span id="b-conflict-msg"></span>). One of them was probably copied from the other. <a href="#settings" id="b-conflict-go">Make a new identity in Settings</a>.</div>
+  <div class="banner warn" id="b-sync" role="status" hidden>The audio device has not picked up the change yet. If this stays, choose "Restart Core Audio" in the EtherAudio menu bar menu.</div>
 </div>
 
-<div class="banner" id="if-warn" role="status" hidden><strong>Network interface:</strong> <span id="if-warn-msg"></span></div>
+<nav class="tabs" role="tablist" aria-label="Sections">
+  <button role="tab" id="t-receive" aria-controls="tab-receive" data-tab="receive" type="button">Receive into this Mac</button>
+  <button role="tab" id="t-send" aria-controls="tab-send" data-tab="send" type="button">Send from this Mac</button>
+  <button role="tab" id="t-presets" aria-controls="tab-presets" data-tab="presets" type="button">Presets</button>
+  <button role="tab" id="t-settings" aria-controls="tab-settings" data-tab="settings" type="button">Settings</button>
+  <button role="tab" id="t-status" aria-controls="tab-status" data-tab="status" type="button">Status</button>
+</nav>
 
-<main id="main">
-  <section class="panel" id="sec-map" aria-labelledby="h-map">
-    <div class="sec-head">
-      <h2 id="h-map">Channel map</h2>
-      <span class="hint">Who covers each device channel, with peak level (last 100 ms)</span>
-      <div class="scale" aria-hidden="true">
-        <span>−60</span><i class="sc-ok"></i><span>−18</span><i class="sc-hot"></i><span>−3</span><i class="sc-clip"></i><span>0 dBFS</span>
+<main id="main" tabindex="-1">
+
+<section class="tab mx-tab" id="tab-receive" role="tabpanel" aria-labelledby="t-receive" hidden>
+  <h1 class="sr">Receive into this Mac</h1>
+  <div class="mx-bar">
+    <div class="mx-bar-row">
+      <label class="search"><span class="sr">Search</span><input type="search" id="mx-search" placeholder="Search channels, sources or devices" autocomplete="off" spellcheck="false" aria-keyshortcuts="/"></label>
+      <div class="mx-acts">
+        <button class="btn" type="button" id="mx-map">Route 1:1…</button>
+        <button class="btn" type="button" id="mx-clear">Clear…</button>
+        <button class="btn" type="button" id="mx-undo" aria-keyshortcuts="Control+Z Meta+Z" disabled>Undo</button>
       </div>
     </div>
-    <div class="maps">
-      <div class="map" id="map-play">
-        <h3>Device outputs <span class="dir">apps play → network</span></h3>
-        <div class="grid" id="grid-play" aria-hidden="true"></div>
-        <ul class="legend" id="legend-play" aria-label="Output channel routing"></ul>
-      </div>
-      <div class="map" id="map-rec">
-        <h3>Device inputs <span class="dir">network → apps record</span></h3>
-        <div class="grid" id="grid-rec" aria-hidden="true"></div>
-        <ul class="legend" id="legend-rec" aria-label="Input channel routing"></ul>
-      </div>
+    <div class="mx-bar-row">
+      <div class="chips" id="mx-chips" role="radiogroup" aria-label="Show devices"></div>
     </div>
-  </section>
+    <div class="mx-bar-row">
+      <label class="tog"><input type="checkbox" id="mx-only-routed"> Only routed inputs</label>
+      <label class="tog"><input type="checkbox" id="mx-only-used"> Only sources in use</label>
+      <label class="tog"><input type="checkbox" id="mx-show-local" checked> Show this Mac's own sends</label>
+      <ul class="legend" aria-label="Legend">
+        <li><span class="lg st-receiving" aria-hidden="true"><svg><use href="#i-check"/></svg></span>Receiving</li>
+        <li><span class="lg st-connecting" aria-hidden="true"><svg><use href="#i-check"/></svg></span>Connecting</li>
+        <li><span class="lg st-waiting" aria-hidden="true"><svg><use href="#i-check"/></svg><svg class="badge"><use href="#i-clock"/></svg></span>Waiting for source</li>
+        <li><span class="lg st-no_audio" aria-hidden="true"><svg><use href="#i-check"/></svg><svg class="badge"><use href="#i-tri"/></svg></span>No audio arriving</li>
+        <li><span class="lg st-out_of_time" aria-hidden="true"><svg><use href="#i-check"/></svg><svg class="badge"><use href="#i-excl"/></svg></span>Out of time</li>
+        <li><span class="lg st-error" aria-hidden="true"><svg><use href="#i-cross"/></svg></span>Error</li>
+      </ul>
+    </div>
+  </div>
+  <div class="lockbar" id="mx-lockbar" hidden><svg class="ic" aria-hidden="true"><use href="#i-lock"/></svg> Routing is locked. <button class="btn small" type="button" data-unlock>Unlock</button></div>
+  <div class="updbar" id="mx-update" hidden>New sources available. <button class="btn small" type="button" id="mx-update-btn">Update</button></div>
+  <p class="hint mx-hint" id="mx-hint">Click a square to route a source channel to an input. Shift+click routes 1:1 from there. Drag down and right for 1:1, straight down to send one channel to several inputs.</p>
+  <p class="dragline" id="mx-drag" hidden></p>
+  <div class="empty" id="mx-empty" hidden>
+    <p>No network sources yet. Sources appear here when other EtherAudio Macs, or Dante and AES67 devices, announce audio on this network. Check that this Mac is on the audio network. Dante devices must have AES67 turned on and an AES67 multicast flow created in Dante Controller (see the routing guide).</p>
+    <p><button class="link" type="button" data-add-sdp>Add a source from an SDP file</button></p>
+  </div>
+  <p class="empty" id="mx-nomatch" hidden>No matches.</p>
+  <div class="mx-scroll" id="mx-scroll">
+    <div class="mx-canvas" id="mx-grid" role="grid" aria-label="Routing: network sources across, this Mac's inputs down" aria-rowcount="3" aria-colcount="1" aria-describedby="mx-hint">
+      <div class="mx-head" id="mx-head" role="rowgroup"></div>
+      <div class="mx-body" id="mx-body" role="rowgroup"></div>
+    </div>
+  </div>
+</section>
 
-  <div class="cols">
-    <section class="panel" id="sec-tx" aria-labelledby="h-tx">
-      <div class="sec-head">
-        <h2 id="h-tx">Transmit <span class="count" id="tx-count">0</span></h2>
-        <span class="hint">Device outputs sent to the network as AES67 (L24, 1 ms)</span>
-      </div>
-      <div class="msgs" id="msg-tx" aria-live="polite"></div>
-      <div class="table-wrap">
-        <table class="tbl" id="tbl-tx">
-          <thead><tr>
-            <th scope="col">Name / destination</th>
-            <th scope="col">Outputs</th>
-            <th scope="col" class="num">Packets</th>
-            <th scope="col" class="num">Underruns</th>
-            <th scope="col" class="c">On</th>
-            <th scope="col"><span class="sr">Actions</span></th>
-          </tr></thead>
-          <tbody></tbody>
-        </table>
-        <p class="empty" id="tx-empty" hidden>No transmit streams. Add one below to put device outputs on the network.</p>
-      </div>
+<section class="tab" id="tab-send" role="tabpanel" aria-labelledby="t-send" hidden>
+  <div class="tab-head">
+    <h1>Send from this Mac</h1>
+    <p class="total" id="send-total"></p>
+    <button class="btn primary" type="button" id="send-new">New send…</button>
+  </div>
+  <p class="hint">Choose which of this Mac's outputs go onto the network. Other EtherAudio Macs see each send as one source with its channel names; Dante and AES67 devices see network streams of up to 8 channels.</p>
+  <div class="lockbar" id="send-lockbar" hidden><svg class="ic" aria-hidden="true"><use href="#i-lock"/></svg> Routing is locked. <button class="btn small" type="button" data-unlock>Unlock</button></div>
+  <div class="cards" id="send-list"></div>
+  <p class="empty" id="send-empty" hidden>This Mac sends nothing yet. Choose "New send…" to put outputs on the network.</p>
+</section>
 
-      <form class="addform" id="form-tx" novalidate aria-labelledby="h-addtx">
-        <h3 id="h-addtx">Add transmit stream</h3>
-        <div class="fields">
-          <label class="f f-name"><span>Name</span><input id="tx-name" name="name" autocomplete="off" maxlength="64"></label>
-          <label class="f f-num"><span>First output</span><input id="tx-first" name="first_channel" type="number" min="1" max="64" step="1" inputmode="numeric" required></label>
-          <label class="f f-num"><span>Channels</span>
-            <select id="tx-chans" name="channels">
-              <option>1</option><option>2</option><option>3</option><option>4</option>
-              <option>5</option><option>6</option><option>7</option><option selected>8</option>
-            </select>
-          </label>
-          <label class="f f-ip"><span>Destination <em>optional</em></span><input id="tx-dest" name="dest" placeholder="auto 239.69.x.y" autocomplete="off" inputmode="decimal" spellcheck="false"></label>
-          <label class="f f-port"><span>Port <em>optional</em></span><input id="tx-port" name="port" type="number" min="1" max="65535" placeholder="5004" inputmode="numeric"></label>
-        </div>
-        <div class="form-foot">
-          <button class="btn primary" type="submit" id="tx-add">Add stream</button>
-          <p class="form-note" id="tx-preview" aria-live="polite"></p>
-        </div>
-        <p class="form-err" id="tx-err" role="alert" hidden></p>
-      </form>
-    </section>
+<section class="tab" id="tab-presets" role="tabpanel" aria-labelledby="t-presets" hidden>
+  <div class="tab-head">
+    <h1>Presets</h1>
+    <button class="btn primary" type="button" id="pre-save">Save current routing as…</button>
+  </div>
+  <p class="hint">A preset is a saved copy of every route into this Mac. Loading one replaces the current routes; Undo brings them back.</p>
+  <div class="table-wrap">
+    <table class="tbl" id="pre-tbl">
+      <caption class="sr">Saved presets</caption>
+      <thead><tr><th scope="col">Name</th><th scope="col">Saved</th><th scope="col" class="num">Routes</th><th scope="col"><span class="sr">Actions</span></th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </div>
+  <p class="empty" id="pre-empty" hidden>No presets yet.</p>
+</section>
 
-    <section class="panel" id="sec-rx" aria-labelledby="h-rx">
-      <div class="sec-head">
-        <h2 id="h-rx">Receive <span class="count" id="rx-count">0</span></h2>
-        <span class="hint">Network streams written to device inputs</span>
-      </div>
-      <div class="msgs" id="msg-rx" aria-live="polite"></div>
-      <div class="table-wrap">
-        <table class="tbl" id="tbl-rx">
-          <thead><tr>
-            <th scope="col">Name / source</th>
-            <th scope="col">Inputs</th>
-            <th scope="col">Status</th>
-            <th scope="col" class="num"><abbr title="Packets lost (sequence gaps) / arrived too late">Lost / late</abbr></th>
-            <th scope="col" class="c">On</th>
-            <th scope="col"><span class="sr">Actions</span></th>
-          </tr></thead>
-          <tbody></tbody>
-        </table>
-        <p class="empty" id="rx-empty" hidden>Not receiving anything. Pick a stream under Network streams and choose Receive.</p>
-      </div>
-    </section>
+<section class="tab" id="tab-settings" role="tabpanel" aria-labelledby="t-settings" hidden>
+  <h1>Settings</h1>
+
+  <form class="card set" id="set-name" novalidate>
+    <h2 id="h-name">Name of this Mac on the network</h2>
+    <div class="row">
+      <label class="f grow"><span>Name</span><input id="set-name-in" maxlength="64" autocomplete="off" spellcheck="false" required></label>
+      <button class="btn" type="submit">Save</button>
+    </div>
+    <p class="hint">Other Macs show your sends under this name.</p>
+    <p class="err" role="alert" hidden></p>
+  </form>
+
+  <form class="card set" id="set-ch" novalidate>
+    <h2>Device channels</h2>
+    <p class="hint" id="set-ch-now"></p>
+    <div class="row">
+      <label class="f num"><span>Outputs</span><input id="set-ch-out" type="number" min="1" max="256" step="1" inputmode="numeric" required></label>
+      <span class="x" aria-hidden="true">x</span>
+      <label class="f num"><span>Inputs</span><input id="set-ch-in" type="number" min="1" max="256" step="1" inputmode="numeric" required></label>
+      <button class="btn primary" type="submit">Apply</button>
+    </div>
+    <div class="presets-row" role="group" aria-label="Common sizes" id="set-ch-presets"></div>
+    <p class="hint">Outputs: what apps play to the network. Inputs: what apps record from the network. 1 to 256 each. EtherAudio restarts to change the size; apps using it may need to be restarted.</p>
+    <p class="err" role="alert" hidden></p>
+  </form>
+
+  <form class="card set" id="set-lat" novalidate>
+    <h2>Receive buffer</h2>
+    <div class="row">
+      <label class="f num"><span>Milliseconds</span><input id="set-lat-in" type="number" min="0.25" max="100" step="0.25" inputmode="decimal" required aria-describedby="set-lat-note"></label>
+      <div class="presets-row" role="group" aria-label="Common values" id="set-lat-presets"></div>
+      <button class="btn primary" type="submit">Apply</button>
+    </div>
+    <p class="hint" id="set-lat-note">Larger survives a busier network; smaller cuts delay. EtherAudio and Dante sources need at least 3 ms. Changing it interrupts audio for a moment.</p>
+    <p class="warn-t" id="set-lat-warn" hidden></p>
+    <p class="hint" id="set-lat-apps"></p>
+    <p class="err" role="alert" hidden></p>
+  </form>
+
+  <form class="card set" id="set-play" novalidate>
+    <h2>Delay at the receiving device</h2>
+    <div class="row">
+      <label class="f num"><span>Milliseconds</span><input id="set-play-in" type="number" min="0" max="100" step="0.25" inputmode="decimal" required aria-describedby="set-play-note"></label>
+      <button class="btn primary" type="submit">Apply</button>
+    </div>
+    <p class="hint" id="set-play-note">Set this to the latency of the device that plays this Mac's audio (for another EtherAudio Mac: its receive buffer; for a Dante device: its latency setting), so apps can line up audio and video.</p>
+    <p class="err" role="alert" hidden></p>
+  </form>
+
+  <div class="card set">
+    <h2>Lock routing</h2>
+    <label class="switch"><input type="checkbox" role="switch" id="set-lock"> <span>Routing locked</span></label>
+    <p class="hint">Prevents accidental changes during a service. Anyone at this Mac can unlock it.</p>
   </div>
 
-  <section class="panel" id="sec-disc" aria-labelledby="h-disc">
-    <div class="sec-head">
-      <h2 id="h-disc">Network streams <span class="count" id="disc-count">0</span></h2>
-      <span class="hint">AES67 streams announced on the network (SAP)</span>
+  <form class="card set" id="set-net" novalidate>
+    <h2>Network and clock</h2>
+    <div class="row">
+      <label class="f grow"><span>Network interface</span><select id="set-if"></select></label>
+      <label class="f"><span>Clock role</span><select id="set-ptp">
+        <option value="auto">Automatic (follow a leader, lead if none)</option>
+        <option value="follower">Always follow</option>
+        <option value="leader">Always lead</option>
+      </select></label>
+      <button class="btn" type="submit">Save</button>
     </div>
-    <div class="msgs" id="msg-disc" aria-live="polite"></div>
-    <div class="table-wrap">
-      <table class="tbl" id="tbl-disc">
-        <thead><tr>
-          <th scope="col">Name</th>
-          <th scope="col">Origin</th>
-          <th scope="col" class="num">Channels</th>
-          <th scope="col">Encoding</th>
-          <th scope="col" class="num">Packet</th>
-          <th scope="col">Destination</th>
-          <th scope="col" class="num">Last seen</th>
-          <th scope="col"><span class="sr">Actions</span></th>
-        </tr></thead>
-        <tbody></tbody>
-      </table>
-      <p class="empty" id="disc-empty" hidden>No announcements heard yet. Devices announce every 30 s; Dante devices need AES67 mode enabled.</p>
+    <dl class="facts" id="set-clock"></dl>
+    <p class="err" role="alert" hidden></p>
+  </form>
+
+  <div class="card set">
+    <h2>Channel names</h2>
+    <p class="hint">Output names travel with your sends and appear on other Macs as channel names. Input names show in the routing grid.</p>
+    <div class="names">
+      <details id="set-names-out"><summary>Outputs</summary><div class="names-grid" id="set-names-out-grid"></div></details>
+      <details id="set-names-in"><summary>Inputs</summary><div class="names-grid" id="set-names-in-grid"></div></details>
     </div>
-  </section>
+  </div>
+
+  <div class="card set">
+    <h2>Sources added by SDP</h2>
+    <ul class="plain" id="set-manual"></ul>
+    <p class="hint" id="set-manual-empty">None.</p>
+    <p><button class="btn" type="button" data-add-sdp>Add a source from an SDP file…</button></p>
+  </div>
+
+  <div class="card set" id="set-ident">
+    <h2>EtherAudio identity</h2>
+    <details id="set-ident-adv"><summary>Advanced</summary>
+      <p>Identity: <code id="set-node"></code></p>
+      <p><button class="btn danger" type="button" id="set-node-new">Make a new identity…</button></p>
+    </details>
+  </div>
+</section>
+
+<section class="tab" id="tab-status" role="tabpanel" aria-labelledby="t-status" hidden>
+  <h1>Status</h1>
+  <div class="card">
+    <h2>Channel map and levels</h2>
+    <p class="hint">Which outputs are sent and which inputs receive, with the peak level of the last 100 ms. <span class="scale" aria-hidden="true"><i class="sc-ok"></i> -60 to -18 dBFS <i class="sc-hot"></i> to -3 <i class="sc-clip"></i> clip</span></p>
+    <div class="maps">
+      <div><h3>Outputs <span class="hint">(apps play, sent to the network)</span></h3><div class="cmap" id="map-play" aria-hidden="true"></div><p class="hint" id="map-play-sum"></p></div>
+      <div><h3>Inputs <span class="hint">(received from the network, apps record)</span></h3><div class="cmap" id="map-rec" aria-hidden="true"></div><p class="hint" id="map-rec-sum"></p></div>
+    </div>
+  </div>
+  <div class="card">
+    <h2>Sent streams</h2>
+    <p class="hint">Underruns: gaps while playing. Start silence: normal when playback starts.</p>
+    <div class="table-wrap"><table class="tbl" id="st-tx">
+      <thead><tr><th scope="col">Stream</th><th scope="col">Address</th><th scope="col" class="num">Packets</th><th scope="col" class="num">Underruns</th><th scope="col" class="num">Start silence</th><th scope="col" class="num">Skipped</th><th scope="col" class="num">Send errors</th><th scope="col" class="num">Mbit/s</th><th scope="col">Status</th></tr></thead>
+      <tbody></tbody></table></div>
+  </div>
+  <div class="card">
+    <h2>Received streams</h2>
+    <p class="hint">Late or early: audio that arrived out of time, usually a clock problem or a receive buffer that is too small. Ignored: packets from another sender on the same address.</p>
+    <div class="table-wrap"><table class="tbl" id="st-rx">
+      <thead><tr><th scope="col">Stream</th><th scope="col">Inputs</th><th scope="col">State</th><th scope="col" class="num">Packets</th><th scope="col" class="num">Written</th><th scope="col" class="num">Lost</th><th scope="col" class="num">Late</th><th scope="col" class="num">Early</th><th scope="col" class="num">Malformed</th><th scope="col" class="num">Ignored</th></tr></thead>
+      <tbody></tbody></table></div>
+    <p class="empty" id="st-rx-empty" hidden>Nothing is being received.</p>
+  </div>
+  <div class="card">
+    <h2>Engine</h2>
+    <dl class="facts" id="st-facts"></dl>
+  </div>
+</section>
 </main>
 
-<footer class="foot">
-  <span id="foot-ver">EtherAudio</span>
-  <span id="foot-up"></span>
-  <span>MPL-2.0</span>
-</footer>
+<div class="toasts" id="toasts" aria-hidden="true"></div>
+<div class="sr" id="live" role="status" aria-live="polite" aria-atomic="true"></div>
 
-<dialog id="dlg-confirm" aria-labelledby="dc-title">
+<dialog id="dlg-confirm" aria-labelledby="dc-title" aria-describedby="dc-body">
   <form method="dialog" class="dlg">
-    <h2 id="dc-title">Delete stream?</h2>
-    <p id="dc-body"></p>
+    <h2 id="dc-title"></h2>
+    <div id="dc-body"></div>
     <div class="dlg-actions">
-      <button class="btn" value="cancel" type="submit" autofocus>Cancel</button>
-      <button class="btn danger" value="ok" type="submit" id="dc-ok">Delete</button>
+      <button class="btn" value="cancel" type="submit" id="dc-cancel">Cancel</button>
+      <button class="btn primary" value="ok" type="submit" id="dc-ok">Continue</button>
     </div>
   </form>
 </dialog>
 
-<dialog id="dlg-rx" aria-labelledby="dr-title">
-  <form class="dlg" id="form-rx" novalidate>
-    <h2 id="dr-title">Receive stream</h2>
-    <p class="dlg-meta mono" id="dr-meta"></p>
-    <div class="dlg-row">
-      <label class="f f-num"><span>First device input</span><input id="dr-first" type="number" min="1" max="64" step="1" inputmode="numeric" required></label>
-      <label class="f f-grow"><span>Name <em>optional</em></span><input id="dr-name" autocomplete="off" maxlength="64"></label>
-    </div>
-    <p class="form-note" id="dr-preview" aria-live="polite"></p>
-    <p class="form-err" id="dr-err" role="alert" hidden></p>
+<dialog id="dlg-text" aria-labelledby="dt-title">
+  <form method="dialog" class="dlg" id="dt-form" novalidate>
+    <h2 id="dt-title"></h2>
+    <label class="f grow"><span id="dt-label"></span><input id="dt-in" autocomplete="off" spellcheck="false"></label>
+    <p class="hint" id="dt-hint"></p>
+    <p class="err" role="alert" hidden id="dt-err"></p>
     <div class="dlg-actions">
-      <button class="btn" type="button" id="dr-cancel">Cancel</button>
-      <button class="btn primary" type="submit" id="dr-ok">Receive</button>
+      <button class="btn" value="cancel" type="button" id="dt-cancel">Cancel</button>
+      <button class="btn primary" value="ok" type="submit" id="dt-ok">Save</button>
     </div>
+  </form>
+</dialog>
+
+<dialog id="dlg-picker" class="wide" aria-labelledby="dp-title">
+  <div class="dlg">
+    <h2 id="dp-title">Choose source</h2>
+    <label class="search"><span class="sr">Search sources</span><input type="search" id="dp-search" placeholder="Search channels, sources or devices" autocomplete="off" spellcheck="false" role="combobox" aria-expanded="true" aria-controls="dp-list" aria-autocomplete="list"></label>
+    <ul class="picklist" id="dp-list" role="listbox" aria-labelledby="dp-title"></ul>
+    <div class="dlg-actions"><button class="btn" type="button" id="dp-cancel">Cancel</button></div>
+  </div>
+</dialog>
+
+<dialog id="dlg-map" class="wide" aria-labelledby="dm-title">
+  <form method="dialog" class="dlg" id="dm-form" novalidate>
+    <h2 id="dm-title">Route 1:1</h2>
+    <fieldset><legend>Sources</legend><div class="checklist" id="dm-sources"></div></fieldset>
+    <div class="row">
+      <label class="f num"><span>First input</span><input id="dm-input" type="number" min="1" step="1" inputmode="numeric"></label>
+      <label class="f num" id="dm-ch-wrap"><span>First channel</span><input id="dm-ch" type="number" min="1" step="1" inputmode="numeric"></label>
+      <label class="f num" id="dm-count-wrap"><span>Channels</span><input id="dm-count" type="number" min="1" step="1" inputmode="numeric"></label>
+    </div>
+    <p class="preview" id="dm-preview" aria-live="polite"></p>
+    <p class="err" role="alert" hidden id="dm-err"></p>
+    <div class="dlg-actions">
+      <button class="btn" type="button" id="dm-cancel">Cancel</button>
+      <button class="btn primary" type="submit" id="dm-ok">Route</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="dlg-clear" aria-labelledby="dcl-title">
+  <form method="dialog" class="dlg" id="dcl-form" novalidate>
+    <h2 id="dcl-title">Clear routes</h2>
+    <fieldset class="radios"><legend class="sr">What to clear</legend>
+      <label><input type="radio" name="dcl" value="range" checked> Inputs from <input id="dcl-from" type="number" min="1" step="1" aria-label="First input"> to <input id="dcl-to" type="number" min="1" step="1" aria-label="Last input"></label>
+      <label><input type="radio" name="dcl" value="source"> All inputs from a source <select id="dcl-source" aria-label="Source"></select></label>
+      <label><input type="radio" name="dcl" value="all"> All routes</label>
+    </fieldset>
+    <p class="preview" id="dcl-preview" aria-live="polite"></p>
+    <div class="dlg-actions">
+      <button class="btn" type="button" id="dcl-cancel">Cancel</button>
+      <button class="btn danger" type="submit" id="dcl-ok">Clear</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="dlg-names" class="wide" aria-labelledby="dn-title">
+  <form method="dialog" class="dlg" id="dn-form" novalidate>
+    <h2 id="dn-title">Name channels</h2>
+    <p class="hint">Your names show on this Mac only. Leave a field empty to use the sender's name.</p>
+    <div class="names-grid" id="dn-grid"></div>
+    <p class="err" role="alert" hidden id="dn-err"></p>
+    <div class="dlg-actions">
+      <button class="btn" type="button" id="dn-cancel">Cancel</button>
+      <button class="btn primary" type="submit">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="dlg-info" class="wide" aria-labelledby="di-title">
+  <form method="dialog" class="dlg">
+    <h2 id="di-title">Details</h2>
+    <div id="di-body"></div>
+    <div class="dlg-actions"><button class="btn primary" value="ok" type="submit">Close</button></div>
+  </form>
+</dialog>
+
+<dialog id="dlg-sdp" class="wide" aria-labelledby="ds-title">
+  <form method="dialog" class="dlg" id="ds-form" novalidate>
+    <h2 id="ds-title">Add a source from an SDP file</h2>
+    <p class="hint">Paste the SDP text of an AES67 stream, or choose the file. Use this for devices that do not announce their streams.</p>
+    <label class="f grow"><span>SDP text</span><textarea id="ds-text" rows="10" spellcheck="false"></textarea></label>
+    <div class="row">
+      <label class="f grow"><span>File</span><input type="file" id="ds-file" accept=".sdp,text/plain,application/sdp"></label>
+      <label class="f grow"><span>Name (optional)</span><input id="ds-label" maxlength="128" autocomplete="off"></label>
+    </div>
+    <p class="err" role="alert" hidden id="ds-err"></p>
+    <div class="dlg-actions">
+      <button class="btn" type="button" id="ds-cancel">Cancel</button>
+      <button class="btn primary" type="submit">Add source</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="dlg-send" class="wide" aria-labelledby="dsn-title">
+  <form method="dialog" class="dlg" id="dsn-form" novalidate>
+    <h2 id="dsn-title">New send</h2>
+    <label class="f grow" id="dsn-name-wrap"><span>Name</span><input id="dsn-name" maxlength="100" autocomplete="off" spellcheck="false"></label>
+    <fieldset class="picker"><legend>Outputs to send</legend>
+      <div class="row">
+        <label class="f grow"><span>Channels, like 1-32, 40</span><input id="dsn-list" autocomplete="off" spellcheck="false" aria-describedby="dsn-pick-hint"></label>
+        <div class="presets-row" role="group" aria-label="Quick choices" id="dsn-quick"></div>
+      </div>
+      <p class="hint" id="dsn-pick-hint">Click outputs to choose them. Shift+click selects a range. Arrow keys move, Space toggles.</p>
+      <div class="outgrid" id="dsn-grid" role="group" aria-label="Outputs"></div>
+    </fieldset>
+    <div class="preview" id="dsn-preview" aria-live="polite"></div>
+    <p class="hint">Dante and AES67 devices receive at most 8 channels per stream, so EtherAudio splits sends automatically.</p>
+    <p class="err" role="alert" hidden id="dsn-err"></p>
+    <div class="dlg-actions">
+      <button class="btn" type="button" id="dsn-cancel">Cancel</button>
+      <button class="btn primary" type="submit" id="dsn-ok">Create</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="dlg-adv" class="wide" aria-labelledby="da-title">
+  <form method="dialog" class="dlg" id="da-form" novalidate>
+    <h2 id="da-title">Advanced</h2>
+    <div class="row">
+      <label class="f num"><span>Channels per stream</span><input id="da-cps" type="number" min="1" max="8" step="1" inputmode="numeric"></label>
+      <button class="btn" type="button" id="da-cps-ok">Change</button>
+      <button class="btn" type="button" id="da-compact">Tidy up</button>
+    </div>
+    <p class="hint">Changing channels per stream or tidying up moves channels to other network streams. Devices receiving the later streams may need to be routed again.</p>
+    <div class="table-wrap"><table class="tbl" id="da-streams">
+      <thead><tr><th scope="col">Stream name</th><th scope="col">Multicast address</th><th scope="col">Port</th><th scope="col"><span class="sr">Save</span></th></tr></thead>
+      <tbody></tbody></table></div>
+    <p class="err" role="alert" hidden id="da-err"></p>
+    <div class="dlg-actions"><button class="btn primary" type="button" id="da-close">Close</button></div>
   </form>
 </dialog>
 </body>
