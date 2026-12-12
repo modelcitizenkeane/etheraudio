@@ -347,15 +347,16 @@ function renderHead(v) {
     setAttr(e, 'aria-colindex', ss.start + 2);
     setAttr(e, 'aria-colspan', ss.end - ss.start + 1);
     const wide = ss.end - ss.start >= 5;
-    const sig = [s.display_name, s.present, s.manual, s.warning, s.channels, full, s.last_seen_unix_ms, wide].join('\u0001');
+    const waits = EA.srcWaiting(s);
+    const sig = [s.display_name, waits, s.manual, s.warning, s.channels, full, s.last_seen_unix_ms, wide].join('\u0001');
     if (e.dataset.sig !== sig) {
       e.dataset.sig = sig;
       const name = s.display_name;
-      setAttr(e, 'title', name + ', ' + plural(s.channels, 'channel') + (s.present ? '' : '. Waiting for source' + lastSeen(s)) + (s.manual ? '. Added by SDP' : ''));
+      setAttr(e, 'title', name + ', ' + plural(s.channels, 'channel') + (waits ? '. Waiting for source' + lastSeen(s) : '') + (s.manual ? '. Added by SDP' : ''));
       const span = ss.end - ss.start + 1;
       // A one-channel source gains nothing from collapsing; narrow headers keep room for the buttons.
       const kids = [s.channels > 1 || full ? collapseBtn(s.key, name, !full) : null, el('span', { class: full ? 'vt' : 'lbl', text: name })];
-      if (!s.present && (full || span >= 3)) kids.push(wide ? el('span', { class: 'tag wait', text: 'Waiting for source' }) : el('span', { class: 'badge-t wait-i', attrs: { role: 'img', 'aria-label': 'Waiting for source', title: 'Waiting for source' + lastSeen(s) } }, [icon('clock')]));
+      if (waits && (full || span >= 3)) kids.push(wide ? el('span', { class: 'tag wait', text: 'Waiting for source' }) : el('span', { class: 'badge-t wait-i', attrs: { role: 'img', 'aria-label': 'Waiting for source', title: 'Waiting for source' + lastSeen(s) } }, [icon('clock')]));
       if (s.manual && wide) kids.push(el('span', { class: 'tag', text: 'Added by SDP' }));
       if (full || span >= 3) kids.push(warnBadge(s.warning));
       kids.push(el('button', { class: 'ibtn', type: 'button', attrs: { 'aria-label': 'Menu for ' + name, title: 'More for ' + name, 'aria-haspopup': 'dialog', 'data-src-menu': s.key } }, [icon('dots')]));
@@ -809,7 +810,7 @@ async function sourceMenu(key, btn) {
   if (!s.local) acts.push({ text: 'Rename device…', value: 'host' });
   if (s.remembered && !s.local) acts.push({ text: 'Forget source', value: 'forget', danger: true, disabled: M.locked });
   acts.push({ text: 'Show details', value: 'details' }, { text: 'Close', value: null, primary: true });
-  const v = await popover(btn, s.display_name, [el('p', { class: 'hint', text: (hostOf(s) ? (s.local ? 'This Mac' : hostOf(s).label) + ', ' : '') + plural(s.channels, 'channel') + (s.present ? '' : ', waiting for source' + lastSeen(s)) })], acts);
+  const v = await popover(btn, s.display_name, [el('p', { class: 'hint', text: (hostOf(s) ? (s.local ? 'This Mac' : hostOf(s).label) + ', ' : '') + plural(s.channels, 'channel') + (EA.srcWaiting(s) ? ', waiting for source' + lastSeen(s) : '') + (s.manual ? ', added by SDP' : '') })], acts);
   if (v === 'map') openMapDlg([key]);
   else if (v === 'label') renameSource(s);
   else if (v === 'names') nameChannels(s);
@@ -932,7 +933,7 @@ async function details(s) {
     ['Device', s.local ? 'This Mac' : h ? h.label : s.host],
     ['Kind', s.kind === 'etheraudio' ? 'EtherAudio send' : 'AES67 stream (Dante or other device)'],
     ['Channels', String(s.channels)],
-    ['State', s.present ? EA.stateWord(s.state) : 'Waiting for source' + lastSeen(s)],
+    ['State', EA.srcWaiting(s) ? 'Waiting for source' + lastSeen(s) : EA.stateWord(s.state) + (s.present ? '' : ' (from the stored SDP; the source does not announce itself)')],
     ['Packet time', s.packet_time_ms + ' ms'],
     ['Minimum receive buffer', s.min_rx_latency_ms + ' ms'],
     ['Clock', s.clock === 'same' ? 'Same clock as this Mac' : s.clock === 'different' ? 'Different clock leader' : 'Unknown'],
@@ -981,7 +982,7 @@ function fillPicker() {
         const text = hl + ' / ' + s.display_name + ' / ' + chText(s, c);
         if (q && !text.toLowerCase().includes(q)) continue;
         const cur = rt && rt.source === k && rt.channel === c;
-        items.push(opt('dp-' + pickOpts.length, s.display_name + ' ' + (srcChannelLabel(s, c) || ''), [k, c], String(c), cur ? 'current' : !s.present ? 'waiting' : ''));
+        items.push(opt('dp-' + pickOpts.length, s.display_name + ' ' + (srcChannelLabel(s, c) || ''), [k, c], String(c), cur ? 'current' : EA.srcWaiting(s) ? 'waiting' : ''));
       }
       if (items.length) kids.push(el('li', { attrs: { role: 'presentation' } }, [el('div', { class: 'grp', attrs: { 'aria-hidden': 'true' }, text: hl + ' / ' + s.display_name }), el('ul', { attrs: { role: 'group', 'aria-label': hl + ' / ' + s.display_name } }, items)]));
     }
@@ -1035,7 +1036,7 @@ function openMapDlg(preselect) {
     const hb = el('input', { type: 'checkbox', attrs: { 'data-host': h.key } });
     kids.push(el('label', { class: 'ck-host' }, [hb, hl]));
     for (const s of srcs) {
-      kids.push(el('label', { class: 'ck-src' }, [el('input', { type: 'checkbox', checked: mapSel.has(s.key), attrs: { 'data-src': s.key, 'data-of': h.key } }), s.display_name + ' (' + plural(s.channels, 'channel') + (s.present ? '' : ', waiting') + ')']));
+      kids.push(el('label', { class: 'ck-src' }, [el('input', { type: 'checkbox', checked: mapSel.has(s.key), attrs: { 'data-src': s.key, 'data-of': h.key } }), s.display_name + ' (' + plural(s.channels, 'channel') + (EA.srcWaiting(s) ? ', waiting' : '') + ')']));
     }
   }
   box.replaceChildren(...kids);
@@ -1174,6 +1175,13 @@ function pushUndo(before, label, after) {
   }
   M.undo.push({ ops, want, label: label || 'routing change' });
   while (M.undo.length > 20) M.undo.shift();
+  setUndoState();
+}
+
+/** Drops the undo steps that would route from source `key` (a deleted send). */
+function dropUndoFor(key) {
+  if (!key) return;
+  M.undo = M.undo.filter((u) => !u.ops.some((o) => o.source === key));
   setUndoState();
 }
 
@@ -1490,6 +1498,7 @@ EA.matrix = {
   meters(rec) { M.rec = rec; for (const r of M.rowEls.values()) meterRow(r); },
   setLocked(on) { if (M.locked === on) return; M.locked = on; setUndoState(); if (M.data) render(); },
   pushUndo,
+  dropUndoFor,
   forget,
   _state: M,
 };

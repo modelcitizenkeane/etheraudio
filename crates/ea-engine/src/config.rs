@@ -1477,6 +1477,34 @@ mod tests {
         assert_ne!(Config::initial("a").node_id, Config::initial("a").node_id);
     }
 
+    /// R4: resolved part names are unique across sends; a file written
+    /// before that rule is repaired on load (with a warning), not moved
+    /// aside.
+    #[test]
+    fn duplicate_part_names_rejected_and_repaired_on_load() {
+        let mut c = base();
+        let id = crate::sends::create(&mut c, "Stage", &[9, 10], 8, 5004, true, 1).unwrap();
+        c.assign_auto_dests(Ipv4Addr::new(10, 0, 0, 20)).unwrap();
+        let i = crate::sends::find(&c, &id).unwrap();
+        c.sends[i].streams[0].name = Some(" STUDIO 1-8 ".into());
+        let e = c.validate().unwrap_err().to_string();
+        assert_eq!(
+            e,
+            "Two streams would both be announced as STUDIO 1-8 (sends studio and Stage). \
+             Rename one of the sends or streams."
+        );
+        let Loaded::V2 {
+            cfg, warnings, changed, ..
+        } = load_text(&c.to_json_pretty(), "studio").unwrap()
+        else {
+            panic!("not v2")
+        };
+        assert!(changed);
+        assert_eq!(cfg.sends[i].streams[0].name.as_deref(), Some("STUDIO 1-8 (2)"));
+        assert!(warnings.iter().any(|w| w.contains("STUDIO 1-8 (2)")), "{warnings:?}");
+        cfg.validate().unwrap();
+    }
+
     #[test]
     fn latency_frames() {
         assert_eq!(rec_latency_frames(0.25), 12);

@@ -1103,7 +1103,7 @@ function renderSettings() {
   const man = ((S.matrix && S.matrix.sources) || []).filter((s) => s.manual && !s.local);
   show($('set-manual-empty'), !man.length);
   $('set-manual').replaceChildren(...man.map((s) => el('li', null, [
-    el('span', { text: s.display_name + (s.host ? ' (' + s.host + ')' : '') + (s.present ? '' : ', waiting for source') }),
+    el('span', { text: s.display_name + (s.host ? ' (' + s.host + ')' : '') + (srcWaiting(s) ? ', waiting for source' : s.present ? '' : ', receiving') }),
     el('button', { class: 'btn small danger', type: 'button', text: 'Forget', disabled: S.locked, onclick: () => EA.matrix && EA.matrix.forget(s.key) }),
   ])));
   setText($('set-node'), (st && st.node_id) || '-');
@@ -1329,7 +1329,7 @@ function renderStatusTab() {
   show($('st-rx-empty'), !rx.length);
   show($('st-rx-wrap'), rx.length > 0);
   $('st-rx').tBodies[0].replaceChildren(...rx.map((r) => el('tr', null, [
-    el('td', { text: r.name + (r.stale ? ' (stored, waiting)' : '') }),
+    el('td', { text: r.name + (!r.stale ? '' : r.state === 'receiving' || r.state === 'out_of_time' ? ' (from a stored SDP)' : ' (stored, waiting)') }),
     el('td', { text: runs(r.inputs || []) || '-' }),
     el('td', { class: r.error ? 'st-bad' : '', text: r.error ? 'Error: ' + r.error : stateWord(r.state) }),
     ...['packets', 'written', 'lost', 'late', 'early', 'malformed', 'foreign'].map((k) => el('td', { class: 'num', text: fmtInt(r[k]) })),
@@ -1343,6 +1343,11 @@ function renderStatusTab() {
   ];
   $('st-facts').replaceChildren(...facts.flatMap(([k, v]) => [el('dt', { text: k }), el('dd', { text: v == null ? '-' : String(v) })]));
 }
+/** A source is shown as "Waiting for source" only while it is not announced
+ *  and none of its routes receives audio: a source added from an SDP file
+ *  is never announced, yet its audio arrives (state "receiving"). */
+function srcWaiting(s) { return !!s && !s.present && s.state !== 'receiving' && s.state !== 'out_of_time'; }
+EA.srcWaiting = srcWaiting;
 const STATE_WORDS = { receiving: 'Receiving', connecting: 'Connecting', waiting: 'Waiting for source', no_audio: 'No audio arriving', out_of_time: 'Out of time', error: 'Error', available: 'Available' };
 function stateWord(s) { return STATE_WORDS[s] || (s ? String(s) : '-'); }
 EA.stateWord = stateWord;
