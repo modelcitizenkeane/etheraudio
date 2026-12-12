@@ -14,6 +14,9 @@
 #     kit's AppIcon.appiconset has all 10 sizes with alpha
 #     (Tests/test_icons.py; skipped when Python 3 with Pillow is missing).
 #
+# The Swift tests also decode JSON captured from a real engine
+# (Tests/fixtures/engine-*.json, refreshed with Tests/capture-fixtures.sh).
+#
 # Usage: macos/app/run-tests.sh
 
 set -euo pipefail
@@ -41,7 +44,7 @@ echo "==> Compiling app unit tests"
     "$APP_DIR/Tests/main.swift"
 
 echo "==> Running app unit tests"
-"$WORK_DIR/status-tests"
+"$WORK_DIR/status-tests" "$APP_DIR/Tests/fixtures"
 
 echo "==> Checking for em dashes (U+2014)"
 EM_DASH="$(printf '\342\200\224')"

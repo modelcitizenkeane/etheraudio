@@ -254,14 +254,14 @@
   <div class="card">
     <h2>Sent streams</h2>
     <p class="hint">Underruns: gaps while playing. Start silence: normal when playback starts.</p>
-    <div class="table-wrap"><table class="tbl" id="st-tx">
+    <div class="table-wrap" tabindex="0" role="region" aria-label="Sent streams table"><table class="tbl" id="st-tx">
       <thead><tr><th scope="col">Stream</th><th scope="col">Address</th><th scope="col" class="num">Packets</th><th scope="col" class="num">Underruns</th><th scope="col" class="num">Start silence</th><th scope="col" class="num">Skipped</th><th scope="col" class="num">Send errors</th><th scope="col" class="num">Mbit/s</th><th scope="col">Status</th></tr></thead>
       <tbody></tbody></table></div>
   </div>
   <div class="card">
     <h2>Received streams</h2>
     <p class="hint">Late or early: audio that arrived out of time, usually a clock problem or a receive buffer that is too small. Ignored: packets from another sender on the same address.</p>
-    <div class="table-wrap" id="st-rx-wrap"><table class="tbl" id="st-rx">
+    <div class="table-wrap" id="st-rx-wrap" tabindex="0" role="region" aria-label="Received streams table"><table class="tbl" id="st-rx">
       <thead><tr><th scope="col">Stream</th><th scope="col">Inputs</th><th scope="col">State</th><th scope="col" class="num">Packets</th><th scope="col" class="num">Written</th><th scope="col" class="num">Lost</th><th scope="col" class="num">Late</th><th scope="col" class="num">Early</th><th scope="col" class="num">Malformed</th><th scope="col" class="num">Ignored</th></tr></thead>
       <tbody></tbody></table></div>
     <p class="empty" id="st-rx-empty" hidden>Nothing is being received.</p>

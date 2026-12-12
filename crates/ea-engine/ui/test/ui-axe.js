@@ -17,38 +17,18 @@
 //        SHOTS=dir also saves a screenshot of each audited view.
 
 'use strict';
-const fs = require('fs');
 const path = require('path');
 const H = require('./harness');
 const FX = require('./fixtures/fixtures');
 
-function axeSource() {
-  const tries = [];
-  if (process.env.AXE_CORE) {
-    const p = process.env.AXE_CORE;
-    tries.push(p.endsWith('.js') ? p : path.join(p, 'axe.min.js'));
-  }
-  try { tries.push(require.resolve('axe-core/axe.min.js')); } catch (_) { /* not installed */ }
-  for (const t of tries) if (fs.existsSync(t)) return fs.readFileSync(t, 'utf8');
-  console.log('not ok 1 - axe: axe-core not found. Set AXE_CORE to axe.min.js or install axe-core (npm install --no-save axe-core).');
-  process.exit(1);
-}
-
-const AXE = axeSource();
+try { H.axeSource(); } catch (e) { console.log('not ok 1 - axe: ' + e.message); process.exit(1); }
 const step = H.stepper('axe');
 const fx = FX.standard();
 const VIDEO = fx.sources.find((s) => s.name === 'Video desk').key;
 const SHOTS = process.env.SHOTS || '';
 
 async function audit(page, what, scheme, width) {
-  // The CSP of the UI forbids inline scripts, so axe is injected through
-  // the DevTools protocol (page.evaluate) rather than a <script> tag.
-  await page.evaluate(AXE);
-  const res = await page.evaluate(async () => {
-    const r = await window.axe.run(document, { runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'] }, resultTypes: ['violations'] });
-    return r.violations.map((v) => v.id + ' (' + v.impact + ', ' + v.nodes.length + '): ' + v.help + ' :: ' +
-      v.nodes.slice(0, 4).map((n) => n.target.join(' ') + ' ' + ((n.any[0] && n.any[0].message) || (n.all[0] && n.all[0].message) || '')).join(' | '));
-  });
+  const res = await H.axeViolations(page);
   if (SHOTS) await page.screenshot({ path: path.join(SHOTS, 'axe-' + scheme + '-' + width + '-' + what.replace(/[^a-z0-9]+/gi, '-').toLowerCase() + '.png') });
   if (res.length) throw new Error(scheme + ' ' + width + ' px, ' + what + ': ' + res.length + ' axe violations\n  ' + res.join('\n  '));
 }
@@ -93,6 +73,9 @@ async function run(scheme, width, height) {
     await audit(page, 'clear dialog', scheme, width);
     await closeDialogs(page);
 
+    // At narrow widths the last source is outside the virtualized viewport.
+    await page.evaluate(() => { const sc = document.getElementById('mx-scroll'); sc.scrollLeft = sc.scrollWidth; });
+    await page.waitForSelector(`#mx-head [data-src-menu="${VIDEO}"]`);
     await page.click(`#mx-head [data-src-menu="${VIDEO}"]`);
     await page.waitForSelector('dialog.pop[open]');
     await audit(page, 'source menu', scheme, width);
@@ -108,6 +91,7 @@ async function run(scheme, width, height) {
     await closeDialogs(page);
 
     // A collapsed device popover (route the whole device 1:1).
+    await page.evaluate(() => { document.getElementById('mx-scroll').scrollLeft = 0; });
     // CL5 carries no route and the fixture has more than 64 channels, so it
     // starts collapsed (SPEC 12.2); collapse it if a stored state expanded it.
     const cl5Head = '#mx-head [data-collapse="ip-192.168.1.40"]';
@@ -121,7 +105,8 @@ async function run(scheme, width, height) {
       const b = [...document.querySelectorAll('#mx-body .c > button[data-i="1"]')].find((x) => /CL5/.test(x.getAttribute('aria-label') || ''));
       return b ? b.dataset.col : null;
     });
-    if (col) {
+    if (!col) throw new Error('no collapsed CL5 cell in row 1');
+    {
       await page.click(`#mx-body .c > button[data-i="1"][data-col="${col}"]`);
       await page.waitForSelector('dialog.pop[open]');
       await audit(page, 'collapsed device popover', scheme, width);

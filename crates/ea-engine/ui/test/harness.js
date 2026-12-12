@@ -93,4 +93,31 @@ async function waitFor(fn, ms, what) {
   }
 }
 
-module.exports = { open, closeBrowser, getBrowser, stepper, reqs, waitFor, BASE, UI, FILES, CSP };
+// axe-core (test-only, never part of the UI): $AXE_CORE (axe.min.js or the
+// package folder), else require.resolve('axe-core').
+let axeSrc = null;
+function axeSource() {
+  if (axeSrc) return axeSrc;
+  const tries = [];
+  if (process.env.AXE_CORE) {
+    const p = process.env.AXE_CORE;
+    tries.push(p.endsWith('.js') ? p : path.join(p, 'axe.min.js'));
+  }
+  try { tries.push(require.resolve('axe-core/axe.min.js')); } catch (_) { /* not installed */ }
+  for (const t of tries) if (fs.existsSync(t)) return (axeSrc = fs.readFileSync(t, 'utf8'));
+  throw new Error('axe-core not found. Set AXE_CORE to axe.min.js (or its package folder) or install axe-core (npm install --no-save axe-core).');
+}
+
+/** WCAG 2.1 A/AA violations on the page, as readable lines. The UI's CSP
+ *  forbids inline scripts, so axe is injected with page.evaluate (DevTools
+ *  protocol) rather than a <script> tag. */
+async function axeViolations(page) {
+  await page.evaluate(axeSource());
+  return page.evaluate(async () => {
+    const r = await window.axe.run(document, { runOnly: { type: 'tag', values: ['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa'] }, resultTypes: ['violations'] });
+    return r.violations.map((v) => v.id + ' (' + v.impact + ', ' + v.nodes.length + '): ' + v.help + ' :: ' +
+      v.nodes.slice(0, 4).map((n) => n.target.join(' ') + ' ' + ((n.any[0] && n.any[0].message) || (n.all[0] && n.all[0].message) || '')).join(' | '));
+  });
+}
+
+module.exports = { axeSource, axeViolations, open, closeBrowser, getBrowser, stepper, reqs, waitFor, BASE, UI, FILES, CSP };

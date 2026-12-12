@@ -12,8 +12,32 @@ fix common problems. The engine, the app and the installer are built by
 `macos/packaging/build.sh` (see `macos/packaging/README.md`). That script
 calls the same CMake commands shown here.
 
-Versions in this guide: EtherAudio 0.0.1, macOS 15 (Sequoia) or later, Apple
-silicon or Intel.
+Versions in this guide: EtherAudio 0.0.2 (development builds say
+`0.0.2-alpha.1`), macOS 15 (Sequoia) or later, Apple silicon or Intel.
+
+What changed for builders in 0.0.2:
+
+- **One version string.** The version comes from `Cargo.toml`
+  (`[workspace.package] version`). CMake reads it for the driver, `build.sh`
+  reads it for the pkg name (`EtherAudio-0.0.2-alpha.1.pkg`) and checks that
+  the app's `Info.plist` carries the same value
+  (`macos/packaging/tests/test-versions.sh` checks it on any machine).
+- **Icons** come from the brand kit, `EtherAudio-Brand-Kit/AppIcon.appiconset`
+  (finished PNGs, never resized or edited). The driver build makes
+  `DeviceIcon.icns` (shown by Audio MIDI Setup) and the app build makes
+  `AppIcon.icns`, both with `iconutil -c icns`, which ships with macOS. See
+  "Icons" below.
+- **Warnings.** libASPL's own warnings are silenced (CMake policy CMP0175
+  for the fetched project and `-Wno-reorder-init-list` on the libASPL target
+  only). Our sources must stay warning-free; `EA_WARNINGS_AS_ERRORS=ON`
+  checks that.
+- **Channel counts and latency need no reinstall and no rebuild.** The
+  device size (1 to 256 outputs and inputs, set separately) and the receive
+  buffer are settings. Changing the size restarts the engine by itself (a
+  few seconds), and the driver resizes the Core Audio device through a HAL
+  configuration change; `killall coreaudiod` is not needed. Changing the
+  receive buffer causes a short dropout only. See "Changing the device size
+  or latency" in section 3.
 
 ## 1. Prerequisites
 
@@ -83,14 +107,58 @@ cargo test -p ea-core mach_ipc
 | --- | --- | --- |
 | `CMAKE_OSX_ARCHITECTURES` | `arm64;x86_64` | Use `arm64` alone for a faster local build. |
 | `CMAKE_OSX_DEPLOYMENT_TARGET` | `15.0` | Minimum macOS version. |
+| `EA_WARNINGS_AS_ERRORS` | `OFF` | `ON` adds `-Werror` to EtherAudio's own targets (not to libASPL). The 0.0.2 Mac check builds once with it on: `cmake -S macos/driver -B macos/driver/build-werror -DEA_WARNINGS_AS_ERRORS=ON && cmake --build macos/driver/build-werror -j`. `build.sh` passes the environment variable of the same name through (and builds the app with `-warnings-as-errors`). |
 | `EA_CODESIGN_ID` | empty | Sign the bundle after building: `-` for ad-hoc, or a `Developer ID Application: …` identity (adds the hardened runtime and a secure timestamp). |
 | `EA_DRIVER_TRACE` | `OFF` | Build with libASPL tracing, which logs every HAL call. Very verbose. Debugging only. |
 | `EA_DRIVER_BUILD_TESTS` | `ON` | Build the unit tests. |
 | `EA_LIBASPL_TAG` | `v3.1.2` | The libASPL tag to fetch. Do not change it casually: the driver is checked against this exact API. |
 
+A clean build prints no warnings from libASPL. If you see warnings that
+mention files under `_deps/libaspl-src`, your CMake predates policy
+CMP0175 handling or the build directory is from an older checkout: delete
+the build directory and configure again.
+
 Use the default generator (Unix Makefiles) or Ninja (`-G Ninja`). The
 **Xcode generator is not supported**, because libASPL's build copies
 `compile_commands.json`, which Xcode projects do not produce.
+
+### Icons
+
+Both icons come from `EtherAudio-Brand-Kit/AppIcon.appiconset` (10 PNGs from
+16 to 1024 px, already named the way `iconutil` expects, plus
+`Contents.json`, which is left out):
+
+| Icon | Made by | Where it ends up |
+| --- | --- | --- |
+| `DeviceIcon.icns` | the driver's CMake build (copies the PNGs into `build/DeviceIcon.iconset`, runs `iconutil -c icns`) | `EtherAudio.driver/Contents/Resources/`, shown by Audio MIDI Setup for the EtherAudio device |
+| `AppIcon.icns` | `macos/app/build-app.sh` (same steps in `build.noindex/obj/AppIcon.iconset`) | `EtherAudio.app/Contents/Resources/`, `CFBundleIconFile` = `AppIcon`: Finder, About panel |
+| `StatusIconTemplate.png`, `@2x` | committed in `macos/app/Resources/` (made by `make-icons.py` with Pillow; run it only when the design changes) | the menu bar icon (a template image: macOS tints it for light and dark menu bars) |
+
+Without the brand kit both builds still succeed, with a warning, and the
+bundles have no icon. Check the result with
+`ls macos/driver/build/EtherAudio.driver/Contents/Resources/` and
+`ls dist/build.noindex/EtherAudio.app/Contents/Resources/`.
+
+### Build the app alone
+
+```sh
+macos/app/build-app.sh                 # universal, ad-hoc signed, into macos/app/build.noindex
+macos/app/build-app.sh --arch arm64 --warnings-as-errors
+SWIFTC="$(xcrun --find swiftc)" macos/app/run-tests.sh   # the app's unit tests (also run on Linux)
+```
+
+### Tests that need no Mac
+
+These run on any machine with bash and python3 (the developers run them on
+Linux before every hand-over):
+
+```sh
+macos/packaging/tests/run-all.sh       # bash -n, shellcheck (if installed), version, icon and script tests
+macos/app/run-tests.sh                 # Swift unit tests, needs swiftc
+```
+
+`macos/app/Tests/capture-fixtures.sh` refreshes the JSON the Swift tests
+decode from a real engine (`cargo build -p ea-engine` first).
 
 ## 3. Install for testing
 
@@ -122,16 +190,37 @@ command is blocked for coreaudiod.
 Check the result:
 
 - **Audio MIDI Setup** (`open -a "Audio MIDI Setup"`) lists **EtherAudio**
-  with 64 inputs and 64 outputs at 48,000 Hz.
+  with the EtherAudio icon, at 48,000 Hz, with the configured number of
+  inputs and outputs (64 and 64 unless you changed them).
 - `system_profiler SPAudioDataType | grep -A6 EtherAudio`
-- With the engine running, `etheraudio status` reports `driver.connected`.
-  While an app plays to or records from the device, it also reports
-  `driver.io_running`.
+- With the engine running, `etheraudio device` shows the configured, running
+  and Core Audio counts and latencies, and `etheraudio status` shows
+  `Driver:  connected yes, in use …, in sync yes`. "In use" is yes while an
+  app plays to or records from the device.
 - The meters in the web UI (http://127.0.0.1:47800/) move while an app plays
   into EtherAudio. `etheraudio shm tone` and `shm meter` do not work against
   the installed engine on macOS: it shares memory with the driver over Mach
   IPC, and those tools use POSIX shared memory (Linux, or debug builds run
   with `--shm-name`).
+
+### Changing the device size or latency
+
+No reinstall, no rebuild:
+
+```sh
+etheraudio device channels 128 32       # asks, then the engine restarts (a few seconds)
+etheraudio device                       # Core Audio: 128 outputs, 32 inputs ... in sync
+etheraudio latency set 10               # receive buffer 10 ms: a short dropout only
+etheraudio latency                      # what apps see
+```
+
+The menu bar app (Device Channels, Receive Buffer) and the web UI
+(Settings) do the same. The driver remembers the last size and latencies in
+the HAL plug-in storage, so the device comes up with the right size after a
+reboot, before the engine runs. If the device does not pick up a change
+within 15 seconds, the menu shows "Audio device has not picked up the
+change" and offers "Restart Core Audio…" (an administrator prompt, then
+`killall coreaudiod`).
 
 To uninstall everything, run `macos/packaging/uninstall.sh`. To remove only
 the driver: `sudo rm -rf /Library/Audio/Plug-Ins/HAL/EtherAudio.driver && sudo killall coreaudiod`.
@@ -165,8 +254,11 @@ Typical driver messages:
 
 | Message | Meaning |
 | --- | --- |
-| `driver: EtherAudio 0.0.1 initialised` | The HAL loaded and initialised the plug-in. |
-| `engine link: connected to engine region, instance …` | Shared memory is mapped. Audio can flow. |
+| `driver: EtherAudio 0.0.2-alpha.1 initialised: 64 outputs x 64 inputs, input latency 240, output latency 240 frames, icon file://…` | The HAL loaded and initialised the plug-in with the stored size and latencies. `icon` is empty when the bundle has no `DeviceIcon.icns`. |
+| `engine link: connected to engine region, instance …, 64 outputs x 64 inputs, … bytes` | Shared memory is mapped. Audio can flow. |
+| `device: requesting 128 outputs x 32 inputs, … (now 64 x 64)` | The engine's settings differ from the device; the driver asked Core Audio for a configuration change. |
+| `device: now 128 outputs x 32 inputs, input latency …` | Core Audio applied the change. Apps see a new stream format. |
+| `device: configuration change incomplete (…); will retry` | Core Audio did not apply the whole change; the driver tries again. If it repeats, use "Restart Core Audio…" in the menu. |
 | `engine link: cannot connect to engine: service not found …` | The engine is not loaded by launchd (see Troubleshooting). Retries every second. |
 | `engine link: switched to new engine region` | The engine restarted. The driver remapped the region. |
 | `device: IO started (engine clock, origin …)` / `(free-run, engine absent …)` | An app started IO on the device. |
@@ -221,6 +313,9 @@ Engine logs are in `/Library/Logs/EtherAudio/etheraudiod.log`.
 
 **Glitches or drift**
 
+- `etheraudio status` lists `underruns` and `start silence` per send stream.
+  Start silence grows each time an app starts playback (the first packet is
+  partly silent) and is normal. Underruns are gaps while playing.
 - The device runs at 48 kHz only. Apps that open it at another rate are
   resampled by Core Audio.
 - The zero time stamps follow the engine's PTP-disciplined clock. After a

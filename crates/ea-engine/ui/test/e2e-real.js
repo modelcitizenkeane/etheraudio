@@ -17,6 +17,9 @@
 //   6. change B to 16 outputs x 40 inputs in Settings; B exits to restart
 //      (run by hand, as SPEC 3.3 says), the test starts it again and the
 //      page reports the new size.
+// Along the way: axe-core WCAG 2.1 AA audits of the real pages in light and
+// dark at 1440 x 900 and 1000 x 760 (NO_AXE=1 skips them; see harness.js for
+// where axe-core is found).
 // Fails on any browser console error, except connection-refused messages
 // while B is down for the restart in step 6 (Chromium logs every failed
 // fetch; the page shows the restart banner then).
@@ -32,6 +35,7 @@ const os = require('os');
 const path = require('path');
 const assert = require('assert');
 const { chromium } = require('playwright');
+const H = require('./harness');
 
 const ROOT = path.resolve(__dirname, '../../../..');
 const BIN = path.resolve(process.argv[2] || path.join(ROOT, 'target/debug/etheraudiod'));
@@ -157,6 +161,46 @@ async function main() {
     await shot(pb, 'e2e-receiving');
     step('B: Shift+click routes Stage Mix 1-32 to inputs 1-32 in one action; cells show Receiving');
 
+    // WCAG audit of the live pages, light (this context) and dark.
+    if (!process.env.NO_AXE) {
+      const audit = async (p, what) => {
+        const v = await H.axeViolations(p);
+        assert.deepStrictEqual(v, [], what + ': axe violations');
+      };
+      await audit(pb, 'B receive, light, 1440');
+      await pb.setViewportSize({ width: 1000, height: 760 });
+      await pb.waitForTimeout(300);
+      await shot(pb, 'e2e-receiving-light-1000');
+      await audit(pb, 'B receive, light, 1000');
+      await pb.setViewportSize({ width: 1440, height: 900 });
+      await pa.goto(A.base + '#send');
+      await pa.waitForSelector('#send-list .scard');
+      await audit(pa, 'A send, light');
+      const dctx = await browser.newContext({ viewport: { width: 1440, height: 900 }, colorScheme: 'dark', reducedMotion: 'reduce' });
+      try {
+        const pd = await dctx.newPage(); watch(pd, 'B dark');
+        await pd.goto(B.base + '#receive');
+        await pd.waitForFunction((sel) => { const b = document.querySelector(sel); return b && b.getAttribute('data-st') === 'receiving'; }, cell(3, 3), { timeout: 15000 });
+        await pd.waitForTimeout(300);
+        await shot(pd, 'e2e-receiving-dark-1440');
+        await audit(pd, 'B receive, dark, 1440');
+        await pd.setViewportSize({ width: 1000, height: 760 });
+        await pd.waitForTimeout(300);
+        await shot(pd, 'e2e-receiving-dark-1000');
+        await audit(pd, 'B receive, dark, 1000');
+        for (const t of ['send', 'presets', 'settings', 'status']) {
+          await pd.click('#t-' + t);
+          await pd.waitForTimeout(400);
+          await shot(pd, 'e2e-dark-' + t);
+          await audit(pd, 'B ' + t + ', dark');
+        }
+        await pd.close();
+      } finally {
+        await dctx.close();
+      }
+      step('axe-core: no WCAG 2.1 A/AA violations on the live Receive, Send, Presets, Settings and Status pages, light and dark, 1440 and 1000 px wide');
+    }
+
     await pb.evaluate(() => { const sc = document.getElementById('mx-scroll'); sc.scrollTop = 30 * 28; sc.dispatchEvent(new Event('scroll')); });
     await pb.waitForSelector(cell(40, 5));
     await pb.click(cell(40, 5));
@@ -213,6 +257,7 @@ async function main() {
     await pb.waitForFunction(() => /Waiting for source/.test(document.getElementById('mx-head').textContent));
     assert.strictEqual((await B.get('routes')).routes.length, 32, 'routes are kept while the source is away');
     await shot(pb, 'e2e-waiting');
+    if (!process.env.NO_AXE) assert.deepStrictEqual(await H.axeViolations(pb), [], 'waiting state: axe violations');
     step('A stopped: B keeps the 32 routes and shows them "Waiting for source"');
 
     // 6. Channel counts: 16 outputs x 40 inputs.

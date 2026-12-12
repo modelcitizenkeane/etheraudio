@@ -1026,6 +1026,181 @@ test("no em dash in any text the presenter or the menus produce") {
     }
 }
 
+// MARK: - Real engine captures (Tests/fixtures, Tests/capture-fixtures.sh)
+
+/// Directory of the JSON captured from a real etheraudiod: the first
+/// command-line argument (run-tests.sh passes it), else next to this file.
+let fixturesDir: URL = {
+    if CommandLine.arguments.count > 1 {
+        return URL(fileURLWithPath: CommandLine.arguments[1], isDirectory: true)
+    }
+    return URL(fileURLWithPath: "\(#filePath)").deletingLastPathComponent()
+        .appendingPathComponent("fixtures", isDirectory: true)
+}()
+
+/// A captured engine answer as the app sees it after `APIClient.interpret`:
+/// the HTTP status the capture recorded (`_http_status`) and the body.
+func captured(_ name: String) throws -> APIResponse {
+    let url = fixturesDir.appendingPathComponent("engine-\(name).json")
+    let data = try Data(contentsOf: url)
+    let code = (jsonObject(data)["_http_status"] as? Int) ?? 200
+    let response = HTTPURLResponse(url: URL(string: "http://127.0.0.1:47800/")!, statusCode: code,
+                                   httpVersion: "HTTP/1.1", headerFields: nil)
+    return APIClient.interpret(data: data, response: response, error: nil)
+}
+
+/// A captured status, through the poller's own interpretation.
+func capturedStatus(_ name: String) throws -> EngineStatus {
+    let data = try Data(contentsOf: fixturesDir.appendingPathComponent("engine-\(name).json"))
+    let response = HTTPURLResponse(url: URL(string: "http://127.0.0.1:47800/api/v1/status")!, statusCode: 200,
+                                   httpVersion: "HTTP/1.1", headerFields: nil)
+    switch StatusClient.interpret(data: data, response: response, error: nil) {
+    case .success(let s): return s
+    case .failure(let e): throw e
+    }
+}
+
+/// The workspace version the captures came from (they must be current).
+func workspaceVersion() -> String? {
+    let cargo = fixturesDir.deletingLastPathComponent().deletingLastPathComponent()
+        .deletingLastPathComponent().deletingLastPathComponent().appendingPathComponent("Cargo.toml")
+    guard let text = try? String(contentsOf: cargo, encoding: .utf8) else { return nil }
+    var inPackage = false
+    for raw in text.split(separator: "\n") {
+        let line = raw.trimmingCharacters(in: .whitespaces)
+        if line.hasPrefix("[") { inPackage = line == "[workspace.package]"; continue }
+        if inPackage, line.hasPrefix("version"), let q1 = line.firstIndex(of: "\"") {
+            let rest = line[line.index(after: q1)...]
+            if let q2 = rest.firstIndex(of: "\"") { return String(rest[..<q2]) }
+        }
+    }
+    return nil
+}
+
+test("captures: default status of a fresh engine") {
+    let s = try capturedStatus("status-default")
+    if let v = workspaceVersion() {
+        checkEqual(s.version, v, "captures are from the current workspace version (rerun capture-fixtures.sh)")
+    }
+    checkEqual(s.channelsPlay, 64)
+    checkEqual(s.channelsRec, 64)
+    checkEqual(s.configuredCounts, ChannelCounts(outputs: 64, inputs: 64))
+    checkEqual(s.restartPending, false)
+    checkEqual(s.rxLatencyMs, 5)
+    checkEqual(s.playoutLatencyMs, 5)
+    checkEqual(s.latency, LatencyFrames(inputFrames: 240, outputFrames: 240, safetyOffsetFrames: 48))
+    checkEqual(s.routes?.total, 0)
+    checkEqual(s.routingLocked, false)
+    check(s.nodeIdConflict == nil, "no identity conflict")
+    checkEqual(s.tx.count, 1, "the initial send has one part")
+    checkEqual(s.tx.first?.part, 1)
+    checkEqual(s.tx.first?.outputs, [1, 2, 3, 4, 5, 6, 7, 8].map { Optional($0) })
+    checkEqual(s.driver.connected, false, "no driver on Linux")
+
+    let p = StatusPresenter.present(.online(s, at: Date()))
+    check(p.lines.contains("Device: 64 outputs, 64 inputs"), "device line: \(p.lines)")
+    check(p.lines.contains("Receive buffer: 5 ms (apps see 6.0 ms in, 6.0 ms out)"), "buffer line: \(p.lines)")
+    check(p.lines.contains("Driver: not loaded"), "driver line: \(p.lines)")
+    check(!p.lines.contains { $0.hasPrefix("Routes:") }, "no routes line without routes")
+    check(!p.lines.contains(StatusPresenter.lockedLine), "not locked")
+    checkEqual(MenuModel.checkedChannelPreset(s.configuredCounts), 4, "64 x 64 checked")
+    checkEqual(MenuModel.checkedBufferPreset(s.rxLatencyMs), 1, "5 ms checked")
+    checkEqual(MenuModel.bufferMenuTitle(s.rxLatencyMs), "Receive Buffer")
+}
+
+test("captures: a 32-channel send routed to 32 inputs") {
+    let s = try capturedStatus("status-routes")
+    checkEqual(s.tx.count, 5, "send-1 (1 part) and Stage Mix 1-32 (4 parts)")
+    let stage = s.tx.filter { $0.name.hasPrefix("Stage Mix") }.map { $0.name }
+    checkEqual(stage, ["Stage Mix 1-8", "Stage Mix 9-16", "Stage Mix 17-24", "Stage Mix 25-32"])
+    checkEqual(s.routes?.total, 32)
+    checkEqual(s.rx.count, 4, "one subscription per part")
+    checkEqual(s.rx.first?.inputs, [33, 34, 35, 36, 37, 38, 39, 40])
+    let p = StatusPresenter.present(.online(s, at: Date()))
+    let routes = p.lines.first { $0.hasPrefix("Routes:") }
+    check(routes != nil && routes!.hasPrefix("Routes: "), "routes line: \(p.lines)")
+    check(p.lines.contains { $0.hasPrefix("Sending: 5 streams, about 48.") }, "sending line: \(p.lines)")
+}
+
+test("captures: presets list, save, replace question, dry run") {
+    let saved = try captured("preset-saved")
+    checkEqual(saved.status, 201)
+    check(saved.isSuccess, "201 is success")
+    let exists = try captured("preset-exists")
+    checkEqual(exists.status, 409, "saving an existing name asks to replace")
+    check(exists.errorMessage?.contains("Sunday") == true, "engine message kept: \(exists.errorMessage ?? "")")
+
+    let list = try captured("presets").decode(PresetList.self)
+    checkEqual(list?.presets.map { $0.name }, ["Sunday"])
+    checkEqual(list?.presets.first?.routes, 32)
+
+    let dry = try captured("preset-dry-run").decode(PresetApplyResult.self)
+    check(dry != nil, "dry-run result decodes")
+    if let d = dry {
+        checkEqual(d.added, 3)
+        checkEqual(d.unchanged, 29)
+        checkEqual(MenuModel.presetLoadQuestion(name: "Sunday", result: d), "Load preset Sunday? 3 routes change.")
+    }
+}
+
+test("captures: channel-count conflict and change") {
+    let conflict = try captured("channels-conflict")
+    checkEqual(conflict.status, 409)
+    let decoded = conflict.decode(ChannelConflictResponse.self)
+    check(decoded?.conflicts != nil, "conflicts decode")
+    if let c = decoded?.conflicts {
+        checkEqual(c.routes.count, 29, "33..64 minus the 3 cleared")
+        checkEqual(c.sendOutputs.count, 1)
+        checkEqual(c.sendOutputs.first?.outputs.count, 16)
+        checkEqual(MenuModel.conflictText(c), "29 routes and 16 send channels use channels that would no longer exist.")
+    }
+    check(decoded?.error.isEmpty == false, "engine error text present")
+
+    let restart = try captured("device-restart")
+    checkEqual(restart.status, 200)
+    let s = try capturedStatus("status-restart-pending")
+    checkEqual(s.restartPending, true)
+    checkEqual(s.configuredCounts, ChannelCounts(outputs: 128, inputs: 32))
+    checkEqual(s.channelsPlay, 64, "the running region keeps its counts until the restart")
+    let p = StatusPresenter.present(.online(s, at: Date()))
+    check(p.lines.contains("Device: 128 outputs, 32 inputs (restarting…)"), "restart line: \(p.lines)")
+    checkEqual(MenuModel.checkedChannelPreset(s.configuredCounts), nil, "128 x 32 is custom")
+    checkEqual(MenuModel.channelsMenuTitle(s.configuredCounts), "Device Channels (custom: 128 x 32)")
+}
+
+test("captures: custom receive buffer") {
+    let device = try captured("device-custom-buffer")
+    checkEqual(device.status, 200)
+    let s = try capturedStatus("status-custom-buffer")
+    checkEqual(s.rxLatencyMs, 7.5)
+    checkEqual(s.latency?.inputFrames, 360)
+    checkEqual(MenuModel.checkedBufferPreset(s.rxLatencyMs), nil)
+    checkEqual(MenuModel.bufferMenuTitle(s.rxLatencyMs), "Receive Buffer (custom: 7.5 ms)")
+    let p = StatusPresenter.present(.online(s, at: Date()))
+    check(p.lines.contains("Receive buffer: 7.5 ms (apps see 8.5 ms in, 6.0 ms out)"), "buffer line: \(p.lines)")
+}
+
+test("captures: routing lock") {
+    let on = try captured("lock-on")
+    checkEqual(on.decode(LockState.self)?.locked, true)
+    let refused = try captured("locked-apply")
+    checkEqual(refused.status, 423)
+    checkEqual(refused.errorMessage, "Routing is locked. Unlock it in Settings or from the EtherAudio menu.",
+               "423 shown verbatim")
+    let s = try capturedStatus("status-locked")
+    checkEqual(s.routingLocked, true)
+    check(StatusPresenter.present(.online(s, at: Date())).lines.contains(StatusPresenter.lockedLine), "lock line")
+}
+
+test("captures: no em dash in any engine text the app shows") {
+    let names = try FileManager.default.contentsOfDirectory(atPath: fixturesDir.path).filter { $0.hasSuffix(".json") }
+    check(names.count >= 14, "fixtures present in \(fixturesDir.path)")
+    for n in names {
+        let text = try String(contentsOf: fixturesDir.appendingPathComponent(n), encoding: .utf8)
+        check(!text.contains("\u{2014}"), "em dash in \(n)")
+    }
+}
+
 // MARK: - Summary
 
 print("\(checks) checks, \(failures) failures")

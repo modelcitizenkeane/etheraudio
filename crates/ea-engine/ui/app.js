@@ -680,7 +680,7 @@ function buildOutGrid() {
     const b = el('button', {
       class: 'og', type: 'button', tabIndex: -1,
       attrs: { 'aria-pressed': 'false', 'aria-label': 'Output ' + o + (nm ? ' ' + nm : ''), 'data-o': o },
-    }, [el('span', { class: 'n', text: String(o) }), el('span', { class: 'l', text: nm }), el('i', { class: 'om' })]);
+    }, [el('span', { class: 'n', text: String(o) }), ' ', el('span', { class: 'l', text: nm }), el('i', { class: 'om' })]);
     const pen = el('button', { class: 'ibtn', type: 'button', tabIndex: -1, attrs: { 'aria-label': 'Name output ' + o, title: 'Name output ' + o } }, [icon('pencil')]);
     pen.addEventListener('click', () => renameOutput(o));
     SD.cells.push(b);
@@ -980,7 +980,7 @@ function renderPresets() {
     el('td', { class: 'acts' }, [
       el('button', { class: 'btn small', type: 'button', text: 'Load…', disabled: S.locked, attrs: { 'aria-label': 'Load ' + p.name }, onclick: () => loadPreset(p.name) }),
       ' ',
-      el('button', { class: 'btn small', type: 'button', text: 'Replace with current routing', attrs: { 'aria-label': 'Replace ' + p.name + ' with current routing' }, onclick: () => savePreset(p.name, true) }),
+      el('button', { class: 'btn small', type: 'button', text: 'Replace with current routing', attrs: { 'aria-label': 'Replace with current routing: ' + p.name }, onclick: () => savePreset(p.name, true) }),
       ' ',
       el('button', { class: 'btn small danger', type: 'button', text: 'Delete', attrs: { 'aria-label': 'Delete ' + p.name }, onclick: () => deletePreset(p.name) }),
     ]),

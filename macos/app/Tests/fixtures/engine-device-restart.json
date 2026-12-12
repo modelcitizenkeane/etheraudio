@@ -1,0 +1,185 @@
+{
+  "_http_status": 200,
+  "before": [
+    {
+      "channel": 4,
+      "input": 36,
+      "source": "ea-11b29ac0480cef6b-send-2"
+    },
+    {
+      "channel": 5,
+      "input": 37,
+      "source": "ea-11b29ac0480cef6b-send-2"
+    },
+    {
+      "channel": 6,
+      "input": 38,
+      "source": "ea-11b29ac0480cef6b-send-2"
+    },
+    {
+      "channel": 7,
+      "input": 39,
+      "source": "ea-11b29ac0480cef6b-send-2"
+    },
+    {
+      "channel": 8,
+      "input": 40,
+      "source": "ea-11b29ac0480cef6b-send-2"
+    },
+    {
+      "channel": 9,
+      "input": 41,
+      "source": "ea-11b29ac0480cef6b-send-2"
+    },
+    {
+      "channel": 10,
+      "input": 42,
+      "source": "ea-11b29ac0480cef6b-send-2"
+    },
+    {
+      "channel": 11,
+      "input": 43,
+      "source": "ea-11b29ac0480cef6b-send-2"
+    },
+    {
+      "channel": 12,
+      "input": 44,
+      "source": "ea-11b29ac0480cef6b-send-2"
+    },
+    {
+      "channel": 13,
+      "input": 45,
+      "source": "ea-11b29ac0480cef6b-send-2"
+    },
+    {
+      "channel": 14,
+      "input": 46,
+      "source": "ea-11b29ac0480cef6b-send-2"
+    },
+    {
+      "channel": 15,
+      "input": 47,
+      "source": "ea-11b29ac0480cef6b-send-2"
+    },
+    {
+      "channel": 16,
+      "input": 48,
+      "source": "ea-11b29ac0480cef6b-send-2"
+    },
+    {
+      "channel": 17,
+      "input": 49,
+      "source": "ea-11b29ac0480cef6b-send-2"
+    },
+    {
+      "channel": 18,
+      "input": 50,
+      "source": "ea-11b29ac0480cef6b-send-2"
+    },
+    {
+      "channel": 19,
+      "input": 51,
+      "source": "ea-11b29ac0480cef6b-send-2"
+    },
+    {
+      "channel": 20,
+      "input": 52,
+      "source": "ea-11b29ac0480cef6b-send-2"
+    },
+    {
+      "channel": 21,
+      "input": 53,
+      "source": "ea-11b29ac0480cef6b-send-2"
+    },
+    {
+      "channel": 22,
+      "input": 54,
+      "source": "ea-11b29ac0480cef6b-send-2"
+    },
+    {
+      "channel": 23,
+      "input": 55,
+      "source": "ea-11b29ac0480cef6b-send-2"
+    },
+    {
+      "channel": 24,
+      "input": 56,
+      "source": "ea-11b29ac0480cef6b-send-2"
+    },
+    {
+      "channel": 25,
+      "input": 57,
+      "source": "ea-11b29ac0480cef6b-send-2"
+    },
+    {
+      "channel": 26,
+      "input": 58,
+      "source": "ea-11b29ac0480cef6b-send-2"
+    },
+    {
+      "channel": 27,
+      "input": 59,
+      "source": "ea-11b29ac0480cef6b-send-2"
+    },
+    {
+      "channel": 28,
+      "input": 60,
+      "source": "ea-11b29ac0480cef6b-send-2"
+    },
+    {
+      "channel": 29,
+      "input": 61,
+      "source": "ea-11b29ac0480cef6b-send-2"
+    },
+    {
+      "channel": 30,
+      "input": 62,
+      "source": "ea-11b29ac0480cef6b-send-2"
+    },
+    {
+      "channel": 31,
+      "input": 63,
+      "source": "ea-11b29ac0480cef6b-send-2"
+    },
+    {
+      "channel": 32,
+      "input": 64,
+      "source": "ea-11b29ac0480cef6b-send-2"
+    }
+  ],
+  "core_audio": {
+    "connected": false,
+    "in_sync": false,
+    "input_latency_frames": 0,
+    "inputs": 0,
+    "output_latency_frames": 0,
+    "outputs": 0,
+    "updating": false
+  },
+  "inputs": 32,
+  "latency": {
+    "input_frames": 240,
+    "input_ms": 6.0,
+    "output_frames": 240,
+    "output_ms": 6.0,
+    "safety_offset_frames": 48
+  },
+  "limits": {
+    "channels_max": 256,
+    "channels_min": 1,
+    "playout_latency_ms_max": 100.0,
+    "playout_latency_ms_min": 0,
+    "rx_latency_ms_max": 100.0,
+    "rx_latency_ms_min": 0.25,
+    "rx_latency_ms_recommended_min": 3
+  },
+  "outputs": 128,
+  "playout_latency_ms": 5.0,
+  "restart_pending": true,
+  "running": {
+    "inputs": 64,
+    "outputs": 64
+  },
+  "rx_latency_ms": 5.0,
+  "warning": null
+}

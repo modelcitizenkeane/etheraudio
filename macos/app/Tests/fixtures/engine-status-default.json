@@ -1,0 +1,95 @@
+{
+  "_http_status": 200,
+  "channels_configured": {
+    "inputs": 64,
+    "outputs": 64
+  },
+  "channels_play": 64,
+  "channels_rec": 64,
+  "clock": {
+    "epoch": 0,
+    "gm_identity": "02-FC-00-FF-FE-00-00-01",
+    "identity": "02-FC-00-FF-FE-00-00-01",
+    "locked": false,
+    "mean_path_delay_ns": 0,
+    "mode": "auto",
+    "offset_ns": 0,
+    "ptp_enabled": false,
+    "role": "freerun"
+  },
+  "config_revision": "ecc124bbc2dcd02e-0",
+  "device_name": "vm",
+  "discovered_dropped": 0,
+  "driver": {
+    "channels_play": 0,
+    "channels_rec": 0,
+    "connected": false,
+    "in_sync": false,
+    "io_running": false,
+    "play_latency_frames": 0,
+    "rec_latency_frames": 0,
+    "updating": false
+  },
+  "engine_state": 1,
+  "hostname": "vm",
+  "interface": "eth0",
+  "interface_error": null,
+  "interface_wireless": false,
+  "ip": "192.0.2.2",
+  "latency": {
+    "input_frames": 240,
+    "output_frames": 240,
+    "safety_offset_frames": 48
+  },
+  "node_id": "11b29ac0480cef6b",
+  "node_id_conflict": null,
+  "playout_latency_ms": 5.0,
+  "restart_pending": false,
+  "routes": {
+    "connecting": 0,
+    "error": 0,
+    "no_audio": 0,
+    "out_of_time": 0,
+    "receiving": 0,
+    "total": 0,
+    "waiting": 0
+  },
+  "routing_locked": false,
+  "rx": [],
+  "rx_latency_ms": 5.0,
+  "sample_rate": 48000,
+  "tx": [
+    {
+      "bandwidth_mbps": 9.6,
+      "bytes": 256080,
+      "channels": 8,
+      "dest": "239.69.2.1",
+      "enabled": true,
+      "error": null,
+      "id": "send-1.1",
+      "name": "vm 1-8",
+      "outputs": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8
+      ],
+      "packets": 220,
+      "part": 1,
+      "port": 5004,
+      "send": "send-1",
+      "send_errors": 0,
+      "skipped": 0,
+      "start_silence": 0,
+      "underruns": 0,
+      "warning": null
+    }
+  ],
+  "tx_bandwidth_mbps": 9.6,
+  "uptime_s": 0,
+  "version": "0.0.2-alpha.1"
+}
