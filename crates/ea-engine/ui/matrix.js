@@ -398,90 +398,53 @@ function renderHead(v) {
   headTabStop();
 }
 
-// ------------------------------------------------------------ header keyboard (one tab stop)
-// The header buttons (collapse, rename, menu, channel names) are one Tab
-// stop with a roving tabindex, like the grid body: arrows move between
-// them, Down from a channel header goes into the grid below it.
+// ------------------------------------------------------------ header keyboard
+// Header buttons are one Tab stop (roving tabindex); arrows move between
+// them, Down from the last header row goes into the grid below.
 
 function headKey(b) {
-  const d = b.dataset;
-  return d.collapse ? 'C|' + d.collapse : d.hostRename ? 'R|' + d.hostRename : d.srcMenu ? 'M|' + d.srcMenu : d.chRename ? 'N|' + d.chRename : '';
+  for (const a of ['collapse', 'hostRename', 'srcMenu', 'chRename']) if (b.dataset[a]) return a + '|' + b.dataset[a];
+  return '';
 }
 
 function headTabStop() {
-  const bs = $('mx-head').querySelectorAll('button');
-  let target = null;
-  if (M.headActive) for (const b of bs) if (headKey(b) === M.headActive) { target = b; break; }
-  if (!target) target = $('mx-hr1') && $('mx-hr1').querySelector('button') || bs[0] || null;
-  for (const b of bs) { const t = b === target ? 0 : -1; if (b.tabIndex !== t) b.tabIndex = t; }
+  const bs = [...$('mx-head').querySelectorAll('button')];
+  const t = bs.find((b) => headKey(b) === M.headActive) || bs[0];
+  for (const b of bs) b.tabIndex = b === t ? 0 : -1;
 }
 
-function headRowButtons(n) {
+/** Buttons of header row n (1-3) with their centre x, left to right. */
+function headBtns(n) {
   const r = $('mx-hr' + n);
-  if (!r) return [];
-  return [...r.querySelectorAll('button')].map((b) => ({ b, x: b.getBoundingClientRect().left + b.offsetWidth / 2 })).sort((p, q) => p.x - q.x);
-}
-
-function focusHead(b) {
-  M.headActive = headKey(b);
-  headTabStop();
-  b.focus();
+  return r ? [...r.querySelectorAll('button')].map((b) => ({ b, x: b.getBoundingClientRect().left + b.offsetWidth / 2 })).sort((p, q) => p.x - q.x) : [];
 }
 
 function onHeadKey(e) {
-  const b = e.target.closest && e.target.closest('#mx-head button');
-  if (!b) return;
-  const hr = b.closest('[role="row"]');
-  const row = hr ? +hr.getAttribute('aria-rowindex') : 0;
-  if (!row) return;
-  const list = headRowButtons(row);
-  const k = list.findIndex((p) => p.b === b);
-  const x = list[k] ? list[k].x : 0;
-  const nearest = (n) => {
-    const l = headRowButtons(n);
-    let best = null;
-    for (const p of l) if (!best || Math.abs(p.x - x) < Math.abs(best.x - x)) best = p;
-    return best && best.b;
-  };
-  let to = null;
-  switch (e.key) {
-    case 'ArrowRight': to = list[k + 1] && list[k + 1].b; break;
-    case 'ArrowLeft': to = list[k - 1] && list[k - 1].b; break;
-    case 'Home': to = list[0] && list[0].b; break;
-    case 'End': to = list[list.length - 1] && list[list.length - 1].b; break;
-    case 'ArrowUp': for (let n = row - 1; n >= 1 && !to; n--) to = nearest(n); break;
-    case 'ArrowDown': {
-      for (let n = row + 1; n <= 3 && !to; n++) to = nearest(n);
-      if (!to) {
-        // Into the grid, the column under this header.
-        e.preventDefault();
-        const h = b.closest('[role="columnheader"]');
-        const ci = h ? +h.getAttribute('aria-colindex') - 2 : 0;
-        focusGrid(Math.max(0, ci));
-        return;
-      }
-      break;
-    }
-    default: return;
-  }
+  const b = e.target.closest('#mx-head button'), hr = b && b.closest('[role="row"]');
+  if (!hr) return;
+  const row = +hr.getAttribute('aria-rowindex'), list = headBtns(row);
+  const k = list.findIndex((p) => p.b === b), x = list[k].x;
+  const near = (n) => headBtns(n).reduce((a, p) => (!a || Math.abs(p.x - x) < Math.abs(a.x - x) ? p : a), null);
+  let to;
+  if (e.key === 'ArrowRight') to = list[k + 1];
+  else if (e.key === 'ArrowLeft') to = list[k - 1];
+  else if (e.key === 'Home') to = list[0];
+  else if (e.key === 'End') to = list[list.length - 1];
+  else if (e.key === 'ArrowUp') for (let n = row - 1; n >= 1 && !to; n--) to = near(n);
+  else if (e.key === 'ArrowDown') {
+    for (let n = row + 1; n <= 3 && !to; n++) to = near(n);
+    if (!to) { e.preventDefault(); const h = b.closest('[role="columnheader"]'); focusGrid(Math.max(0, +h.getAttribute('aria-colindex') - 2)); return; }
+  } else return;
   e.preventDefault();
-  if (to) focusHead(to);
+  if (to) { M.headActive = headKey(to.b); headTabStop(); to.b.focus(); }
 }
 
-/** Moves keyboard focus into the grid: the cell that has the tab stop, or
- *  the first visible row in column `ci`. */
+/** Focus into the grid: the active cell, else the first visible row in column ci. */
 function focusGrid(ci) {
   if (!M.rows.length || !M.cols.length) return;
-  const sc = $('mx-scroll');
-  const ri = Math.min(M.rows.length - 1, Math.floor(sc.scrollTop / CELL));
-  if (ci == null) {
-    if (M.active && M.rowIdx.has(M.active.input) && (M.active.col === '#pick' || M.active.col === '#pen' || M.colIdx.has(M.active.col))) {
-      focusCell(M.rowIdx.get(M.active.input), M.active.col);
-      return;
-    }
-    ci = Math.min(M.cols.length - 1, Math.floor(sc.scrollLeft / CELL));
-  }
-  focusCell(ri, ci);
+  const sc = $('mx-scroll'), a = M.active;
+  if (ci == null && a && M.rowIdx.has(a.input) && (a.col[0] === '#' || M.colIdx.has(a.col))) return focusCell(M.rowIdx.get(a.input), a.col);
+  focusCell(Math.floor(sc.scrollTop / CELL), ci == null ? Math.floor(sc.scrollLeft / CELL) : ci);
 }
 
 function rowEl(input) {
@@ -798,8 +761,7 @@ function mapPlan(s, ch, input, count) {
 async function mapFrom(s, ch, input, count) {
   const { plan, m, want } = mapPlan(s, ch, input, count);
   if (!m) return;
-  // With "Only routed inputs" or a search on, some of the inputs this maps
-  // to are not on screen: say so before routing them.
+  // Say so when a filter hides some of the inputs this routes.
   const hidden = [...plan.keys()].filter((i) => !M.rowIdx.has(i));
   if (hidden.length) {
     const n = replaced(plan);
@@ -872,9 +834,8 @@ function hostPlan(h, srcs, input, only) {
 }
 
 async function collapsedHost(input, h, colSrcs, btn) {
-  // The preview, the replace count and the op all use this one list. With
-  // "Only sources in use" on, the column holds only some of the device's
-  // sources, and only those are routed (map_host with `sources`).
+  // Preview, replace count and op use one list: with "Only sources in use"
+  // the column holds some of the device's sources, and only those are sent.
   const srcs = colSrcs.filter((s) => !(h.local && !s.present));
   const all = h.sources.map((k) => M.src.get(k)).filter((s) => s && !(h.local && !s.present));
   const subset = srcs.length !== all.length;
@@ -1258,41 +1219,22 @@ async function submitClear(e) {
 
 // ------------------------------------------------------------ undo
 
-/** Records an undo step. `before` is the mutation's list of changed inputs
- *  with their old routes; `after` (optional) is the full route list the
- *  mutation left (an array of {input, source, channel}), so Undo can check
- *  later that those inputs were not changed again since. Steps do not depend
- *  on the config revision: any other change (a rename, a send edit, another
- *  undo) leaves them usable as long as their own inputs are as they were. */
+/** Records an undo step from a mutation's `before`. `after` (optional, the
+ *  route list the mutation left) lets Undo check that those inputs have not
+ *  changed since; other changes (renames, other inputs) do not block it. */
 function pushUndo(before, label, after) {
   const ops = before.map((b) => (b.source != null ? { op: 'set', input: b.input, source: b.source, channel: b.channel } : { op: 'clear', input: b.input }));
-  let want = null;
-  if (Array.isArray(after)) {
-    const by = new Map(after.map((x) => [x.input, x]));
-    want = before.map((b) => { const x = by.get(b.input); return [b.input, x ? x.source + '\u0001' + x.channel : null]; });
-  }
-  M.undo.push({ ops, want, label: label || 'routing change' });
+  const by = Array.isArray(after) ? new Map(after.map((x) => [x.input, x])) : null;
+  M.undo.push({ ops, want: by && before.map((b) => [b.input, rkey(by.get(b.input))]), label: (label || 'routing change').replace(/\.$/, '') });
   while (M.undo.length > 20) M.undo.shift();
   setUndoState();
 }
+function rkey(r) { return r ? r.source + '|' + r.channel : null; }
 
 /** Drops the undo steps that would route from source `key` (a deleted send). */
 function dropUndoFor(key) {
-  if (!key) return;
   M.undo = M.undo.filter((u) => !u.ops.some((o) => o.source === key));
   setUndoState();
-}
-
-/** Inputs of undo step `u` whose route differs from what the step left. */
-function movedSince(u, inputs) {
-  if (!u.want) return [];
-  const out = [];
-  for (const [i, w] of u.want) {
-    const r = inputs[i - 1] && inputs[i - 1].route;
-    const now = r ? r.source + '\u0001' + r.channel : null;
-    if (now !== w) out.push(i);
-  }
-  return out;
 }
 
 async function undo() {
@@ -1300,34 +1242,23 @@ async function undo() {
   const u = M.undo.pop();
   setUndoState();
   if (!u) { EA.announce('Nothing to undo.'); return; }
-  // Check against the engine's current routes, then send with that
-  // revision. A 409 means something changed in between: check again.
+  const fail = (msg, keep, bad) => { if (keep) M.undo.push(u); setUndoState(); if (msg) EA.toast(msg, bad ? 'bad' : ''); };
+  // Check the current routes, then send with their revision (409: again).
   for (let tries = 0; tries < 3; tries++) {
     let m;
-    try { m = await EA.api('GET', 'matrix'); } catch (e) { M.undo.push(u); setUndoState(); EA.toast(e.message, 'bad'); return; }
-    const moved = movedSince(u, Array.isArray(m.inputs) ? m.inputs : []);
-    if (moved.length) {
-      EA.toast((moved.length === 1 ? 'Input ' : 'Inputs ') + EA.runs(moved) + (moved.length === 1 ? ' has' : ' have') + ' changed since then, so "' + u.label + '" cannot be undone.');
-      setUndoState();
-      return;
-    }
+    try { m = await EA.api('GET', 'matrix'); } catch (e) { return fail(e.message, true, true); }
+    const moved = (u.want || []).filter(([i, w]) => rkey(m.inputs[i - 1] && m.inputs[i - 1].route) !== w).map((x) => x[0]);
+    if (moved.length) return fail((moved.length === 1 ? 'Input ' : 'Inputs ') + EA.runs(moved) + (moved.length === 1 ? ' has' : ' have') + ' changed since then, so this step cannot be undone.');
     try {
-      const r = await EA.mutate('POST', 'routes/batch', { ops: u.ops, if_revision: m.config_revision }, { quiet: true });
-      applyRoutes(r);
+      applyRoutes(await EA.mutate('POST', 'routes/batch', { ops: u.ops, if_revision: m.config_revision }, { quiet: true }));
       EA.announce('Undone: ' + u.label + '.');
-      setUndoState();
-      return;
+      return setUndoState();
     } catch (e) {
       if (e.status === 409 && !(e.data && (e.data.confirm || e.data.conflicts))) continue;
-      if (e.status === 423) M.undo.push(u);
-      else if (!e.handled) EA.toast(e.message, 'bad');
-      setUndoState();
-      return;
+      return fail(e.handled ? '' : e.message, e.status === 423, true);
     }
   }
-  M.undo.push(u);
-  setUndoState();
-  EA.toast('Routing is changing right now. Try Undo again in a moment.');
+  fail('Routing is changing right now. Try Undo again in a moment.', true);
 }
 
 // ------------------------------------------------------------ pointer: clicks and drags
@@ -1355,10 +1286,8 @@ function dragPlan(d) {
   const dr = ri - d.ri, dc = ci - d.ci;
   const s = d.col.s, ch0 = d.col.c;
   if (dr >= 1 && dc >= 1) {
-    // 1:1 along the diagonal of the rows and columns on screen. With a
-    // filter on, those need not be consecutive inputs or channels: pair the
-    // visible rows with the visible channels of this source, never a hidden
-    // input or channel.
+    // 1:1 along the rows and channels on screen; with a filter on they may
+    // not be consecutive, and hidden ones are never routed.
     const want = Math.max(dr, dc) + 1;
     const pairs = [];
     for (let j = 0; j < want; j++) {

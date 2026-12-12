@@ -126,8 +126,8 @@ async function main() {
     await page.click('#dc-ok');
     await live(/Deleted Stage Mix\./);
     assert.strictEqual(H.reqs(engine, 'DELETE', /^sends\/send-2$/, mark).length, 1);
-    assert.strictEqual(await page.isDisabled('#mx-undo'), false, 'the removed local route can be undone');
-    step('Delete confirms with the channel and local route counts; Undo is offered');
+    assert.doesNotMatch(await page.getAttribute('#mx-undo', 'title'), /delete/i, 'no undo step for a deleted send (UI-2)');
+    step('Delete confirms with the channel and local route counts; no undo step that could not work');
 
     // ---------------- Presets tab
     await page.click('#t-presets');

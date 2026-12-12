@@ -364,12 +364,9 @@ input[aria-invalid="true"] { border-color: var(--bad); box-shadow: 0 0 0 1px var
   .chev { transition: none; }
 }
 
-/* ---------- short windows ----------
- * The routing window can be as small as 640 x 400 (SPEC 12). Below 700 px of
- * height the header band, tabs and toolbar shrink to one line each, the
- * filters and legend move behind "View", the hint is hidden and the matrix
- * header is 28 + 28 + 48 = 104 px (matrix.js reads it from the layout), so
- * the grid keeps at least six rows on screen without a second scroll area. */
+/* ---------- short windows (down to 640 x 400, SPEC 12) ----------
+ * One-line band, tabs and toolbar; filters behind "View"; matrix header
+ * 28 + 28 + 48 = 104 px (matrix.js reads it). */
 @media (max-height: 700px) {
   .band { padding: 3px 1rem; gap: .25rem .75rem; }
   .brand-symbol { width: 22px; height: 22px; }
@@ -395,7 +392,7 @@ input[aria-invalid="true"] { border-color: var(--bad); box-shadow: 0 0 0 1px var
   .mx-head { height: 104px; }
   .hr2 { top: 28px; } .hr3 { top: 56px; }
   .hh, .sh { height: 28px; }
-  .chh { height: 48px; padding-top: 2px; position: absolute; }
+  .chh { height: 48px; padding-top: 2px; }
   .chh .ibtn { position: absolute; left: 1px; bottom: 1px; height: 20px; background: var(--panel); }
   .hh.full { height: 104px; }
   .sh.full { height: 76px; }

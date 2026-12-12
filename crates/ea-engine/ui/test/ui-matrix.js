@@ -162,13 +162,17 @@ async function main() {
 
     await (await reveal(page, 1, ch(BAND, 2))).click();
     await live(page, /Input 1 FOH L now receives Band channel 2 Snare/);
-    engine.bump(); // someone else changed routing
+    engine.routes.set(1, { input: 1, source: BAND, channel: 7, state: 'receiving' }); // someone else changed input 1
+    engine.bump();
     mark = engine.log.length;
     await page.click('#mx-undo');
-    await page.waitForFunction(() => /Undo is not available/.test(document.getElementById('toasts').textContent));
-    assert.strictEqual(lastBatch(engine, mark).body.if_revision !== engine.rev, true);
-    assert.strictEqual(engine.routes.get(1).channel, 2, 'nothing applied on 409');
-    step('Undo after a change elsewhere: 409, entry dropped, toast says so');
+    await page.waitForFunction(() => /Input 1 has changed since then, so this step cannot be undone\./.test(document.getElementById('toasts').textContent));
+    assert.strictEqual(H.reqs(engine, 'POST', /^routes\/batch$/, mark).length, 0, 'nothing sent');
+    assert.strictEqual(engine.routes.get(1).channel, 7, 'the other change stays');
+    assert(!/changed somewhere else/.test(await page.textContent('#toasts')), 'no blame on another window');
+    engine.routes.delete(1);
+    engine.bump();
+    step('Undo after the same input changed elsewhere: nothing sent, the step is dropped, the toast names the input');
 
     // ---- Cmd/Ctrl+Z in the search box does not undo routes
     await (await reveal(page, 2, ch(BAND, 2))).click();
