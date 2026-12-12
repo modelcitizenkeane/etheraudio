@@ -590,12 +590,25 @@ fn ea_derived(parts: &[StoredPart]) -> (u32, Vec<String>, Vec<u32>) {
 }
 
 /// Handles SAP deletions of EtherAudio parts (SPEC 7.4): the stored part
-/// is removed unless a route uses one of its channels. Returns whether
-/// anything changed.
-pub fn apply_deletions(cfg: &mut Config, deleted: &[SdpStream]) -> bool {
+/// is removed unless a route uses one of its channels. A deletion of a
+/// part that `remote` (the present streams) still holds is skipped: a
+/// sender deletes the old text before every changed announcement, so that
+/// is a change, not a removal. Returns whether anything changed. Removing
+/// an unrouted stored part changes no route's meaning, so the caller
+/// treats it as remembered data, not as a new `config_revision`.
+pub fn apply_deletions(cfg: &mut Config, deleted: &[SdpStream], remote: &[Discovered]) -> bool {
     let mut changed = false;
     for s in deleted {
         let Some(ea) = &s.ea else { continue };
+        let still_announced = remote.iter().any(|d| {
+            !d.local
+                && d.stream.ea.as_ref().is_some_and(|e| {
+                    e.node_id == ea.node_id && e.send_id == ea.send_id && e.part == ea.part
+                })
+        });
+        if still_announced {
+            continue;
+        }
         let key = ea_key(&ea.node_id, &ea.send_id);
         let (first, n) = ea_span(s);
         let routed = cfg
@@ -1602,11 +1615,71 @@ pub(crate) mod tests {
             channel: 1,
         });
         assert!(
-            !apply_deletions(&mut c, std::slice::from_ref(&p1.stream)),
+            !apply_deletions(&mut c, std::slice::from_ref(&p1.stream), &[]),
             "routed"
         );
-        assert!(apply_deletions(&mut c, std::slice::from_ref(&p2.stream)));
+        assert!(apply_deletions(&mut c, std::slice::from_ref(&p2.stream), &[]));
         assert_eq!(c.sources[0].channels, 8);
+    }
+
+    /// R3: a sender deletes the old SDP before every changed announcement.
+    /// The deletion and the new announcement land in the same refresh; the
+    /// stored part must stay and nothing a route means changed.
+    #[test]
+    fn changed_reannouncement_keeps_stored_part() {
+        use crate::sap::{Announcer, Discovery, LocalAnnouncement};
+        let origin = Ipv4Addr::new(10, 0, 0, 31);
+        let p1 = ea_part(NODE, "m", "s", "Band", 1, 8, [10, 0, 0, 31], [239, 69, 31, 1]).stream;
+        let p2 = ea_part(NODE, "m", "s", "Band", 2, 8, [10, 0, 0, 31], [239, 69, 31, 2]).stream;
+        let sender = Discovery::default();
+        let mut ann = Announcer::new(origin);
+        let la = |id: &str, s: &SdpStream| LocalAnnouncement {
+            stream_id: id.into(),
+            sdp: s.clone(),
+        };
+        let rx = Discovery::default();
+        let ns = 1_000_000_000u64;
+        for pkt in ann.poll(&[la("s.1", &p1), la("s.2", &p2)], ns, &sender) {
+            assert!(rx.handle_datagram(&pkt.bytes, ns));
+        }
+        let mut c = bare_cfg();
+        let cat = build(&c, &[], &rx.list());
+        let mut r = to_remembered(&cat.sources[0], 1);
+        r.label = Some("Band".into());
+        c.sources.push(r);
+        let mut wp = HashSet::new();
+        reconcile(&mut c, &[], &rx.list(), 2, &mut wp);
+        let _ = rx.take_deleted();
+        let parts = |c: &Config| c.sources[0].streams.iter().map(|p| p.part).collect::<Vec<_>>();
+        assert_eq!(parts(&c), [1, 2]);
+        // The sender renames a label in part 2.
+        let mut p2b = p2.clone();
+        p2b.session_version = 2;
+        p2b.ea.as_mut().unwrap().labels[3] = "Renamed".into();
+        p2b.raw = p2b.generate();
+        let out = ann.poll(&[la("s.1", &p1), la("s.2", &p2b)], 2 * ns, &sender);
+        assert!(out.iter().any(|o| o.deletion), "the sender deletes the old text");
+        for pkt in out {
+            assert!(rx.handle_datagram(&pkt.bytes, 2 * ns));
+        }
+        // The engine's refresh order: reconcile, then deletions.
+        let remote = rx.list();
+        let deleted = rx.take_deleted();
+        assert!(!deleted.is_empty());
+        let res = reconcile(&mut c, &[], &remote, 3, &mut wp);
+        assert!(!res.revision);
+        assert!(!apply_deletions(&mut c, &deleted, &remote));
+        assert_eq!(parts(&c), [1, 2]);
+        assert_eq!(c.sources[0].channels, 16);
+        assert_eq!(c.sources[0].labels[11], "Renamed");
+        // A real removal (the part is gone from discovery) still removes it.
+        let only_p1: Vec<Discovered> = remote
+            .iter()
+            .filter(|d| d.stream.ea.as_ref().unwrap().part == 1)
+            .cloned()
+            .collect();
+        assert!(apply_deletions(&mut c, &deleted, &only_p1));
+        assert_eq!(parts(&c), [1]);
     }
 
     #[test]

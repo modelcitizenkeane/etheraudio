@@ -843,7 +843,9 @@ impl Engine {
         let mut was_present = std::mem::take(&mut ctl.was_present);
         let res = sources::reconcile(&mut cfg, &local, &remote, now_ms, &mut was_present);
         ctl.was_present = was_present;
-        let deletions = sources::apply_deletions(&mut cfg, &deleted);
+        // Removing unrouted stored parts is remembered data only: it is
+        // saved (data_dirty) but never bumps config_revision (SPEC 7.5).
+        sources::apply_deletions(&mut cfg, &deleted, &remote);
         for l in &res.logs {
             log::info!("{l}");
         }
@@ -857,7 +859,7 @@ impl Engine {
             }
         }
         if cfg != ctl.config {
-            if res.revision || !pruned.is_empty() || deletions {
+            if res.revision || !pruned.is_empty() {
                 ctl.revision += 1;
             }
             let pruned_any = !pruned.is_empty();

@@ -772,7 +772,13 @@ function hostPlan(h, srcs, input, only) {
   return { lines, plan, cut };
 }
 
-async function collapsedHost(input, h, srcs, btn) {
+async function collapsedHost(input, h, colSrcs, btn) {
+  // The preview, the replace count and the op all use this one list. With
+  // "Only sources in use" on, the column holds only some of the device's
+  // sources, and only those are routed (map_host with `sources`).
+  const srcs = colSrcs.filter((s) => !(h.local && !s.present));
+  const all = h.sources.map((k) => M.src.get(k)).filter((s) => s && !(h.local && !s.present));
+  const subset = srcs.length !== all.length;
   const { lines, plan, cut } = hostPlan(h, srcs, input);
   const name = h.local ? 'This Mac' : h.label;
   const body = [el('ul', { class: 'plan' }, lines.map((l) => el('li', { text: l })))];
@@ -782,12 +788,14 @@ async function collapsedHost(input, h, srcs, btn) {
   if (!lines.length) body.push(el('p', { text: 'Nothing to route.' }));
   const rt = routeOf(input);
   const acts = [{ text: 'Cancel', value: null }];
-  if (rt && srcs.some((s) => s.key === rt.source)) acts.push({ text: 'Clear ' + inWords(input), value: 'clear' });
+  if (rt && colSrcs.some((s) => s.key === rt.source)) acts.push({ text: 'Clear ' + inWords(input), value: 'clear' });
   acts.push({ text: 'Route', value: 'route', primary: true, disabled: !lines.length });
-  const v = await popover(btn, 'Route all of ' + name, body, acts);
+  const v = await popover(btn, subset ? 'Route the sources of ' + name + ' in use' : 'Route all of ' + name, body, acts);
   if (v === 'clear') return clearInput(input);
   if (v !== 'route') return;
-  return runOps([{ op: 'map_host', host: h.key, first_input: input }], null, 'route ' + name);
+  const op = { op: 'map_host', host: h.key, first_input: input };
+  if (subset) op.sources = srcs.map((s) => s.key);
+  return runOps([op], null, 'route ' + name);
 }
 
 async function sourceMenu(key, btn) {
