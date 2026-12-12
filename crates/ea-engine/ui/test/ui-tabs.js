@@ -188,6 +188,7 @@ async function main() {
     assert.deepStrictEqual(puts, [{ outputs: 32, inputs: 16, prune: false }, { outputs: 32, inputs: 16, prune: true }]);
     await page.waitForSelector('#b-done', { state: 'visible', timeout: 8000 });
     assert.strictEqual(await page.textContent('#b-done-msg'), 'The audio device now has 32 outputs and 16 inputs.');
+    assert.match(await page.textContent('#pill-dev'), /Audio device: .*32 out \/ 16 in/, 'the header pill agrees with the done banner');
     assert.strictEqual(await page.isVisible('#b-restart'), false);
     step('channel change: confirmation text, 409 conflicts listed, "Remove them and apply" resends with prune, restart banner, done message');
 

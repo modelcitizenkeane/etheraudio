@@ -279,6 +279,7 @@ async function main() {
     restarting = false;
     const st = await B.get('status');
     assert.deepStrictEqual([st.channels_play, st.channels_rec], [16, 40]);
+    assert.match(await pb.textContent('#pill-dev'), /Audio device: 16 out \/ 40 in/, 'the header pill agrees with the done banner');
     await pb.click('#t-receive');
     await pb.waitForFunction(() => document.getElementById('mx-grid').getAttribute('aria-rowcount') === String(3 + 40));
     await shot(pb, 'e2e-after-restart');

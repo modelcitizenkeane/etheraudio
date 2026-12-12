@@ -422,6 +422,15 @@ function renderHeader(st) {
   setText($('h-ver'), st.version ? 'Version ' + st.version : '');
   const ck = clockWords(st.clock);
   setPill($('pill-clock'), ck.tone, 'Clock: ' + ck.text, 'Clock: ' + ck.text + (st.clock && st.clock.gm_identity ? '. Leader ' + st.clock.gm_identity : ''));
+  // Channel-count restart (SPEC 3.3), settled before the pill so both agree.
+  const want = S.restartWant;
+  if (want && !st.restart_pending && st.channels_play === want.outputs && st.channels_rec === want.inputs) {
+    S.restartWant = null;
+    setText($('b-done-msg'), 'The audio device now has ' + plural(want.outputs, 'output') + ' and ' + plural(want.inputs, 'input') + '.');
+    show($('b-done'), true);
+    announce($('b-done-msg').textContent);
+    pollDevice.now();
+  }
   const d = st.driver || {};
   const size = num(st.channels_play, 0) + ' out / ' + num(st.channels_rec, 0) + ' in';
   let tone = 'idle', words;
@@ -440,15 +449,6 @@ function renderHeader(st) {
   const nc = st.node_id_conflict;
   show($('b-conflict'), !!nc);
   if (nc) setText($('b-conflict-msg'), [nc.other_name, nc.other_ip].filter(Boolean).join(', '));
-  // Channel-count restart (SPEC 3.3).
-  const want = S.restartWant;
-  if (want && !st.restart_pending && st.channels_play === want.outputs && st.channels_rec === want.inputs) {
-    S.restartWant = null;
-    setText($('b-done-msg'), 'The audio device now has ' + plural(want.outputs, 'output') + ' and ' + plural(want.inputs, 'input') + '.');
-    show($('b-done'), true);
-    announce($('b-done-msg').textContent);
-    pollDevice.now();
-  }
   show($('b-restart'), !!(st.restart_pending || S.restartWant));
   // Device not in sync for 15 s.
   const bad = d.connected && !d.in_sync && !st.restart_pending;
