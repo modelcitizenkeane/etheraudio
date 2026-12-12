@@ -13,8 +13,11 @@
 
 const EA = window.EA;
 const { $, el, icon, setText, setAttr, show, plural } = EA;
-const CELL = 28, RH = 272, HEAD = 184, MARGIN = 8, DRAG_PX = 4, EDGE = 32, EDGE_SPEED = 24;
+const CELL = 28, RH = 272, MARGIN = 8, DRAG_PX = 4, EDGE = 32, EDGE_SPEED = 24;
 const STORE = 'ea.collapsed';
+// Height of the three header rows: 184 px, 104 px in short windows (style.css,
+// max-height 600px). Read from the layout on each render.
+let HEAD = 184;
 
 const M = {
   data: null, pending: null, src: new Map(), host: new Map(), cols: [], rows: [],
@@ -263,6 +266,7 @@ function schedule() {
 function render() {
   if (!M.data || $('tab-receive').hidden) return;
   const grid = $('mx-grid');
+  HEAD = $('mx-head').offsetHeight || HEAD;
   M.W = RH + M.cols.length * CELL;
   M.H = M.rows.length * CELL;
   grid.style.width = M.W + 'px';
@@ -1533,6 +1537,10 @@ function init() {
   $('mx-head').addEventListener('keydown', onHeadKey);
   $('mx-head').addEventListener('focusin', (e) => { const b = e.target.closest && e.target.closest('button'); if (b && headKey(b) !== M.headActive) { M.headActive = headKey(b); headTabStop(); } });
   $('mx-skip').addEventListener('click', () => focusGrid());
+  $('mx-view').addEventListener('click', () => {
+    const open = $('mx-bar').classList.toggle('view-open');
+    setAttr($('mx-view'), 'aria-expanded', open ? 'true' : 'false');
+  });
   const sc = $('mx-scroll');
   sc.addEventListener('scroll', schedule, { passive: true });
   sc.addEventListener('pointerenter', () => { M.over = true; });

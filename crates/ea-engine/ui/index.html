@@ -72,19 +72,20 @@
 
 <section class="tab mx-tab" id="tab-receive" role="tabpanel" aria-labelledby="t-receive" hidden>
   <h1 class="sr">Receive into this Mac</h1>
-  <div class="mx-bar">
+  <div class="mx-bar" id="mx-bar">
     <div class="mx-bar-row">
       <label class="search"><span class="sr">Search</span><input type="search" id="mx-search" placeholder="Search channels, sources or devices" autocomplete="off" spellcheck="false" aria-keyshortcuts="/"></label>
       <div class="mx-acts">
         <button class="btn" type="button" id="mx-map">Route 1:1…</button>
         <button class="btn" type="button" id="mx-clear">Clear…</button>
         <button class="btn" type="button" id="mx-undo" aria-keyshortcuts="Control+Z Meta+Z" disabled>Undo</button>
+        <button class="btn only-compact" type="button" id="mx-view" aria-expanded="false" aria-controls="mx-view-row">View</button>
       </div>
     </div>
     <div class="mx-bar-row">
       <div class="chips" id="mx-chips" role="radiogroup" aria-label="Show devices"></div>
     </div>
-    <div class="mx-bar-row">
+    <div class="mx-bar-row mx-view-row" id="mx-view-row">
       <label class="tog"><input type="checkbox" id="mx-only-routed"> Only routed inputs</label>
       <label class="tog"><input type="checkbox" id="mx-only-used"> Only sources in use</label>
       <label class="tog"><input type="checkbox" id="mx-show-local" checked> Show this Mac's own sends</label>

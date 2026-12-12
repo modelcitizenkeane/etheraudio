@@ -1843,12 +1843,10 @@ mod tests {
 
     /// A fake engine API: answers every request with canned JSON and
     /// records (method, path, body).
-    fn fake_api(
-        n: usize,
-    ) -> (
-        String,
-        std::thread::JoinHandle<Vec<(String, String, Value)>>,
-    ) {
+    /// Requests the fake API saw: (method, path, body).
+    type Seen = Vec<(String, String, Value)>;
+
+    fn fake_api(n: usize) -> (String, std::thread::JoinHandle<Seen>) {
         use std::io::Read;
         let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", l.local_addr().unwrap());

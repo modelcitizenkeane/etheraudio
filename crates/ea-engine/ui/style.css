@@ -221,7 +221,7 @@ input[aria-invalid="true"] { border-color: var(--bad); box-shadow: 0 0 0 1px var
 .st-bad { color: var(--bad); }
 
 /* ---------- receive tab: toolbar ---------- */
-.mx-tab { display: flex; flex-direction: column; height: 100%; min-height: 26rem; max-width: none; padding: .5rem 0 0; }
+.mx-tab { display: flex; flex-direction: column; height: 100%; min-height: 0; max-width: none; padding: .5rem 0 0; }
 .mx-bar { padding: 0 1rem .375rem; display: flex; flex-direction: column; gap: .375rem; }
 .mx-bar-row { display: flex; flex-wrap: wrap; align-items: center; gap: .375rem 1rem; }
 .mx-acts { display: flex; gap: .375rem; margin-left: auto; }
@@ -249,10 +249,13 @@ input[aria-invalid="true"] { border-color: var(--bad); box-shadow: 0 0 0 1px var
 .mx-hint { margin: 0; font-size: .75rem; }
 .dragline { position: absolute; inset: 0; margin: 0; display: flex; align-items: center; background: var(--bg); font-weight: 600; font-size: .8125rem; color: var(--fg); overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .mx-tab .empty { margin: .5rem 1rem; }
+.only-compact { display: none; }
+.skip-grid { position: absolute; top: auto; left: -10000px; }
+.skip-grid:focus { position: static; align-self: flex-start; margin: 0 1rem .375rem; }
 
 /* ---------- receive tab: grid ----------
  * Geometry: CELL 28, ROWHEAD 272, header rows 32 + 32 + 120 = 184. */
-.mx-scroll { flex: 1; min-height: 12rem; overflow: auto; position: relative; border-top: 1px solid var(--line); background: var(--panel); overscroll-behavior: contain; }
+.mx-scroll { flex: 1; min-height: 8rem; overflow: auto; position: relative; border-top: 1px solid var(--line); background: var(--panel); overscroll-behavior: contain; }
 .mx-canvas { position: relative; }
 .mx-head { position: sticky; top: 0; z-index: 4; height: 184px; background: var(--panel); }
 .mx-body { position: relative; }
@@ -359,6 +362,47 @@ input[aria-invalid="true"] { border-color: var(--bad); box-shadow: 0 0 0 1px var
 @media (prefers-reduced-motion: reduce) {
   .c > button[data-st="connecting"]::after { animation: none; border-color: var(--accent); border-style: dotted; }
   .chev { transition: none; }
+}
+
+/* ---------- short windows ----------
+ * The routing window can be as small as 640 x 400 (SPEC 12). Below 700 px of
+ * height the header band, tabs and toolbar shrink to one line each, the
+ * filters and legend move behind "View", the hint is hidden and the matrix
+ * header is 28 + 28 + 48 = 104 px (matrix.js reads it from the layout), so
+ * the grid keeps at least six rows on screen without a second scroll area. */
+@media (max-height: 700px) {
+  .band { padding: 3px 1rem; gap: .25rem .75rem; }
+  .brand-symbol { width: 22px; height: 22px; }
+  .brand-wordmark { height: 24px; }
+  .lockbtn { min-height: 1.5rem; padding: .05rem .6rem; }
+  .tabs [role="tab"] { padding: .3rem .7rem .2rem; min-height: 0; }
+  .banner { padding: .3rem 1rem; }
+  .mx-tab { padding-top: .25rem; }
+  .mx-bar { flex-direction: row; flex-wrap: wrap; align-items: center; gap: .25rem .5rem; padding-bottom: .25rem; }
+  .mx-bar > .mx-bar-row:not(.mx-view-row) { display: contents; }
+  .mx-bar .search { flex: 0 1 11rem; min-width: 7rem; order: 1; }
+  .mx-bar .chips { flex: 1 1 6rem; min-width: 0; order: 2; padding: 1px; }
+  .mx-bar .mx-acts { order: 3; margin-left: auto; }
+  .mx-bar .mx-view-row { order: 4; flex-basis: 100%; }
+  .mx-bar:not(.view-open) .mx-view-row { display: none; }
+  .mx-bar .btn, .mx-bar input[type="search"] { min-height: 1.6rem; padding-top: .05rem; padding-bottom: .05rem; }
+  .chip { min-height: 1.4rem; padding: 0 .6rem; }
+  .only-compact { display: inline-flex; }
+  .lockbar, .updbar { padding: .15rem .6rem; margin-bottom: .25rem; }
+  .mx-line { height: 0; margin: 0 1rem; }
+  .mx-hint { display: none; }
+  .dragline { inset: auto; top: 2px; left: 0; right: 0; height: 1.6rem; z-index: 10; padding: 0 .5rem; border-radius: 4px; box-shadow: var(--shadow); }
+  .mx-head { height: 104px; }
+  .hr2 { top: 28px; } .hr3 { top: 56px; }
+  .hh, .sh { height: 28px; }
+  .chh { height: 48px; padding-top: 2px; position: absolute; }
+  .chh .ibtn { position: absolute; left: 1px; bottom: 1px; height: 20px; background: var(--panel); }
+  .hh.full { height: 104px; }
+  .sh.full { height: 76px; }
+  .hr1 .corner { height: 104px; padding-top: .25rem; }
+}
+@media (max-height: 700px) and (max-width: 1279px) {
+  .pills { display: none; }
 }
 
 /* ---------- source picker ---------- */
