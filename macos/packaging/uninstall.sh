@@ -7,14 +7,16 @@
 # unloads the engine daemon, quits the menu bar app, deletes the driver, app,
 # engine and launchd plist, forgets the installer receipts and restarts
 # coreaudiod. The configuration (/Library/Application Support/EtherAudio/
-# config.json) and the engine log are kept unless --purge is given; --purge
-# also deletes the app's preferences of the user logged in at the console.
+# config.json, plus the config.json.v1-backup* copy the 0.0.2 engine makes
+# when it migrates a 0.0.1 file and any config.json.bad-* files) and the
+# engine log are kept unless --purge is given; --purge also deletes the
+# app's preferences of the user logged in at the console.
 #
 # Installed copy: /Library/Application Support/EtherAudio/uninstall.sh
 #
 # Usage: uninstall.sh [options]
-#   --purge        also delete the configuration, the logs and the console
-#                  user's app preferences
+#   --purge        also delete the configuration (and its backups), the logs
+#                  and the console user's app preferences
 #   -y, --yes      do not ask for confirmation
 #   -h, --help     show this help
 #
@@ -158,6 +160,9 @@ else
     if [ -f "$CONFIG" ]; then
         echo "    keeping $CONFIG"
     fi
+    for backup in "$CONFIG".v1-backup* "$CONFIG".bad-*; do
+        [ -e "$backup" ] && echo "    keeping $backup"
+    done
     if [ -d "$LOG_DIR" ]; then
         echo "    keeping $LOG_DIR"
     fi

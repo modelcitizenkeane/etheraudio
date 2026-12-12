@@ -41,13 +41,13 @@ expect_absent() {
     esac
 }
 
-PKG="/some/dist/EtherAudio-0.0.1.pkg"
+PKG="/some/dist/EtherAudio-0.0.2-alpha.1.pkg"
 DEV_APP="Developer ID Application: Example (ABCDE12345)"
 DEV_INST="Developer ID Installer: Example (ABCDE12345)"
 
 procedure_present() {
-    expect_contains "$1" "$2" "sudo installer -pkg EtherAudio-0.0.1.pkg -target /"
-    expect_contains "$1" "$2" "xattr -d com.apple.quarantine EtherAudio-0.0.1.pkg"
+    expect_contains "$1" "$2" "sudo installer -pkg EtherAudio-0.0.2-alpha.1.pkg -target /"
+    expect_contains "$1" "$2" "xattr -d com.apple.quarantine EtherAudio-0.0.2-alpha.1.pkg"
     expect_contains "$1" "$2" "Privacy & Security > Open Anyway"
     expect_contains "$1" "$2" "Installing on other Macs"
     expect_absent "$1" "$2" "/some/dist"

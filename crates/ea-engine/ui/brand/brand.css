@@ -19,7 +19,7 @@
   --panel: #FFFFFF;
   --panel-2: #ECEFFA;
   --line: #D6DAEA;
-  --grid: #868CA6;
+  --grid: #7A809A;
   --fg: #080B1D;
   --fg-2: #3D4260;
   --fg-3: #565C7A;
@@ -30,7 +30,8 @@
   --warn: #9A5A00;
   --lead: #5452E0;
   --hover: #E8ECFA;
-  --m-hot: #E08F1E;
+  --m-ok: #178045;
+  --m-hot: #A86F00;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -49,6 +50,7 @@
     --warn: #FFAB50;
     --lead: #9D9CFF;
     --hover: #1A2144;
+    --m-ok: #1F9D55;
     --m-track: #262D52;
     --m-hot: #FFAB50;
   }

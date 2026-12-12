@@ -458,7 +458,8 @@ function updateRowHead(r) {
   } else t = 'Choose source';
   setText(r.pick, t);
   r.pick.classList.toggle('none', !rt);
-  setAttr(r.pick, 'aria-label', inWords(i) + ': ' + (rt ? 'receives ' + routeWords(rt) + ', ' + EA.stateWord(rt.state).toLowerCase() + '. Choose another source' : 'not routed. Choose source'));
+  // The accessible name starts with the visible text (WCAG 2.5.3).
+  setAttr(r.pick, 'aria-label', rt ? t + ', source of ' + inWords(i) + ', ' + EA.stateWord(rt.state).toLowerCase() + '. Choose another source' : t + ' for ' + inWords(i) + ', not routed');
   setAttr(r.pick, 'title', rt ? 'Receives ' + routeWords(rt) + '. Click to choose another source.' : 'Choose a source for ' + inWords(i));
   setAttr(r.rh, 'aria-label', inWords(i));
   meterRow(r);

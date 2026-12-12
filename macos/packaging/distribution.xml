@@ -5,7 +5,9 @@
   file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
   productbuild distribution for EtherAudio (docs/SPEC.md section 11).
-  build.sh substitutes @VERSION@ and @PKG_ID@ and @COMPONENT_PKG@ before use.
+  build.sh substitutes @VERSION@ (full version, e.g. 0.0.2-alpha.1),
+  @PKG_VERSION@ (numeric part, e.g. 0.0.2), @PKG_ID@ and @COMPONENT_PKG@
+  before use.
 -->
 <installer-gui-script minSpecVersion="2">
     <title>EtherAudio @VERSION@</title>
@@ -30,5 +32,5 @@
     <choice id="@PKG_ID@" visible="false" title="EtherAudio">
         <pkg-ref id="@PKG_ID@"/>
     </choice>
-    <pkg-ref id="@PKG_ID@" version="@VERSION@" onConclusion="none">#@COMPONENT_PKG@</pkg-ref>
+    <pkg-ref id="@PKG_ID@" version="@PKG_VERSION@" onConclusion="none">#@COMPONENT_PKG@</pkg-ref>
 </installer-gui-script>

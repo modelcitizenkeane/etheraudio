@@ -61,7 +61,6 @@ CARGO_TARGET="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
 PLISTBUDDY="${PLISTBUDDY:-/usr/libexec/PlistBuddy}"
 
 COMPONENT_PKG="EtherAudio-component.pkg"
-PRODUCT_PKG="$DIST_DIR/EtherAudio-$VERSION.pkg"
 
 SIGN_ID="${SIGN_ID:--}"
 INSTALLER_SIGN_ID="${INSTALLER_SIGN_ID:-}"
@@ -81,6 +80,29 @@ REL_UNINSTALL="$REL_SUPPORT/uninstall.sh"
 REL_PLIST="Library/LaunchDaemons/$LABEL.plist"
 
 # --- Helpers -----------------------------------------------------------------
+
+# workspace_version CARGO_TOML: prints the [workspace.package] version of the
+# workspace manifest (e.g. 0.0.2-alpha.1), the single source of the version
+# string (SPEC 1.1). Fails when the section or the key is missing or the
+# value does not start with N.N.N. Tested by tests/test-versions.sh.
+workspace_version() {
+    local v
+    v="$(awk '
+        /^\[/ { in_pkg = ($0 == "[workspace.package]"); next }
+        in_pkg && /^version[ \t]*=/ {
+            sub(/^version[ \t]*=[ \t]*"/, ""); sub(/".*$/, ""); print; exit
+        }' "$1" 2>/dev/null)"
+    case "$v" in
+        [0-9]*.[0-9]*.[0-9]*) printf '%s\n' "$v" ;;
+        *) return 1 ;;
+    esac
+}
+
+# bundle_version VERSION: the numeric part used as CFBundleVersion
+# ("0.0.2-alpha.1" -> "0.0.2"), as the driver's CMakeLists.txt does.
+bundle_version() {
+    printf '%s\n' "${1%%[!0-9.]*}"
+}
 
 usage() {
     sed -n '/^# Usage:/,/^#   CARGO_TARGET_DIR/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
@@ -174,6 +196,21 @@ copy_clean() {
     ditto --norsrc --noextattr "$1" "$2"
 }
 
+# --- Version -------------------------------------------------------------------
+
+VERSION="$(workspace_version "$REPO_ROOT/Cargo.toml")" \
+    || die "could not read [workspace.package] version from $REPO_ROOT/Cargo.toml"
+PRODUCT_PKG="$DIST_DIR/EtherAudio-$VERSION.pkg"
+# Installer receipts and pkg-ref versions are compared numerically; use
+# N.N.N there and the full string (with -alpha.1) in names and titles.
+PKG_VERSION="$(bundle_version "$VERSION")"
+
+case "${EA_WARNINGS_AS_ERRORS:-OFF}" in
+    ON|on|1|YES|yes|TRUE|true) WARNINGS_AS_ERRORS=ON ;;
+    OFF|off|0|NO|no|FALSE|false|"") WARNINGS_AS_ERRORS=OFF ;;
+    *) die "EA_WARNINGS_AS_ERRORS must be ON or OFF (got '${EA_WARNINGS_AS_ERRORS}')" ;;
+esac
+
 # --- Arguments -----------------------------------------------------------------
 
 while [ $# -gt 0 ]; do
@@ -221,6 +258,7 @@ echo "    output:    $DIST_DIR"
 echo "    sign id:   $SIGN_ID"
 echo "    installer: ${INSTALLER_SIGN_ID:-(unsigned)}"
 echo "    notarize:  ${NOTARY_PROFILE:-(no)}"
+echo "    warnings as errors: $WARNINGS_AS_ERRORS"
 
 # Builds before 0.0.1-fix used dist/build and dist/root, which Spotlight and
 # Launch Services picked up as extra copies of EtherAudio.app. Forget and
@@ -269,7 +307,8 @@ if [ "$SKIP_DRIVER" -eq 0 ]; then
     cmake -S "$DRIVER_SRC" -B "$DRIVER_BUILD" \
         -DCMAKE_BUILD_TYPE=Release \
         "-DCMAKE_OSX_ARCHITECTURES=arm64;x86_64" \
-        -DCMAKE_OSX_DEPLOYMENT_TARGET="$MIN_MACOS"
+        -DCMAKE_OSX_DEPLOYMENT_TARGET="$MIN_MACOS" \
+        -DEA_WARNINGS_AS_ERRORS="$WARNINGS_AS_ERRORS"
     cmake --build "$DRIVER_BUILD" --config Release --parallel "$JOBS"
 fi
 
@@ -288,17 +327,27 @@ DRIVER_EXE="$(plist_value "$DRIVER_OUT/Contents/Info.plist" CFBundleExecutable)"
 [ -n "$DRIVER_EXE" ] && [ -f "$DRIVER_OUT/Contents/MacOS/$DRIVER_EXE" ] \
     || die "driver executable '$DRIVER_EXE' missing in $DRIVER_OUT/Contents/MacOS"
 require_archs "$DRIVER_OUT/Contents/MacOS/$DRIVER_EXE"
+DRIVER_VERSION="$(plist_value "$DRIVER_OUT/Contents/Info.plist" CFBundleShortVersionString)"
+[ "$DRIVER_VERSION" = "$VERSION" ] \
+    || die "driver version is '$DRIVER_VERSION', expected $VERSION (rebuild without --skip-driver)"
 
 # --- 3. App --------------------------------------------------------------------
 
 APP_OUT="$BUILD_DIR/EtherAudio.app"
 if [ "$SKIP_APP" -eq 0 ]; then
     step "Building EtherAudio.app"
-    /bin/bash "$REPO_ROOT/macos/app/build-app.sh" --output "$BUILD_DIR" --no-sign
+    app_flags=(--output "$BUILD_DIR" --no-sign)
+    if [ "$WARNINGS_AS_ERRORS" = "ON" ]; then
+        app_flags+=(--warnings-as-errors)
+    fi
+    /bin/bash "$REPO_ROOT/macos/app/build-app.sh" "${app_flags[@]}"
 fi
 [ -d "$APP_OUT" ] || die "$APP_OUT not found (run without --skip-app)"
 APP_VERSION="$(plist_value "$APP_OUT/Contents/Info.plist" CFBundleShortVersionString)"
-[ "$APP_VERSION" = "$VERSION" ] || die "app version is '$APP_VERSION', expected $VERSION"
+[ "$APP_VERSION" = "$VERSION" ] || die "app version is '$APP_VERSION', expected $VERSION (update macos/app/Info.plist)"
+APP_BUNDLE_VERSION="$(plist_value "$APP_OUT/Contents/Info.plist" CFBundleVersion)"
+[ "$APP_BUNDLE_VERSION" = "$(bundle_version "$VERSION")" ] \
+    || die "app CFBundleVersion is '$APP_BUNDLE_VERSION', expected $(bundle_version "$VERSION")"
 require_archs "$APP_OUT/Contents/MacOS/EtherAudio"
 
 # --- 4. Stage ------------------------------------------------------------------
@@ -374,7 +423,7 @@ pkgbuild \
     --component-plist "$COMPONENT_PLIST" \
     --scripts "$SCRIPTS_STAGE" \
     --identifier "$PKG_ID" \
-    --version "$VERSION" \
+    --version "$PKG_VERSION" \
     --install-location / \
     --ownership recommended \
     "$BUILD_DIR/$COMPONENT_PKG"
@@ -385,6 +434,7 @@ rm -rf "$RESOURCES_STAGE"
 mkdir -p "$RESOURCES_STAGE"
 cp "$REPO_ROOT/LICENSE" "$RESOURCES_STAGE/LICENSE.txt"
 sed -e "s|@VERSION@|$VERSION|g" \
+    -e "s|@PKG_VERSION@|$PKG_VERSION|g" \
     -e "s|@PKG_ID@|$PKG_ID|g" \
     -e "s|@COMPONENT_PKG@|$COMPONENT_PKG|g" \
     "$PACKAGING_DIR/distribution.xml" > "$BUILD_DIR/distribution.xml"
