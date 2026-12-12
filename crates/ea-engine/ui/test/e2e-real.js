@@ -17,6 +17,12 @@
 //   6. change B to 16 outputs x 40 inputs in Settings; B exits to restart
 //      (run by hand, as SPEC 3.3 says), the test starts it again and the
 //      page reports the new size.
+// Review regressions (UI-1 .. UI-9): three Undo steps in a row after a
+// rename; a collapsed device under "Only sources in use" routes only what it
+// previews; a source added by SDP that receives is not "Waiting for source";
+// the 640 x 372 window shows six or more rows; the grid is three Tab presses
+// from the toolbar; a channel change made outside the page (straight through
+// the API, as the menu bar app does) raises no red "not reachable" alert.
 // Along the way: axe-core WCAG 2.1 AA audits of the real pages in light and
 // dark at 1440 x 900 and 1000 x 760 (NO_AXE=1 skips them; see harness.js for
 // where axe-core is found).
@@ -227,6 +233,125 @@ async function main() {
     assert(!routes.some((r) => r.input >= 40));
     step('B: Clear... inputs 40-43 removes exactly those routes');
 
+    // ---- Review regressions on the real engines (UI-1 .. UI-9).
+    // UI-2: three undo steps in a row, with a rename of this page in between.
+    await pb.evaluate(() => { const sc = document.getElementById('mx-scroll'); sc.scrollTop = 40 * 28; sc.dispatchEvent(new Event('scroll')); });
+    for (const i of [50, 51, 52]) {
+      await pb.waitForSelector(cell(i, i - 49));
+      await pb.click(cell(i, i - 49));
+      await live(pb, new RegExp('Input ' + i + ' now receives Stage Mix channel ' + (i - 49)));
+    }
+    await pb.dblclick('#mx-body .mr .iname >> nth=0');
+    await pb.keyboard.type('Rename test');
+    await pb.keyboard.press('Enter');
+    await pb.waitForFunction(() => /Rename test/.test(document.getElementById('mx-body').textContent));
+    for (const i of [52, 51, 50]) {
+      await pb.click('#mx-undo');
+      await live(pb, new RegExp('Undone: Input ' + i + ' now receives Stage Mix channel ' + (i - 49)));
+    }
+    routes = (await B.get('routes')).routes;
+    assert(!routes.some((r) => r.input >= 50), 'all three undo steps applied');
+    assert(!/changed somewhere else/.test(await pb.textContent('#toasts')));
+    step('UI-2: three Undo steps in a row work on the real engine, after a rename on the page moved the revision');
+
+    // UI-1: a second send on A; with "Only sources in use" the collapsed stage-mac holds Stage Mix only.
+    const ap = await fetch(A.base + 'api/v1/sends', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: 'Click', outputs: [33, 34] }) });
+    assert.strictEqual(ap.status, 201);
+    await pb.waitForFunction((hk) => { const m = window.EA.state.matrix; return m && m.sources.some((x) => x.display_name === 'Click' && x.host_key === hk && x.present); }, host.key, { timeout: 40000 });
+    await pb.check('#mx-only-used');
+    await pb.click(`#mx-head [data-collapse="${host.key}"]`);
+    await pb.waitForSelector(`#mx-head [data-collapse="${host.key}"][aria-expanded="false"]`);
+    await pb.evaluate(() => { const sc = document.getElementById('mx-scroll'); sc.scrollTop = 30 * 28; sc.scrollLeft = 0; sc.dispatchEvent(new Event('scroll')); });
+    await pb.waitForSelector(`#mx-body .c > button[data-i="40"][data-col="h|${host.key}"]`);
+    await pb.click(`#mx-body .c > button[data-i="40"][data-col="h|${host.key}"]`);
+    await pb.waitForSelector('dialog.pop[open]');
+    assert.strictEqual(await pb.textContent('dialog.pop[open] h2'), 'Route stage-mac sources in use');
+    assert.deepStrictEqual(await pb.locator('dialog.pop[open] ul.plan li').allTextContents(), ['Stage Mix 1-25 of 32 to inputs 40-64']);
+    await pb.click('dialog.pop[open] .btn.primary');
+    await live(pb, /Stage Mix 1-25 now goes to inputs 40-64/);
+    routes = (await B.get('routes')).routes;
+    const clickKey = (await B.get('matrix')).sources.find((x) => x.display_name === 'Click').key;
+    assert(!routes.some((r) => r.source === clickKey), 'the unlisted source Click is not routed');
+    assert.strictEqual(routes.filter((r) => r.input >= 40).length, 25);
+    await pb.click('#mx-undo');
+    await live(pb, /Undone: route stage-mac/);
+    assert.strictEqual((await B.get('routes')).routes.length, 32);
+    await pb.click(`#mx-head [data-collapse="${host.key}"]`);
+    await pb.uncheck('#mx-only-used');
+    await pb.waitForSelector(`#mx-head [data-collapse="${host.key}"][aria-expanded="true"]`);
+    step('UI-1: collapsed stage-mac under "Only sources in use" previews and routes Stage Mix only (Click untouched); Undo restores');
+
+    // UI-4: a plain AES67 SDP (Stage Mix 17-24 without the EtherAudio lines) added by SDP, routed and receiving.
+    const sdp = (await A.get('sends')).sends.find((x) => x.name === 'Stage Mix').streams[2].sdp
+      .split(/\r?\n/).filter((l) => l && !/^a=x-etheraudio/.test(l))
+      // A device of its own (its own SDP origin), as a Dante box that does not announce would be.
+      .map((l) => (l.startsWith('o=') ? 'o=- 4242 1 IN IP4 127.0.0.1' : l.startsWith('s=') ? 's=Desk Out' : l)).join('\r\n') + '\r\n';
+    await pb.click('#t-settings');
+    await pb.click('#tab-settings [data-add-sdp]');
+    await pb.waitForSelector('#dlg-sdp[open]');
+    await pb.fill('#ds-text', sdp);
+    await pb.fill('#ds-label', 'Desk');
+    await pb.click('#ds-form button[type="submit"]');
+    await pb.waitForFunction(() => !document.getElementById('dlg-sdp').open || !document.getElementById('ds-err').hidden);
+    assert.strictEqual(await pb.evaluate(() => document.getElementById('dlg-sdp').open), false, 'SDP not added: ' + await pb.textContent('#ds-err') + '\n' + sdp);
+    await pb.click('#t-receive');
+    await pb.waitForFunction(() => window.EA.state.matrix.sources.some((x) => x.display_name === 'Desk'));
+    const desk = (await B.get('matrix')).sources.find((x) => x.display_name === 'Desk');
+    assert.strictEqual(desk.present, false, 'never announced');
+    await pb.click('#mx-map');
+    await pb.waitForSelector('#dlg-map[open]');
+    await pb.check(`#dm-sources [data-src="${desk.key}"]`);
+    await pb.fill('#dm-input', '41');
+    await pb.click('#dm-ok');
+    await live(pb, /Desk 1-8 now goes to inputs 41-48/);
+    const dcell = `#mx-body .c > button[data-i="41"][data-col="c|${desk.key}|1"]`;
+    await pb.evaluate(() => { const sc = document.getElementById('mx-scroll'); sc.scrollTop = 30 * 28; sc.scrollLeft = sc.scrollWidth; sc.dispatchEvent(new Event('scroll')); });
+    await pb.waitForFunction((sel) => { const b = document.querySelector(sel); return b && b.getAttribute('data-st') === 'receiving'; }, dcell, { timeout: 20000 });
+    await pb.waitForFunction((k) => { const s = window.EA.state.matrix.sources.find((x) => x.key === k); return s && s.state === 'receiving'; }, desk.key);
+    await pb.waitForTimeout(300);
+    const dh = await pb.evaluate((k) => { const b = document.querySelector('#mx-head [data-src-menu="' + k + '"]'); const h = b.closest('[role="columnheader"]'); return h.title + ' | ' + h.textContent; }, desk.key);
+    assert.match(dh, /Desk, 8 channels\. Added by SDP/);
+    assert.doesNotMatch(dh, /Waiting/);
+    await shot(pb, 'e2e-sdp-receiving');
+    await pb.click('#t-settings');
+    await pb.waitForFunction(() => /Desk/.test(document.getElementById('set-manual').textContent));
+    assert.match(await pb.textContent('#set-manual'), /Desk \(127\.0\.0\.1\), receiving|Desk.*receiving/);
+    assert.doesNotMatch(await pb.textContent('#set-manual'), /waiting/);
+    await pb.click('#t-status');
+    await pb.waitForFunction(() => /\(from a stored SDP\)/.test(document.querySelector('#st-rx tbody').textContent), null, { timeout: 10000 });
+    assert.doesNotMatch(await pb.textContent('#st-rx tbody'), /stored, waiting/);
+    await pb.click('#t-receive');
+    await pb.click('#mx-clear');
+    await pb.check('#dcl-form [value="source"]');
+    await pb.selectOption('#dcl-source', desk.key);
+    await pb.click('#dcl-ok');
+    await live(pb, /Removed 8 routes/);
+    step('UI-4: a source added by SDP that receives shows no "Waiting for source" (matrix header, Settings, Status)');
+
+    // UI-3: the smallest routing window (640 x 400 frame, 372 px of web view).
+    await pb.setViewportSize({ width: 640, height: 372 });
+    await pb.evaluate(() => { const sc = document.getElementById('mx-scroll'); sc.scrollTop = 0; sc.scrollLeft = 0; sc.dispatchEvent(new Event('scroll')); });
+    await pb.waitForTimeout(400);
+    const small = await pb.evaluate(() => {
+      const main = document.querySelector('main'), sc = document.getElementById('mx-scroll');
+      const hb = document.getElementById('mx-head').getBoundingClientRect(), sb = sc.getBoundingClientRect();
+      return { mainScroll: main.scrollHeight - main.clientHeight, rows: Math.floor((Math.min(sb.bottom, innerHeight) - hb.bottom) / 28) };
+    });
+    assert.strictEqual(small.mainScroll, 0);
+    assert(small.rows >= 6, 'rows at 640 x 372: ' + small.rows);
+    await shot(pb, 'e2e-640x372');
+    if (!process.env.NO_AXE) assert.deepStrictEqual(await H.axeViolations(pb), [], '640 x 372: axe violations');
+    await pb.setViewportSize({ width: 1440, height: 900 });
+    step('UI-3: at 640 x 372 the real page shows ' + small.rows + ' grid rows with one scroll area');
+
+    // UI-9: from the last toolbar control, the grid is at most 3 Tab presses away.
+    await pb.waitForTimeout(300);
+    await pb.focus('#mx-show-local');
+    let tabs = 0;
+    for (; tabs < 60; tabs++) { await pb.keyboard.press('Tab'); if (await pb.evaluate(() => !!document.activeElement.closest('#mx-body'))) break; }
+    assert(tabs + 1 <= 3, 'Tab presses to the grid: ' + (tabs + 1));
+    step('UI-9: the grid is ' + (tabs + 1) + ' Tab presses from the toolbar (header is one Tab stop)');
+
     // 4. Receive buffer 1 ms: out of time with the buffer message; back to 5 ms.
     await pb.click('#t-settings');
     await pb.waitForSelector('#set-lat-in');
@@ -284,6 +409,28 @@ async function main() {
     await pb.waitForFunction(() => document.getElementById('mx-grid').getAttribute('aria-rowcount') === String(3 + 40));
     await shot(pb, 'e2e-after-restart');
     step('B: 16 x 40 applied: engine restarted, page says "The audio device now has 16 outputs and 40 inputs."');
+
+    // UI-7: a channel change made elsewhere (as the menu bar app or the CLI
+    // would, straight through the API): no red "not reachable" alert while
+    // B restarts, and the page ends up on the new size.
+    await pb.click('#b-done-x');
+    restarting = true;
+    let sawAlert = false;
+    const watchAlert = setInterval(() => { pb.isVisible('#b-offline').then((v) => { if (v) sawAlert = true; }, () => {}); }, 150);
+    const put = await fetch(B.base + 'api/v1/device/channels', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ outputs: 16, inputs: 48 }) });
+    assert.strictEqual(put.status, 200);
+    assert.strictEqual(await B.exited, 1);
+    await sleep(2500); // about what launchd's ThrottleInterval adds
+    await B.start();
+    await pb.waitForFunction(() => /Audio device: .*16 out \/ 48 in/.test(document.getElementById('pill-dev').textContent), null, { timeout: 20000 });
+    await sleep(1500);
+    clearInterval(watchAlert);
+    restarting = false;
+    assert.strictEqual(sawAlert, false, 'the red offline alert stayed hidden during the restart');
+    assert.strictEqual(await pb.isVisible('#b-offline'), false);
+    const doneShown = await pb.isVisible('#b-done');
+    if (doneShown) assert.strictEqual(await pb.textContent('#b-done-msg'), 'The audio device now has 16 outputs and 48 inputs.');
+    step('UI-7: a channel change from outside the page: no red alert during the restart' + (doneShown ? ', then "now has 16 outputs and 48 inputs"' : ' (the 500 ms restart window fell between polls; "Reconnecting" was shown)'));
 
     await sleep(1500);
     assert.deepStrictEqual(errs, [], 'browser console errors');

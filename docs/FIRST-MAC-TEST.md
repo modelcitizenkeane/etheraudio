@@ -305,6 +305,11 @@ the upgrade). Keep a Terminal open in the `etheraudio` folder.
       device header in the Receive tab, click it, and route all of them to
       inputs 1-32 in one action. Pass: channel names from Dante appear in
       the matrix (if they do not, note it and send the capture below).
+- [ ] Collapse choices survive a restart of the app. In the Receive tab,
+      expand one device that is collapsed (or collapse one that is
+      expanded), note which one, then quit EtherAudio from its menu and
+      open it again from /Applications. Open Routing. Pass: the device
+      keeps the collapse state you chose. Repeat once after a reboot.
 - [ ] Capture the Dante SDP for the developers (it confirms the channel-name
       format): `etheraudio streams --json > ~/Desktop/ea-dante-streams.json`.
 - [ ] Unplug the network cable for 10 seconds and plug it back; reboot a
@@ -432,6 +437,7 @@ Copy this table into your reply and fill it in.
 | A6 32-channel send, 1:1 drag, fan-out, add channels | | |
 | A6 Dante: flows, subscription kept, names, clock | | |
 | A6 reconnect after cable and sender reboot | | |
+| A6 collapse choices kept after quitting the app and after a reboot | | |
 | A7 underruns 0, start silence grows | | |
 | A7 presets, lock, Restart Core Audio | | |
 | A3 one copy at a time; Open at Login greyed out outside /Applications | | |

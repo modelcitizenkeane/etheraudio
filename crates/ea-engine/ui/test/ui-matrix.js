@@ -172,6 +172,7 @@ async function main() {
     assert(!/changed somewhere else/.test(await page.textContent('#toasts')), 'no blame on another window');
     engine.routes.delete(1);
     engine.bump();
+    await page.waitForFunction((rev) => window.EA.state.rev === rev, engine.rev);
     step('Undo after the same input changed elsewhere: nothing sent, the step is dropped, the toast names the input');
 
     // ---- Cmd/Ctrl+Z in the search box does not undo routes

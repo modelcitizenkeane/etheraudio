@@ -29,9 +29,13 @@ final class RoutingWindowController: NSWindowController, NSWindowDelegate, WKNav
         self.homeURL = homeURL
 
         let configuration = WKWebViewConfiguration()
-        // Nothing worth persisting: the UI is served by the local engine and
-        // a non-persistent store guarantees a fresh UI after an upgrade.
-        configuration.websiteDataStore = WKWebsiteDataStore.nonPersistent()
+        // Persistent store: the page keeps which devices are collapsed in
+        // localStorage (key "ea.collapsed", SPEC 12.2), and that must survive
+        // quitting the app, logging out and rebooting, as it does in a
+        // browser. A fresh UI after an upgrade does not need a throwaway
+        // store: the engine serves the UI with "Cache-Control: no-store" and
+        // loadHome() uses .reloadIgnoringLocalCacheData.
+        configuration.websiteDataStore = WKWebsiteDataStore.default()
         let webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 1100, height: 720),
                                 configuration: configuration)
         webView.autoresizingMask = [.width, .height]

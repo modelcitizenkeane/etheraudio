@@ -254,7 +254,7 @@ input[aria-invalid="true"] { border-color: var(--bad); box-shadow: 0 0 0 1px var
 .skip-grid:focus { position: static; align-self: flex-start; margin: 0 1rem .375rem; }
 
 /* ---------- receive tab: grid ----------
- * Geometry: CELL 28, ROWHEAD 272, header rows 32 + 32 + 120 = 184. */
+ * Geometry: CELL 28, ROWHEAD 272, header rows 32 + 32 + 120 = 184 (104 in short windows, below). */
 .mx-scroll { flex: 1; min-height: 8rem; overflow: auto; position: relative; border-top: 1px solid var(--line); background: var(--panel); overscroll-behavior: contain; }
 .mx-canvas { position: relative; }
 .mx-head { position: sticky; top: 0; z-index: 4; height: 184px; background: var(--panel); }

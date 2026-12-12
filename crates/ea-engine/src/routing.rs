@@ -600,7 +600,10 @@ pub fn route_state(
     rx_latency_ms: f64,
     now: u64,
 ) -> RouteState {
-    let mut warning = source.and_then(|s| s.warning.clone());
+    // A local source's warning names one of its streams (a send this Mac
+    // cannot hear); routes of that stream carry it through their Waiting
+    // placement, routes of its other streams must not.
+    let mut warning = source.filter(|s| !s.local).and_then(|s| s.warning.clone());
     let sub = match placement {
         Some(Placement::Sub(i)) => &plan.subs[*i],
         Some(Placement::Waiting { warning: w }) => {
@@ -1305,6 +1308,26 @@ mod tests {
         let p = plan(&c, &cat);
         assert_eq!(p.subs.len(), 1);
         assert_eq!(p.subs[0].origin_filter, Some(Ipv4Addr::new(10, 0, 0, 20)));
+        // A multi-stream send with only stream 1 unicast: routes of stream
+        // 2 are subscribed and carry no warning.
+        c.sends[0].streams[0].dest = "10.0.0.50".into();
+        crate::sends::add(&mut c, 0, &(9..=16).collect::<Vec<_>>(), 1).unwrap();
+        c.assign_auto_dests(Ipv4Addr::new(10, 0, 0, 20)).unwrap();
+        c.routes.push(Route {
+            input: 9,
+            source: local.clone(),
+            channel: 9,
+        });
+        let cat = build(&c, &local_parts(&c), &[]);
+        let p = plan(&c, &cat);
+        assert_eq!(p.subs.len(), 1);
+        assert_eq!(p.subs[0].part, 2);
+        let st = route_state(p.routes.get(&9), &p, None, cat.get(&local), "same", 5.0, 0);
+        assert_eq!(st.warning, None);
+        let st = route_state(p.routes.get(&1), &p, None, cat.get(&local), "same", 5.0, 0);
+        assert_eq!(st.warning.as_deref(), Some(want));
+        c.routes.retain(|r| r.input != 9);
+        crate::sends::remove(&mut c, 0, &(9..=16).collect::<Vec<_>>(), 1).unwrap();
         // Multicast (the default) is unchanged: subscribed, source-filter.
         c.sends[0].streams[0].dest = "239.69.20.1".into();
         let cat = build(&c, &local_parts(&c), &[]);

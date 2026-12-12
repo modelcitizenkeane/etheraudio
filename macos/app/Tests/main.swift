@@ -1344,6 +1344,36 @@ test("captures: no em dash in any engine text the app shows") {
     }
 }
 
+// MARK: - Routing window web view (UI-8)
+
+/// Code lines of an app source file (comment lines and trailing `//`
+/// comments removed), for checks on files that need AppKit/WebKit and so
+/// cannot be compiled into these tests on Linux.
+func appSourceCode(_ name: String) throws -> String {
+    let url = fixturesDir.deletingLastPathComponent().deletingLastPathComponent()
+        .appendingPathComponent("Sources", isDirectory: true).appendingPathComponent(name)
+    let text = try String(contentsOf: url, encoding: .utf8)
+    return text.split(separator: "\n", omittingEmptySubsequences: false).map { raw -> String in
+        var line = String(raw)
+        if let r = line.range(of: "//") { line = String(line[..<r.lowerBound]) }
+        return line
+    }.joined(separator: "\n")
+}
+
+test("routing window keeps the collapse map (localStorage) across app restarts") {
+    // SPEC 12.2: the page stores collapsed devices in localStorage
+    // ("ea.collapsed"). A non-persistent WKWebsiteDataStore keeps that in
+    // memory only, so every quit, logout or reboot lost the volunteers'
+    // choices. Freshness after an upgrade comes from the engine's no-store
+    // headers and the request cache policy, not from a throwaway store.
+    let code = try appSourceCode("RoutingWindowController.swift")
+    check(!code.contains("nonPersistent"), "routing window must not use a non-persistent data store")
+    check(code.contains("websiteDataStore = WKWebsiteDataStore.default()"),
+          "routing window uses the persistent default data store")
+    check(code.contains(".reloadIgnoringLocalCacheData"),
+          "loadHome still bypasses the local cache (fresh UI after an upgrade)")
+}
+
 // MARK: - Summary
 
 print("\(checks) checks, \(failures) failures")

@@ -20,7 +20,7 @@ for f in "$ui"/app.js "$ui"/matrix.js "$here"/*.js "$here"/fixtures/*.js; do
 done
 echo "ok - node --check"
 
-for t in contrast ui-budget ui-matrix ui-tabs ui-status-errors ui-perf ui-axe; do
+for t in contrast ui-budget ui-matrix ui-tabs ui-status-errors ui-fixes ui-perf ui-axe; do
   node "$here/$t.js"
 done
 if [ "${E2E:-0}" = "1" ]; then
