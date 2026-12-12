@@ -658,7 +658,7 @@ async function confirmReplace(plan, verb) {
 async function runOps(ops, words, label) {
   try {
     const r = await EA.mutate('POST', 'routes/batch', { ops });
-    if (r && Array.isArray(r.before) && r.before.length) pushUndo(r.before, r.config_revision, label || words || 'routing change');
+    if (r && Array.isArray(r.before) && r.before.length) pushUndo(r.before, label || words || 'routing change', r.routes);
     applyRoutes(r);
     const notes = r && Array.isArray(r.notes) ? r.notes : [];
     let msg = words || (r && r.changed != null ? plural(r.changed, 'route') + ' changed.' : 'Done.');
@@ -790,7 +790,7 @@ async function collapsedHost(input, h, colSrcs, btn) {
   const acts = [{ text: 'Cancel', value: null }];
   if (rt && colSrcs.some((s) => s.key === rt.source)) acts.push({ text: 'Clear ' + inWords(input), value: 'clear' });
   acts.push({ text: 'Route', value: 'route', primary: true, disabled: !lines.length });
-  const v = await popover(btn, subset ? 'Route the sources of ' + name + ' in use' : 'Route all of ' + name, body, acts);
+  const v = await popover(btn, subset ? 'Route ' + name + ' sources in use' : 'Route all of ' + name, body, acts);
   if (v === 'clear') return clearInput(input);
   if (v !== 'route') return;
   const op = { op: 'map_host', host: h.key, first_input: input };
@@ -917,7 +917,7 @@ async function forget(key) {
   if (!ok) return;
   try {
     const r = await EA.mutate('DELETE', 'sources/' + encodeURIComponent(key), {});
-    if (r && Array.isArray(r.before) && r.before.length) pushUndo(r.before, r.config_revision, 'forget ' + s.display_name);
+    if (r && Array.isArray(r.before) && r.before.length) pushUndo(r.before, 'forget ' + s.display_name, []);
     EA.announce('Forgot ' + s.display_name + '.');
   } catch (e) { if (!e.handled) EA.toast(e.message, 'bad'); }
   EA.refreshMatrix();
@@ -1159,11 +1159,34 @@ async function submitClear(e) {
 
 // ------------------------------------------------------------ undo
 
-function pushUndo(before, rev, label) {
+/** Records an undo step. `before` is the mutation's list of changed inputs
+ *  with their old routes; `after` (optional) is the full route list the
+ *  mutation left (an array of {input, source, channel}), so Undo can check
+ *  later that those inputs were not changed again since. Steps do not depend
+ *  on the config revision: any other change (a rename, a send edit, another
+ *  undo) leaves them usable as long as their own inputs are as they were. */
+function pushUndo(before, label, after) {
   const ops = before.map((b) => (b.source != null ? { op: 'set', input: b.input, source: b.source, channel: b.channel } : { op: 'clear', input: b.input }));
-  M.undo.push({ ops, rev, label: label || 'routing change' });
+  let want = null;
+  if (Array.isArray(after)) {
+    const by = new Map(after.map((x) => [x.input, x]));
+    want = before.map((b) => { const x = by.get(b.input); return [b.input, x ? x.source + '\u0001' + x.channel : null]; });
+  }
+  M.undo.push({ ops, want, label: label || 'routing change' });
   while (M.undo.length > 20) M.undo.shift();
   setUndoState();
+}
+
+/** Inputs of undo step `u` whose route differs from what the step left. */
+function movedSince(u, inputs) {
+  if (!u.want) return [];
+  const out = [];
+  for (const [i, w] of u.want) {
+    const r = inputs[i - 1] && inputs[i - 1].route;
+    const now = r ? r.source + '\u0001' + r.channel : null;
+    if (now !== w) out.push(i);
+  }
+  return out;
 }
 
 async function undo() {
@@ -1171,15 +1194,34 @@ async function undo() {
   const u = M.undo.pop();
   setUndoState();
   if (!u) { EA.announce('Nothing to undo.'); return; }
-  try {
-    const r = await EA.mutate('POST', 'routes/batch', { ops: u.ops, if_revision: u.rev }, { quiet: true });
-    applyRoutes(r);
-    EA.announce('Undone: ' + u.label + '.');
-  } catch (e) {
-    if (e.status === 409) EA.toast('Routing was changed somewhere else, so Undo is not available.');
-    else if (!e.handled) EA.toast(e.message, 'bad');
+  // Check against the engine's current routes, then send with that
+  // revision. A 409 means something changed in between: check again.
+  for (let tries = 0; tries < 3; tries++) {
+    let m;
+    try { m = await EA.api('GET', 'matrix'); } catch (e) { M.undo.push(u); setUndoState(); EA.toast(e.message, 'bad'); return; }
+    const moved = movedSince(u, Array.isArray(m.inputs) ? m.inputs : []);
+    if (moved.length) {
+      EA.toast((moved.length === 1 ? 'Input ' : 'Inputs ') + EA.runs(moved) + (moved.length === 1 ? ' has' : ' have') + ' changed since then, so "' + u.label + '" cannot be undone.');
+      setUndoState();
+      return;
+    }
+    try {
+      const r = await EA.mutate('POST', 'routes/batch', { ops: u.ops, if_revision: m.config_revision }, { quiet: true });
+      applyRoutes(r);
+      EA.announce('Undone: ' + u.label + '.');
+      setUndoState();
+      return;
+    } catch (e) {
+      if (e.status === 409 && !(e.data && (e.data.confirm || e.data.conflicts))) continue;
+      if (e.status === 423) M.undo.push(u);
+      else if (!e.handled) EA.toast(e.message, 'bad');
+      setUndoState();
+      return;
+    }
   }
+  M.undo.push(u);
   setUndoState();
+  EA.toast('Routing is changing right now. Try Undo again in a moment.');
 }
 
 // ------------------------------------------------------------ pointer: clicks and drags

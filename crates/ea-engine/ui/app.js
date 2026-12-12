@@ -633,8 +633,11 @@ async function deleteSend(s) {
   if (!(await confirmDlg({ title: 'Delete ' + s.name + '?', body, ok: 'Delete', danger: true }))) return;
   try {
     const r = await mutate('DELETE', 'sends/' + encodeURIComponent(s.id), undefined, { rev: false });
-    announce('Deleted ' + s.name + '.');
-    if (r && Array.isArray(r.before) && r.before.length && EA.matrix) EA.matrix.pushUndo(r.before, r.config_revision || S.rev, 'delete ' + s.name);
+    // A deleted send cannot come back by Undo (it would be a new send with a
+    // new key), so no undo step is recorded, and older steps that route from
+    // it are dropped.
+    if (EA.matrix) EA.matrix.dropUndoFor(s.local_source_key);
+    announce('Deleted ' + s.name + '.' + (r && r.removed_routes ? ' ' + plural(r.removed_routes, 'route') + ' on this Mac ' + (r.removed_routes === 1 ? 'was' : 'were') + ' removed.' : ''));
   } catch (e) { if (!e.handled) toast(e.message, 'bad'); }
   pollSends.now(); refreshMatrix();
 }
@@ -1011,9 +1014,11 @@ async function loadPreset(name) {
   if (!(await confirmDlg({ title: 'Load preset ' + name + '?', body: presetSummary(dry), ok: 'Load' }))) return;
   try {
     const r = await mutate('POST', path, {});
-    let rev = r && r.config_revision;
-    if (!rev) { try { rev = (await api('GET', 'routes')).config_revision; S.rev = rev; } catch (_) { rev = S.rev; } }
-    if (r && Array.isArray(r.before) && r.before.length && EA.matrix) EA.matrix.pushUndo(r.before, rev, 'load ' + name);
+    if (r && Array.isArray(r.before) && r.before.length && EA.matrix) {
+      let after = null;
+      try { after = (await api('GET', 'routes')).routes; } catch (_) { after = null; }
+      EA.matrix.pushUndo(r.before, 'load ' + name, after);
+    }
     announce('Loaded preset ' + name + '. ' + presetSummary(r));
   } catch (e) { if (!e.handled) toast(e.message, 'bad'); }
   refreshMatrix();

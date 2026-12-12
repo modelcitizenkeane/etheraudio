@@ -323,6 +323,7 @@ pub fn v1_to_v2(v1: &Value, hostname: &str) -> Result<(Config, Vec<String>), Con
     routes.sort_by_key(|r| r.input);
     cfg.routes = routes;
     cfg.normalize();
+    notes.extend(cfg.dedupe_part_names());
     cfg.validate()?;
     notes.insert(
         0,
@@ -486,6 +487,56 @@ mod tests {
             .collect();
         let want: Vec<_> = (0..8).map(|i| (9 + i, key.as_str(), 1 + i)).collect();
         assert_eq!(r, want);
+    }
+
+    /// R4: the common 0.0.1 layout of two streams "foh-mac 1-8" and
+    /// "foh-mac 9-16" keeps both s= names; growing the first send would
+    /// compute a second "foh-mac 9-16", which validation refuses with a
+    /// plain message instead of announcing two streams with one name.
+    #[test]
+    fn migrated_part_names_stay_unique_after_growth() {
+        let mut v = default_v1();
+        v["tx_streams"] = json!([
+            {"id": "tx-1", "name": "foh-mac 1-8", "first_channel": 1, "channels": 8, "dest": "239.69.20.1"},
+            {"id": "tx-2", "name": "foh-mac 9-16", "first_channel": 9, "channels": 8, "dest": "239.69.20.2"},
+        ]);
+        let (c, _) = v1_to_v2(&v, "foh-mac").unwrap();
+        let names: Vec<_> = c.sends.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, ["foh-mac", "foh-mac 2"]);
+        assert_eq!(c.sends[1].streams[0].name.as_deref(), Some("foh-mac 9-16"));
+        for outs in [9..=16, 17..=24] {
+            let mut c2 = c.clone();
+            crate::sends::add(&mut c2, 0, &outs.collect::<Vec<_>>(), 1).unwrap();
+            let e = c2.validate().unwrap_err().to_string();
+            assert_eq!(
+                e,
+                "Two streams would both be announced as foh-mac 9-16 (sends foh-mac and \
+                 foh-mac 2). Rename one of the sends or streams."
+            );
+        }
+        // Renaming the second send's stream (or the send) resolves it.
+        let mut c3 = c.clone();
+        crate::sends::add(&mut c3, 0, &(9..=16).collect::<Vec<_>>(), 1).unwrap();
+        c3.sends[1].streams[0].name = None;
+        c3.validate().unwrap();
+    }
+
+    /// R4: 0.0.1 streams with the same name migrate with unique names.
+    #[test]
+    fn same_named_v1_streams_get_unique_part_names() {
+        let mut v = default_v1();
+        v["tx_streams"] = json!([
+            {"id": "tx-1", "name": "Main", "first_channel": 1, "channels": 2, "dest": "239.69.20.1"},
+            {"id": "tx-2", "name": "Main", "first_channel": 3, "channels": 2, "dest": "239.69.20.2"},
+        ]);
+        let (c, notes) = v1_to_v2(&v, "foh-mac").unwrap();
+        let parts: Vec<_> = c
+            .sends
+            .iter()
+            .map(|s| crate::sends::part_name(s, 1))
+            .collect();
+        assert_eq!(parts, ["Main", "Main (2)"]);
+        assert!(notes.iter().any(|n| n.contains("now called Main (2)")));
     }
 
     #[test]

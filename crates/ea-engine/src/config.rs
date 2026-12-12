@@ -705,7 +705,79 @@ impl Config {
                 }
             }
         }
+        // Resolved part names (the SDP s=) are unique across all sends, so
+        // no two streams of this Mac are announced with the same name.
+        if let Some((name, a, b)) = self.duplicate_part_name() {
+            let sends = if a == b {
+                format!("both in {a}")
+            } else {
+                format!("sends {a} and {b}")
+            };
+            return Err(invalid(format!(
+                "Two streams would both be announced as {name} ({sends}). \
+                 Rename one of the sends or streams."
+            )));
+        }
         Ok(())
+    }
+
+    /// The first resolved part name used twice (compared trimmed and
+    /// case-insensitively), with the names of the two sends using it.
+    fn duplicate_part_name(&self) -> Option<(String, String, String)> {
+        let mut seen: HashMap<String, &str> = HashMap::new();
+        for s in &self.sends {
+            for k in 1..=s.streams.len() {
+                let name = crate::sends::part_name(s, k);
+                if let Some(other) = seen.insert(name.trim().to_lowercase(), &s.name) {
+                    return Some((name.trim().to_owned(), other.to_owned(), s.name.clone()));
+                }
+            }
+        }
+        None
+    }
+
+    /// Gives every part whose resolved name repeats an earlier part's name
+    /// an explicit unique name ("{name} (2)", "(3)", ...). Used when
+    /// loading or migrating a file, so a file written before part names
+    /// had to be unique is repaired instead of rejected. Returns one note
+    /// per renamed part.
+    pub fn dedupe_part_names(&mut self) -> Vec<String> {
+        let mut notes = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for s in &self.sends {
+            for k in 1..=s.streams.len() {
+                seen.insert(crate::sends::part_name(s, k).trim().to_lowercase());
+            }
+        }
+        // Second pass: walk in order and rename every later duplicate.
+        let mut first: HashSet<String> = HashSet::new();
+        for i in 0..self.sends.len() {
+            for k in 1..=self.sends[i].streams.len() {
+                let name = crate::sends::part_name(&self.sends[i], k);
+                let key = name.trim().to_lowercase();
+                if first.insert(key) {
+                    continue;
+                }
+                let base = name.trim();
+                let new = (2..)
+                    .map(|n| {
+                        let suffix = format!(" ({n})");
+                        let keep = MAX_NAME_CHARS.saturating_sub(suffix.chars().count());
+                        format!("{}{suffix}", base.chars().take(keep).collect::<String>())
+                    })
+                    .find(|c| !seen.contains(&c.to_lowercase()))
+                    .expect("unbounded");
+                seen.insert(new.to_lowercase());
+                first.insert(new.to_lowercase());
+                notes.push(format!(
+                    "stream {k} of send {} was announced with the same name as another \
+                     stream; it is now called {new}",
+                    self.sends[i].name
+                ));
+                self.sends[i].streams[k - 1].name = Some(new);
+            }
+        }
+        notes
     }
 
     fn validate_sources(&self) -> Result<(), ConfigError> {
@@ -1307,6 +1379,8 @@ pub fn load_text(text: &str, hostname: &str) -> Result<Loaded, ConfigError> {
     let before = cfg.clone();
     cfg.fill_identity(hostname);
     cfg.normalize();
+    let mut warnings = warnings;
+    warnings.extend(cfg.dedupe_part_names());
     cfg.validate()?;
     let changed = cfg != before;
     Ok(Loaded::V2 {
