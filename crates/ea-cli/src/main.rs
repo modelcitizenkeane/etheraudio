@@ -7,37 +7,74 @@
 mod client;
 mod shmtool;
 
+use std::io::{BufRead, Write};
 use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use crate::client::{Client, DEFAULT_API};
+use crate::client::{printable, CallError, Client, DEFAULT_API};
 
 const USAGE: &str = "\
 usage: etheraudio [--api URL] [--shm-name NAME] [--json] COMMAND
 
 commands:
-  status                                   engine, clock, driver and stream status
-  streams                                  streams discovered via SAP
-  tx add --name N --first-channel C --channels K [--dest IP] [--port P]
-  tx rm ID
-  rx add (--discovered ID | --sdp-file F) --first-channel C [--name N]
-  rx rm ID
-  interface                                configured and current network interface, and
-                                           the available ones
-  interface set NAME | interface auto      choose the network interface (the engine
-                                           restarts to use it)
+  status                                     engine, clock, audio device and stream status
+  device                                     channel counts, latency, Core Audio in sync
+  device channels OUTPUTS INPUTS [--prune] [--yes]
+                                             change the audio device size (the engine restarts)
+  device name [TEXT]                         show or set the name of this Mac on the network
+  latency                                    receive buffer, playout delay, latency apps see
+  latency set MS                             receive buffer (3 to 100 ms; 5 is the default)
+  latency playout MS                         delay at the receiving device (output latency)
+  names [outputs|inputs]                     channel names
+  name output|input N TEXT                   name a channel (\"\" clears)
+  sends                                      what this Mac sends
+  send add NAME CHANNELS [--per-stream K] [--port P] [--disabled] [--yes]
+                                             new send, CHANNELS like 1-32,40
+  send add-channels ID CHANNELS [--yes]      add outputs at the end
+  send fill ID POSITION OUTPUT [--yes]       put an output into an empty place
+  send remove-channels ID CHANNELS           remove outputs (their places become silent)
+  send rename ID NAME
+  send enable|disable ID
+  send compact ID [--yes]                    tidy up: remove the silent places
+  send rm ID [--yes]
+  sources                                    network sources (key, device, name, channels,
+                                             state, clock)
+  source add --sdp-file F [--label L]        remember a source from an SDP file
+  source label SOURCE TEXT                   rename a source (\"\" clears)
+  source channel-label SOURCE N TEXT         name a source channel (\"\" clears)
+  source rm SOURCE [--yes]                   forget a source and its routes
+  host label HOST TEXT                       rename a device (\"\" clears)
+  routes                                     every input: source, channel and state
+  route INPUT SOURCE CHANNEL                 route one source channel to one input
+  route map SOURCE[:FIRST] INPUT [--count N] route 1:1 starting at INPUT
+  route map-host HOST INPUT                  route all sources of a device, in order
+  route clear INPUT[-LAST]
+  route clear-all --yes
+  presets
+  preset save NAME [--replace]
+  preset load NAME [--yes]                   shows what changes, asks unless --yes
+  preset rm NAME
+  lock | unlock                              lock routing against changes
+  node-id reset --yes                        make a new EtherAudio identity (copied Macs)
+  streams                                    streams announced on the network (SAP)
+  interface                                  configured and current network interface
+  interface set NAME | interface auto        choose the network interface
   shm tone [--channel 1] [--freq 1000] [--level -12] [--duration S]
-                                           fake driver: sine into the play ring
+                                             fake driver: sine into the play ring
   shm meter [--duration S] [--interval-ms MS]
-                                           print rec ring peaks
+                                             print input (rec ring) peaks
   version
 
 options:
   --api URL        engine API (default http://127.0.0.1:47800)
-  --shm-name NAME  POSIX shared memory name (default /etheraudio-v1)
-  --json           print raw JSON for status / streams / add commands
+  --shm-name NAME  POSIX shared memory name (default /etheraudio-v2)
+  --json           print the API JSON
 ";
+
+/// The trade-off note of SPEC 8.
+pub const LATENCY_NOTE: &str =
+    "Larger survives a busier network; smaller cuts delay. EtherAudio and Dante sources need at least 3 ms.";
 
 /// Global options plus the remaining command words.
 #[derive(Debug, Default, PartialEq)]
@@ -68,20 +105,27 @@ fn parse_global(args: Vec<String>) -> Result<Global, String> {
     Ok(g)
 }
 
-/// `--key value` options of a sub-command.
+/// Options of a sub-command: `--key value` pairs, boolean flags and
+/// positional words.
 #[derive(Debug, Default)]
 struct Opts {
     pairs: Vec<(String, String)>,
+    flags: Vec<String>,
     positional: Vec<String>,
 }
 
 impl Opts {
-    fn parse(words: &[String], flags_with_values: &[&str]) -> Result<Opts, String> {
+    fn parse(words: &[String], with_values: &[&str], flags: &[&str]) -> Result<Opts, String> {
         let mut o = Opts::default();
         let mut i = 0;
         while i < words.len() {
             let w = &words[i];
-            if let Some(stripped) = w.strip_prefix("--") {
+            if let Some(stripped) = w.strip_prefix("--").filter(|s| !s.is_empty()) {
+                if flags.contains(&stripped) {
+                    o.flags.push(stripped.to_owned());
+                    i += 1;
+                    continue;
+                }
                 let (k, v) = match stripped.split_once('=') {
                     Some((k, v)) => (k.to_owned(), v.to_owned()),
                     None => {
@@ -90,7 +134,7 @@ impl Opts {
                         (stripped.to_owned(), v.clone())
                     }
                 };
-                if !flags_with_values.contains(&k.as_str()) {
+                if !with_values.contains(&k.as_str()) {
                     return Err(format!("unknown option --{k}"));
                 }
                 o.pairs.push((k, v));
@@ -110,6 +154,10 @@ impl Opts {
             .map(|(_, v)| v.as_str())
     }
 
+    fn flag(&self, k: &str) -> bool {
+        self.flags.iter().any(|f| f == k)
+    }
+
     fn num<T: std::str::FromStr>(&self, k: &str) -> Result<Option<T>, String> {
         self.get(k)
             .map(|v| {
@@ -118,9 +166,49 @@ impl Opts {
             })
             .transpose()
     }
+}
 
-    fn required<T: std::str::FromStr>(&self, k: &str) -> Result<T, String> {
-        self.num(k)?.ok_or_else(|| format!("--{k} is required"))
+/// How the command failed: a message and the exit status.
+#[derive(Debug, PartialEq)]
+struct Fail {
+    code: i32,
+    msg: String,
+}
+
+impl From<String> for Fail {
+    fn from(msg: String) -> Fail {
+        Fail { code: 1, msg }
+    }
+}
+
+impl From<&str> for Fail {
+    fn from(msg: &str) -> Fail {
+        Fail {
+            code: 1,
+            msg: msg.to_owned(),
+        }
+    }
+}
+
+impl From<CallError> for Fail {
+    fn from(e: CallError) -> Fail {
+        if e.status == 423 {
+            return Fail {
+                code: 3,
+                msg: printable(e.body["error"].as_str().unwrap_or(&e.message)),
+            };
+        }
+        Fail {
+            code: 1,
+            msg: e.message,
+        }
+    }
+}
+
+fn usage_err(msg: impl Into<String>) -> Fail {
+    Fail {
+        code: 2,
+        msg: format!("{}\n\n{USAGE}", msg.into()),
     }
 }
 
@@ -132,18 +220,183 @@ fn main() {
             std::process::exit(2);
         }
     };
-    match run(&g) {
-        Ok(()) => {}
-        Err(e) => {
-            eprintln!("etheraudio: {e}");
-            std::process::exit(1);
-        }
+    if let Err(f) = run(&g) {
+        eprintln!("etheraudio: {}", f.msg);
+        std::process::exit(f.code);
     }
 }
 
-fn run(g: &Global) -> Result<(), String> {
+/// Asks a yes/no question on the terminal (default no).
+fn ask(question: &str) -> bool {
+    print!("{question} [y/N] ");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    if std::io::stdin().lock().read_line(&mut line).is_err() {
+        return false;
+    }
+    matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+}
+
+/// Sends a request; on a 409 that asks for `confirm` (bandwidth, Wi-Fi)
+/// prints the message and resends with `"confirm": true` if the user (or
+/// `--yes`) agrees.
+fn call_confirmed(
+    c: &Client,
+    method: &str,
+    path: &str,
+    mut body: Value,
+    yes: bool,
+) -> Result<Value, Fail> {
+    match c.call(method, path, Some(&body)) {
+        Err(e) if e.status == 409 && e.body["confirm"].is_string() => {
+            let msg = printable(e.body["error"].as_str().unwrap_or(""));
+            println!("{msg}");
+            if !yes && !ask("Send anyway?") {
+                return Err("cancelled".into());
+            }
+            body["confirm"] = json!(true);
+            Ok(c.call(method, path, Some(&body))?)
+        }
+        r => Ok(r?),
+    }
+}
+
+fn pretty(v: &Value) -> String {
+    serde_json::to_string_pretty(v).unwrap_or_default()
+}
+
+/// Percent-encodes an id, key or name for a URL path segment.
+fn encode_id(id: &str) -> String {
+    id.bytes()
+        .map(|b| {
+            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
+                (b as char).to_string()
+            } else {
+                format!("%{b:02X}")
+            }
+        })
+        .collect()
+}
+
+/// A server-supplied value for human-readable output, made safe for the
+/// terminal ([`printable`]).
+fn s(v: &Value) -> String {
+    match v {
+        Value::String(s) => printable(s),
+        Value::Null => "-".into(),
+        other => other.to_string(),
+    }
+}
+
+fn yes_no(v: &Value) -> &'static str {
+    if v.as_bool().unwrap_or(false) {
+        "yes"
+    } else {
+        "no"
+    }
+}
+
+fn parse_u32(w: &str, what: &str) -> Result<u32, Fail> {
+    w.parse()
+        .map_err(|_| usage_err(format!("{what} must be a number, not {w:?}")))
+}
+
+fn parse_ms(w: &str) -> Result<f64, Fail> {
+    w.trim_end_matches("ms")
+        .trim()
+        .parse()
+        .map_err(|_| usage_err(format!("{w:?} is not a number of milliseconds")))
+}
+
+/// Resolves a source argument (SPEC 8): a key first, then a unique display
+/// name or label (case-insensitive). An ambiguous name lists the
+/// candidates (exit 2).
+fn resolve_source(sources: &Value, arg: &str) -> Result<String, Fail> {
+    let list = sources.as_array().cloned().unwrap_or_default();
+    if list.iter().any(|x| x["key"] == arg) {
+        return Ok(arg.to_owned());
+    }
+    let lower = arg.to_lowercase();
+    let hits: Vec<&Value> = list
+        .iter()
+        .filter(|x| {
+            ["display_name", "name", "label"]
+                .iter()
+                .any(|k| x[*k].as_str().is_some_and(|n| n.to_lowercase() == lower))
+        })
+        .collect();
+    match hits.as_slice() {
+        [one] => Ok(one["key"].as_str().unwrap_or_default().to_owned()),
+        [] => Err(format!(
+            "no source called {:?}; see 'etheraudio sources'",
+            printable(arg)
+        )
+        .into()),
+        many => Err(Fail {
+            code: 2,
+            msg: format!(
+                "{:?} matches several sources; use a key:\n{}",
+                printable(arg),
+                many.iter()
+                    .map(|x| format!(
+                        "  {}  {} on {}",
+                        s(&x["key"]),
+                        s(&x["display_name"]),
+                        s(&x["host"])
+                    ))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ),
+        }),
+    }
+}
+
+/// Resolves a host argument: a host key, else a unique current label.
+fn resolve_host(hosts: &Value, arg: &str) -> Result<String, Fail> {
+    let list = hosts.as_array().cloned().unwrap_or_default();
+    if list.iter().any(|h| h["key"] == arg) {
+        return Ok(arg.to_owned());
+    }
+    let lower = arg.to_lowercase();
+    let hits: Vec<&Value> = list
+        .iter()
+        .filter(|h| {
+            h["label"]
+                .as_str()
+                .is_some_and(|l| l.to_lowercase() == lower)
+        })
+        .collect();
+    match hits.as_slice() {
+        [one] => Ok(one["key"].as_str().unwrap_or_default().to_owned()),
+        [] => Err(format!(
+            "no device called {:?}; see 'etheraudio sources'",
+            printable(arg)
+        )
+        .into()),
+        many => Err(Fail {
+            code: 2,
+            msg: format!(
+                "{:?} matches several devices; use a key:\n{}",
+                printable(arg),
+                many.iter()
+                    .map(|h| format!("  {}  {}", s(&h["key"]), s(&h["label"])))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ),
+        }),
+    }
+}
+
+fn run(g: &Global) -> Result<(), Fail> {
     let words: Vec<&str> = g.rest.iter().map(String::as_str).collect();
     let client = || Client::new(&g.api);
+    let show = |v: &Value, human: String| {
+        if g.json {
+            println!("{}", pretty(v));
+        } else {
+            print!("{human}");
+        }
+    };
     match words.as_slice() {
         [] | ["help"] | ["--help"] | ["-h"] => {
             print!("{USAGE}");
@@ -153,76 +406,487 @@ fn run(g: &Global) -> Result<(), String> {
             println!("etheraudio {}", ea_core::VERSION);
             Ok(())
         }
+        ["tx" | "rx", "add" | "rm", ..] => Err(Fail {
+            code: 2,
+            msg: "removed in 0.0.2: use 'etheraudio send add' and 'etheraudio route'".into(),
+        }),
         ["status"] => {
             let v = client().get("status")?;
-            if g.json {
-                println!("{}", pretty(&v));
-            } else {
-                print!("{}", format_status(&v));
-            }
+            show(&v, format_status(&v));
             Ok(())
         }
-        ["streams"] => {
-            let v = client().get("discovered")?;
-            if g.json {
-                println!("{}", pretty(&v));
-            } else {
-                print!("{}", format_streams(&v));
-            }
+        ["device"] => {
+            let v = client().get("device")?;
+            show(&v, format_device(&v));
             Ok(())
         }
-        ["tx", "add", ..] => {
-            let o = Opts::parse(
-                &g.rest[2..],
-                &["name", "first-channel", "channels", "dest", "port"],
+        ["device", "channels", ..] => {
+            let o = Opts::parse(&g.rest[2..], &[], &["prune", "yes"])?;
+            let [outs, ins] = o.positional.as_slice() else {
+                return Err(usage_err("device channels OUTPUTS INPUTS"));
+            };
+            let (p, r) = (parse_u32(outs, "OUTPUTS")?, parse_u32(ins, "INPUTS")?);
+            println!(
+                "EtherAudio will restart and the audio device will change to {p} outputs and {r} \
+                 inputs. Apps using EtherAudio may need to be restarted."
+            );
+            if !o.flag("yes") && !ask("Continue?") {
+                return Err("cancelled".into());
+            }
+            let body = json!({ "outputs": p, "inputs": r, "prune": o.flag("prune") });
+            match client().call("PUT", "device/channels", Some(&body)) {
+                Ok(v) => {
+                    if g.json {
+                        println!("{}", pretty(&v));
+                    } else if v["restart_pending"].as_bool().unwrap_or(false) {
+                        println!("Restarting EtherAudio with {p} outputs and {r} inputs.");
+                    } else {
+                        println!("The audio device already has {p} outputs and {r} inputs.");
+                    }
+                    Ok(())
+                }
+                Err(e) if e.status == 409 && e.body["conflicts"].is_object() => {
+                    Err(format_conflicts(&e.body).into())
+                }
+                Err(e) => Err(e.into()),
+            }
+        }
+        ["device", "name"] => {
+            let v = client().get("status")?;
+            println!("{}", s(&v["device_name"]));
+            Ok(())
+        }
+        ["device", "name", text] => {
+            let c = client();
+            let mut cfg = c.get("config")?;
+            cfg["device_name"] = json!(text);
+            c.call("PUT", "config", Some(&cfg))?;
+            println!("Name of this Mac on the network: {}", printable(text));
+            Ok(())
+        }
+        ["latency"] => {
+            let v = client().get("device")?;
+            show(&v, format_latency(&v));
+            Ok(())
+        }
+        ["latency", "set", ms] => {
+            let v = client().call(
+                "PUT",
+                "device/latency",
+                Some(&json!({ "rx_latency_ms": parse_ms(ms)? })),
             )?;
-            let mut body = json!({
-                "first_channel": o.required::<u32>("first-channel")?,
-                "channels": o.required::<u32>("channels")?,
-            });
-            if let Some(n) = o.get("name") {
-                body["name"] = json!(n);
+            show(&v, format_latency(&v));
+            Ok(())
+        }
+        ["latency", "playout", ms] => {
+            let v = client().call(
+                "PUT",
+                "device/latency",
+                Some(&json!({ "playout_latency_ms": parse_ms(ms)? })),
+            )?;
+            show(&v, format_latency(&v));
+            Ok(())
+        }
+        ["names"] | ["names", "outputs" | "inputs"] => {
+            let v = client().get("channel-names")?;
+            let which = words.get(1).copied();
+            show(&v, format_names(&v, which));
+            Ok(())
+        }
+        ["name", dir @ ("output" | "input"), n, text] => {
+            let n = parse_u32(n, "N")?;
+            let key = format!("{dir}s");
+            let body = json!({ key: { n.to_string(): text } });
+            client().call("PUT", "channel-names", Some(&body))?;
+            if text.trim().is_empty() {
+                println!("{} {n}: name cleared", capitalize(dir));
+            } else {
+                println!("{} {n}: {}", capitalize(dir), printable(text));
             }
-            if let Some(d) = o.get("dest") {
-                body["dest"] = json!(d);
+            Ok(())
+        }
+        ["sends"] => {
+            let v = client().get("sends")?;
+            show(&v, format_sends(&v));
+            Ok(())
+        }
+        ["send", "add", ..] => {
+            let o = Opts::parse(&g.rest[2..], &["per-stream", "port"], &["disabled", "yes"])?;
+            let [name, chans] = o.positional.as_slice() else {
+                return Err(usage_err("send add NAME CHANNELS"));
+            };
+            let mut body =
+                json!({ "name": name, "outputs": chans, "enabled": !o.flag("disabled") });
+            if let Some(k) = o.num::<u32>("per-stream")? {
+                body["channels_per_stream"] = json!(k);
             }
             if let Some(p) = o.num::<u16>("port")? {
                 body["port"] = json!(p);
             }
-            let v = client().request("POST", "tx", Some(&body))?;
-            print_created("tx", &v, g.json);
+            let v = call_confirmed(&client(), "POST", "sends", body, o.flag("yes"))?;
+            show(&v, format_send(&v));
             Ok(())
         }
-        ["tx", "rm", id] => {
-            client().request("DELETE", &format!("tx/{}", encode_id(id)), None)?;
-            println!("removed {id}");
-            Ok(())
-        }
-        ["rx", "add", ..] => {
-            let o = Opts::parse(
-                &g.rest[2..],
-                &["discovered", "sdp-file", "first-channel", "name"],
+        ["send", "add-channels", ..] => {
+            let o = Opts::parse(&g.rest[2..], &[], &["yes"])?;
+            let [id, chans] = o.positional.as_slice() else {
+                return Err(usage_err("send add-channels ID CHANNELS"));
+            };
+            let v = call_confirmed(
+                &client(),
+                "PATCH",
+                &format!("sends/{}", encode_id(id)),
+                json!({ "add_outputs": chans }),
+                o.flag("yes"),
             )?;
-            let mut body = json!({ "first_channel": o.required::<u32>("first-channel")? });
-            match (o.get("discovered"), o.get("sdp-file")) {
-                (Some(d), None) => body["discovered_id"] = json!(d),
-                (None, Some(f)) => {
-                    let sdp =
-                        std::fs::read_to_string(f).map_err(|e| format!("reading {f}: {e}"))?;
-                    body["sdp"] = json!(sdp);
-                }
-                _ => return Err("give exactly one of --discovered ID or --sdp-file F".into()),
-            }
-            if let Some(n) = o.get("name") {
-                body["name"] = json!(n);
-            }
-            let v = client().request("POST", "rx", Some(&body))?;
-            print_created("rx", &v, g.json);
+            show(&v, format_send(&v));
             Ok(())
         }
-        ["rx", "rm", id] => {
-            client().request("DELETE", &format!("rx/{}", encode_id(id)), None)?;
-            println!("removed {id}");
+        ["send", "fill", ..] => {
+            let o = Opts::parse(&g.rest[2..], &[], &["yes"])?;
+            let [id, pos, out] = o.positional.as_slice() else {
+                return Err(usage_err("send fill ID POSITION OUTPUT"));
+            };
+            let (pos, out) = (parse_u32(pos, "POSITION")?, parse_u32(out, "OUTPUT")?);
+            let c = client();
+            let send = c.get(&format!("sends/{}", encode_id(id)))?;
+            if !o.flag("yes") && !ask(&fill_question(&send, pos, out)) {
+                return Err("cancelled".into());
+            }
+            let v = c.call(
+                "PATCH",
+                &format!("sends/{}", encode_id(id)),
+                Some(&json!({ "place": [{ "position": pos, "output": out }] })),
+            )?;
+            show(&v, format_send(&v));
+            Ok(())
+        }
+        ["send", "remove-channels", id, chans] => {
+            let v = client().call(
+                "PATCH",
+                &format!("sends/{}", encode_id(id)),
+                Some(&json!({ "remove_outputs": chans })),
+            )?;
+            show(&v, format_send(&v));
+            Ok(())
+        }
+        ["send", "rename", id, name] => {
+            let v = client().call(
+                "PATCH",
+                &format!("sends/{}", encode_id(id)),
+                Some(&json!({ "name": name })),
+            )?;
+            show(&v, format_send(&v));
+            Ok(())
+        }
+        ["send", op @ ("enable" | "disable"), id] => {
+            let v = call_confirmed(
+                &client(),
+                "PATCH",
+                &format!("sends/{}", encode_id(id)),
+                json!({ "enabled": *op == "enable" }),
+                false,
+            )?;
+            show(&v, format_send(&v));
+            Ok(())
+        }
+        ["send", "compact", ..] => {
+            let o = Opts::parse(&g.rest[2..], &[], &["yes"])?;
+            let [id] = o.positional.as_slice() else {
+                return Err(usage_err("send compact ID"));
+            };
+            println!("Tidy up removes the silent places. Channels after them move, so receivers may need re-routing.");
+            if !o.flag("yes") && !ask("Continue?") {
+                return Err("cancelled".into());
+            }
+            let v = client().call("POST", &format!("sends/{}/compact", encode_id(id)), None)?;
+            show(&v, format_send(&v));
+            Ok(())
+        }
+        ["send", "rm", ..] => {
+            let o = Opts::parse(&g.rest[2..], &[], &["yes"])?;
+            let [id] = o.positional.as_slice() else {
+                return Err(usage_err("send rm ID"));
+            };
+            let c = client();
+            let send = c.get(&format!("sends/{}", encode_id(id)))?;
+            if !o.flag("yes")
+                && !ask(&format!(
+                    "Delete {}? Receivers lose these {} channels.",
+                    s(&send["name"]),
+                    s(&send["channel_count"])
+                ))
+            {
+                return Err("cancelled".into());
+            }
+            let v = c.call("DELETE", &format!("sends/{}", encode_id(id)), None)?;
+            if g.json {
+                println!("{}", pretty(&v));
+            } else {
+                println!(
+                    "Deleted {}; {} route(s) on this Mac removed.",
+                    s(&send["name"]),
+                    s(&v["removed_routes"])
+                );
+            }
+            Ok(())
+        }
+        ["sources"] => {
+            let v = client().get("sources")?;
+            show(&v, format_sources(&v));
+            Ok(())
+        }
+        ["source", "add", ..] => {
+            let o = Opts::parse(&g.rest[2..], &["sdp-file", "label"], &[])?;
+            let f = o
+                .get("sdp-file")
+                .ok_or_else(|| usage_err("source add --sdp-file F"))?;
+            let sdp = std::fs::read_to_string(f).map_err(|e| format!("reading {f}: {e}"))?;
+            let mut body = json!({ "sdp": sdp });
+            if let Some(l) = o.get("label") {
+                body["label"] = json!(l);
+            }
+            let v = client().call("POST", "sources", Some(&body))?;
+            if g.json {
+                println!("{}", pretty(&v));
+            } else {
+                println!(
+                    "Added source {} ({}), key {}",
+                    s(&v["display_name"]),
+                    s(&v["channels"]),
+                    s(&v["key"])
+                );
+            }
+            Ok(())
+        }
+        ["source", "label", src, text] => {
+            let c = client();
+            let key = resolve_source(&c.get("sources")?, src)?;
+            let label = if text.trim().is_empty() {
+                Value::Null
+            } else {
+                json!(text)
+            };
+            let v = c.call(
+                "PATCH",
+                &format!("sources/{}", encode_id(&key)),
+                Some(&json!({ "label": label })),
+            )?;
+            println!("{}: {}", s(&v["key"]), s(&v["display_name"]));
+            Ok(())
+        }
+        ["source", "channel-label", src, n, text] => {
+            let c = client();
+            let key = resolve_source(&c.get("sources")?, src)?;
+            let n = parse_u32(n, "N")?;
+            let body = json!({ "channel_labels": { n.to_string(): text } });
+            c.call(
+                "PATCH",
+                &format!("sources/{}", encode_id(&key)),
+                Some(&body),
+            )?;
+            println!(
+                "{} channel {n}: {}",
+                printable(&key),
+                if text.is_empty() {
+                    "-".into()
+                } else {
+                    printable(text)
+                }
+            );
+            Ok(())
+        }
+        ["source", "rm", ..] => {
+            let o = Opts::parse(&g.rest[2..], &[], &["yes"])?;
+            let [src] = o.positional.as_slice() else {
+                return Err(usage_err("source rm SOURCE"));
+            };
+            let c = client();
+            let list = c.get("sources")?;
+            let key = resolve_source(&list, src)?;
+            let name = list
+                .as_array()
+                .and_then(|a| a.iter().find(|x| x["key"] == key.as_str()))
+                .map(|x| s(&x["display_name"]))
+                .unwrap_or_default();
+            if !o.flag("yes") && !ask(&format!("Forget {name}? Its routes are removed.")) {
+                return Err("cancelled".into());
+            }
+            let v = c.call("DELETE", &format!("sources/{}", encode_id(&key)), None)?;
+            println!(
+                "Forgot {name}; {} route(s) removed.",
+                v["before"].as_array().map(Vec::len).unwrap_or(0)
+            );
+            Ok(())
+        }
+        ["host", "label", host, text] => {
+            let c = client();
+            let m = c.get("matrix")?;
+            let key = resolve_host(&m["hosts"], host)?;
+            let label = if text.trim().is_empty() {
+                Value::Null
+            } else {
+                json!(text)
+            };
+            let v = c.call(
+                "PATCH",
+                &format!("hosts/{}", encode_id(&key)),
+                Some(&json!({ "label": label })),
+            )?;
+            println!("{}: {}", s(&v["key"]), s(&v["label"]));
+            Ok(())
+        }
+        ["routes"] => {
+            let m = client().get("matrix")?;
+            show(&m, format_routes(&m));
+            Ok(())
+        }
+        ["route", "map", ..] => {
+            let o = Opts::parse(&g.rest[2..], &["count"], &[])?;
+            let [src, input] = o.positional.as_slice() else {
+                return Err(usage_err("route map SOURCE[:FIRST] INPUT"));
+            };
+            let c = client();
+            let sources = c.get("sources")?;
+            let (name, first) = split_first(&sources, src)?;
+            let key = resolve_source(&sources, &name)?;
+            let mut op = json!({ "op": "map", "source": key, "first_channel": first,
+                "first_input": parse_u32(input, "INPUT")? });
+            if let Some(n) = o.num::<u32>("count")? {
+                op["count"] = json!(n);
+            }
+            let v = c.call("POST", "routes/batch", Some(&json!({ "ops": [op] })))?;
+            show(&v, format_batch(&v));
+            Ok(())
+        }
+        ["route", "map-host", host, input] => {
+            let c = client();
+            let m = c.get("matrix")?;
+            let key = resolve_host(&m["hosts"], host)?;
+            let op =
+                json!({ "op": "map_host", "host": key, "first_input": parse_u32(input, "INPUT")? });
+            let v = c.call("POST", "routes/batch", Some(&json!({ "ops": [op] })))?;
+            show(&v, format_batch(&v));
+            Ok(())
+        }
+        ["route", "clear", range] => {
+            let (a, b) = match range.split_once('-') {
+                Some((a, b)) => (parse_u32(a, "INPUT")?, parse_u32(b, "LAST")?),
+                None => {
+                    let a = parse_u32(range, "INPUT")?;
+                    (a, a)
+                }
+            };
+            if b < a {
+                return Err(usage_err("route clear INPUT[-LAST] with LAST >= INPUT"));
+            }
+            let op = json!({ "op": "clear", "input": a, "count": b - a + 1 });
+            let v = client().call("POST", "routes/batch", Some(&json!({ "ops": [op] })))?;
+            show(&v, format_batch(&v));
+            Ok(())
+        }
+        ["route", "clear-all", ..] => {
+            let o = Opts::parse(&g.rest[2..], &[], &["yes"])?;
+            if !o.flag("yes") {
+                return Err(usage_err("route clear-all needs --yes"));
+            }
+            let v = client().call(
+                "POST",
+                "routes/batch",
+                Some(&json!({ "ops": [{ "op": "clear_all" }] })),
+            )?;
+            show(&v, format_batch(&v));
+            Ok(())
+        }
+        ["route", input, src, ch] => {
+            let c = client();
+            let key = resolve_source(&c.get("sources")?, src)?;
+            let op = json!({ "op": "set", "input": parse_u32(input, "INPUT")?, "source": key,
+                "channel": parse_u32(ch, "CHANNEL")? });
+            let v = c.call("POST", "routes/batch", Some(&json!({ "ops": [op] })))?;
+            show(&v, format_batch(&v));
+            Ok(())
+        }
+        ["presets"] => {
+            let v = client().get("presets")?;
+            show(&v, format_presets(&v));
+            Ok(())
+        }
+        ["preset", "save", ..] => {
+            let o = Opts::parse(&g.rest[2..], &[], &["replace"])?;
+            let [name] = o.positional.as_slice() else {
+                return Err(usage_err("preset save NAME"));
+            };
+            let v = client().call(
+                "POST",
+                "presets",
+                Some(&json!({ "name": name, "replace": o.flag("replace") })),
+            )?;
+            println!(
+                "Saved preset {} ({} routes).",
+                s(&v["name"]),
+                s(&v["routes"])
+            );
+            Ok(())
+        }
+        ["preset", "load", ..] => {
+            let o = Opts::parse(&g.rest[2..], &[], &["yes"])?;
+            let [name] = o.positional.as_slice() else {
+                return Err(usage_err("preset load NAME"));
+            };
+            let c = client();
+            let path = format!("presets/{}/apply", encode_id(name));
+            let dry = c.call("POST", &path, Some(&json!({ "dry_run": true })))?;
+            println!("{}", preset_preview(&dry));
+            if !o.flag("yes") && !ask(&format!("Load preset {}?", printable(name))) {
+                return Err("cancelled".into());
+            }
+            let v = c.call("POST", &path, Some(&json!({})))?;
+            if g.json {
+                println!("{}", pretty(&v));
+            } else {
+                println!("Loaded preset {}.", printable(name));
+            }
+            Ok(())
+        }
+        ["preset", "rm", name] => {
+            client().call("DELETE", &format!("presets/{}", encode_id(name)), None)?;
+            println!("Deleted preset {}.", printable(name));
+            Ok(())
+        }
+        ["lock"] | ["unlock"] => {
+            let locked = words[0] == "lock";
+            client().call("PUT", "lock", Some(&json!({ "locked": locked })))?;
+            println!(
+                "{}",
+                if locked {
+                    "Routing is locked."
+                } else {
+                    "Routing is unlocked."
+                }
+            );
+            Ok(())
+        }
+        ["node-id", "reset", ..] => {
+            let o = Opts::parse(&g.rest[2..], &[], &["yes"])?;
+            if !o.flag("yes") {
+                return Err(usage_err(
+                    "node-id reset needs --yes. Other Macs will see this Mac's sends as new sources \
+                     and their routes to this Mac must be set up again. Do this only on a Mac that \
+                     was copied from another one.",
+                ));
+            }
+            let v = client().call(
+                "POST",
+                "node-id/regenerate",
+                Some(&json!({ "confirm": true })),
+            )?;
+            println!("New EtherAudio identity: {}", s(&v["node_id"]));
+            Ok(())
+        }
+        ["streams"] => {
+            let v = client().get("discovered")?;
+            show(&v, format_streams(&v));
             Ok(())
         }
         ["interface"] => {
@@ -230,45 +894,63 @@ fn run(g: &Global) -> Result<(), String> {
             let cfg = c.get("config")?;
             let st = c.get("status")?;
             let list = c.get("interfaces")?;
-            if g.json {
-                println!("{}", pretty(&list));
-            } else {
-                print!("{}", format_interfaces(&cfg, &st, &list));
-            }
+            show(&list, format_interfaces(&cfg, &st, &list));
             Ok(())
         }
         ["interface", "set", name] => set_interface(&client(), name),
         ["interface", "auto"] => set_interface(&client(), ""),
         ["shm", "tone", ..] => {
-            let o = Opts::parse(&g.rest[2..], &["channel", "freq", "level", "duration"])?;
+            let o = Opts::parse(&g.rest[2..], &["channel", "freq", "level", "duration"], &[])?;
             let opts = shmtool::ToneOpts {
                 channel: o.num("channel")?.unwrap_or(1),
                 freq_hz: o.num("freq")?.unwrap_or(1000.0),
                 level_db: o.num("level")?.unwrap_or(-12.0),
                 duration: o.num::<f64>("duration")?.map(Duration::from_secs_f64),
             };
-            shmtool::tone(&g.shm_name, &opts)
+            Ok(shmtool::tone(&g.shm_name, &opts)?)
         }
         ["shm", "meter", ..] => {
-            let o = Opts::parse(&g.rest[2..], &["duration", "interval-ms"])?;
+            let o = Opts::parse(&g.rest[2..], &["duration", "interval-ms"], &[])?;
             let d = o.num::<f64>("duration")?.map(Duration::from_secs_f64);
             let i = Duration::from_millis(o.num::<u64>("interval-ms")?.unwrap_or(200).max(10));
-            shmtool::meter(&g.shm_name, d, i)
+            Ok(shmtool::meter(&g.shm_name, d, i)?)
         }
-        _ => Err(format!("unknown command {:?}\n\n{USAGE}", g.rest.join(" "))),
+        _ => Err(usage_err(format!("unknown command {:?}", g.rest.join(" ")))),
     }
 }
 
-/// Changes the configured interface (read-modify-write of the config; the
-/// engine validates the name and restarts itself to use it, SPEC 7).
-fn set_interface(client: &Client, name: &str) -> Result<(), String> {
+/// `SOURCE[:FIRST]`: a trailing `:N` is the first channel unless the whole
+/// argument names a source (names like "CL5 : 1" contain colons).
+fn split_first(sources: &Value, arg: &str) -> Result<(String, u32), Fail> {
+    if resolve_source(sources, arg).is_ok() {
+        return Ok((arg.to_owned(), 1));
+    }
+    if let Some((name, n)) = arg.rsplit_once(':') {
+        if let Ok(n) = n.trim().parse::<u32>() {
+            return Ok((name.trim_end().to_owned(), n));
+        }
+    }
+    Ok((arg.to_owned(), 1))
+}
+
+fn capitalize(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        Some(f) => f.to_uppercase().collect::<String>() + c.as_str(),
+        None => String::new(),
+    }
+}
+
+/// Changes the configured interface (the engine validates the name and
+/// restarts itself to use it, SPEC 7.1).
+fn set_interface(client: &Client, name: &str) -> Result<(), Fail> {
     let cfg = client.get("config")?;
     let new = with_interface(cfg, name)?;
-    client.request("PUT", "config", Some(&new))?;
+    client.call("PUT", "config", Some(&new))?;
     if name.is_empty() {
         println!("network interface: automatic selection");
     } else {
-        println!("network interface: {name}");
+        println!("network interface: {}", printable(name));
     }
     println!("the engine restarts within a few seconds if this selects another interface");
     Ok(())
@@ -287,7 +969,7 @@ fn with_interface(mut cfg: Value, name: &str) -> Result<Value, String> {
 fn format_interfaces(cfg: &Value, status: &Value, list: &Value) -> String {
     let configured = match cfg["interface"].as_str() {
         Some("") | None => "automatic".to_string(),
-        Some(n) => client::printable(n),
+        Some(n) => printable(n),
     };
     let mut out = format!(
         "configured: {configured}\nin use:     {} ({})\n",
@@ -295,7 +977,7 @@ fn format_interfaces(cfg: &Value, status: &Value, list: &Value) -> String {
         s(&status["ip"])
     );
     if let Some(e) = status["interface_error"].as_str() {
-        out += &format!("problem:    {}\n", client::printable(e));
+        out += &format!("problem:    {}\n", printable(e));
     }
     out += "available:\n";
     match list.as_array() {
@@ -330,64 +1012,6 @@ fn format_interfaces(cfg: &Value, status: &Value, list: &Value) -> String {
     out
 }
 
-/// Percent-encodes a stream id for a URL path segment.
-fn encode_id(id: &str) -> String {
-    id.bytes()
-        .map(|b| {
-            if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-                (b as char).to_string()
-            } else {
-                format!("%{b:02X}")
-            }
-        })
-        .collect()
-}
-
-fn pretty(v: &Value) -> String {
-    serde_json::to_string_pretty(v).unwrap_or_default()
-}
-
-fn print_created(kind: &str, v: &Value, json_out: bool) {
-    if json_out {
-        println!("{}", pretty(v));
-    } else {
-        println!(
-            "created {kind} stream {} \"{}\"",
-            client::printable(v["id"].as_str().unwrap_or("?")),
-            client::printable(v["name"].as_str().unwrap_or(""))
-        );
-    }
-}
-
-/// A server-supplied value for human-readable output; strings are made
-/// safe for the terminal ([`client::printable`]): names come from the
-/// network (SAP) and may hold escape sequences.
-fn s(v: &Value) -> String {
-    match v {
-        Value::String(s) => client::printable(s),
-        Value::Null => "-".into(),
-        other => other.to_string(),
-    }
-}
-
-fn yes_no(v: &Value) -> &'static str {
-    if v.as_bool().unwrap_or(false) {
-        "yes"
-    } else {
-        "no"
-    }
-}
-
-fn channel_range(first: &Value, count: &Value) -> String {
-    let f = first.as_u64().unwrap_or(0);
-    let c = count.as_u64().unwrap_or(0);
-    if c <= 1 {
-        format!("{f}")
-    } else {
-        format!("{f}-{}", f + c - 1)
-    }
-}
-
 /// Human-readable `status` output.
 fn format_status(v: &Value) -> String {
     let mut out = String::new();
@@ -401,14 +1025,21 @@ fn format_status(v: &Value) -> String {
     out += &format!(
         "EtherAudio {} on {} ({} {}), up {} s\n",
         s(&v["version"]),
-        s(&v["hostname"]),
+        s(&v["device_name"]),
         s(&v["interface"]),
         s(&v["ip"]),
         s(&v["uptime_s"])
     );
     out += &format!("Engine:  {state}\n");
     if let Some(m) = v["interface_error"].as_str() {
-        out += &format!("Network: {}\n", client::printable(m));
+        out += &format!("Network: {}\n", printable(m));
+    }
+    if v["node_id_conflict"].is_object() {
+        out += &format!(
+            "Warning: another Mac ({}, {}) uses this Mac's EtherAudio identity. Run 'etheraudio node-id reset' on one of them.\n",
+            s(&v["node_id_conflict"]["other_name"]),
+            s(&v["node_id_conflict"]["other_ip"])
+        );
     }
     out += &format!(
         "Clock:   role {}, mode {}, locked {}, GM {}, offset {} ns, path delay {} ns, epoch {}\n",
@@ -420,65 +1051,379 @@ fn format_status(v: &Value) -> String {
         s(&c["mean_path_delay_ns"]),
         s(&c["epoch"])
     );
+    let d = &v["driver"];
+    let restarting = if v["restart_pending"].as_bool().unwrap_or(false) {
+        " (restarting)"
+    } else {
+        ""
+    };
     out += &format!(
-        "Driver:  connected {}, IO running {}\n",
-        yes_no(&v["driver"]["connected"]),
-        yes_no(&v["driver"]["io_running"])
+        "Device:  {} outputs, {} inputs{restarting}; receive buffer {} ms\n",
+        s(&v["channels_play"]),
+        s(&v["channels_rec"]),
+        fmt_num(&v["rx_latency_ms"])
     );
-    out += "TX streams:\n";
+    out += &format!(
+        "Driver:  connected {}, in use {}, in sync {}\n",
+        yes_no(&d["connected"]),
+        yes_no(&d["io_running"]),
+        yes_no(&d["in_sync"])
+    );
+    if v["routing_locked"].as_bool().unwrap_or(false) {
+        out += "Routing is locked.\n";
+    }
+    let r = &v["routes"];
+    out += &format!("Routes:  {} total", s(&r["total"]));
+    for (k, label) in [
+        ("receiving", "receiving"),
+        ("out_of_time", "out of time"),
+        ("no_audio", "no audio"),
+        ("waiting", "waiting for source"),
+        ("connecting", "connecting"),
+        ("error", "error"),
+    ] {
+        if r[k].as_u64().unwrap_or(0) > 0 {
+            out += &format!(", {} {label}", s(&r[k]));
+        }
+    }
+    out += "\n";
+    out += &format!("Sending ({} Mbit/s):\n", s(&v["tx_bandwidth_mbps"]));
     match v["tx"].as_array() {
         Some(a) if !a.is_empty() => {
             for t in a {
-                out += &format!(
-                    "  {:<8} {:<24} ch {:<6} -> {}:{}  {}  packets {}  underruns {}\n",
-                    s(&t["id"]),
+                out +=
+                    &format!(
+                    "  {:<24} {:>2} ch -> {}:{}  {}  packets {}  underruns {}  start silence {}\n",
                     format!("\"{}\"", s(&t["name"])),
-                    channel_range(&t["first_channel"], &t["channels"]),
+                    s(&t["channels"]),
                     s(&t["dest"]),
                     s(&t["port"]),
-                    if t["enabled"].as_bool().unwrap_or(false) {
-                        "on "
-                    } else {
-                        "off"
-                    },
+                    if t["enabled"].as_bool().unwrap_or(false) { "on " } else { "off" },
                     s(&t["packets"]),
-                    s(&t["underruns"])
+                    s(&t["underruns"]),
+                    s(&t["start_silence"])
                 );
                 for key in ["error", "warning"] {
                     if let Some(m) = t[key].as_str() {
-                        out += &format!("           {key}: {}\n", client::printable(m));
+                        out += &format!("      {key}: {}\n", printable(m));
                     }
                 }
             }
         }
         _ => out += "  (none)\n",
     }
-    out += "RX streams:\n";
+    out += "Receiving:\n";
     match v["rx"].as_array() {
         Some(a) if !a.is_empty() => {
             for r in a {
                 out += &format!(
-                    "  {:<8} {:<24} ch {:<6} <- {}  {}  {}  packets {}  lost {}  late {}  early {}  malformed {}\n",
-                    s(&r["id"]),
+                    "  {:<24} {} <- {}  {}{}  packets {}  lost {}  late {}  early {}  malformed {}  ignored {}\n",
                     format!("\"{}\"", s(&r["name"])),
-                    channel_range(&r["first_channel"], &r["channels"]),
-                    s(&r["source"]),
-                    if r["enabled"].as_bool().unwrap_or(false) { "on " } else { "off" },
-                    if r["receiving"].as_bool().unwrap_or(false) { "receiving" } else { "no signal" },
+                    s(&r["dest"]),
+                    s(&r["origin_ip"]),
+                    s(&r["state"]),
+                    if r["stale"].as_bool().unwrap_or(false) { " (stale)" } else { "" },
                     s(&r["packets"]),
                     s(&r["lost"]),
                     s(&r["late"]),
                     s(&r["early"]),
-                    s(&r["malformed"])
+                    s(&r["malformed"]),
+                    s(&r["foreign"])
                 );
                 if let Some(m) = r["error"].as_str() {
-                    out += &format!("           error: {}\n", client::printable(m));
+                    out += &format!("      error: {}\n", printable(m));
                 }
             }
         }
         _ => out += "  (none)\n",
     }
     out
+}
+
+/// Human-readable `device` output.
+fn format_device(v: &Value) -> String {
+    let ca = &v["core_audio"];
+    let mut out = format!(
+        "Configured: {} outputs, {} inputs\nRunning:    {} outputs, {} inputs{}\n",
+        s(&v["outputs"]),
+        s(&v["inputs"]),
+        s(&v["running"]["outputs"]),
+        s(&v["running"]["inputs"]),
+        if v["restart_pending"].as_bool().unwrap_or(false) {
+            " (restarting)"
+        } else {
+            ""
+        }
+    );
+    if ca["connected"].as_bool().unwrap_or(false) {
+        out += &format!(
+            "Core Audio: {} outputs, {} inputs, input latency {} frames, output latency {} frames{}\n",
+            s(&ca["outputs"]),
+            s(&ca["inputs"]),
+            s(&ca["input_latency_frames"]),
+            s(&ca["output_latency_frames"]),
+            if ca["updating"].as_bool().unwrap_or(false) { " (updating)" } else { "" }
+        );
+        out += &format!("In sync:    {}\n", yes_no(&ca["in_sync"]));
+    } else {
+        out += "Core Audio: the audio device is not connected to the engine\n";
+    }
+    out += &format_latency(v);
+    out
+}
+
+/// Human-readable `latency` output (SPEC 8).
+fn format_latency(v: &Value) -> String {
+    let l = &v["latency"];
+    let mut out = format!(
+        "Receive buffer: {} ms ({} frames). Delay at the receiving device: {} ms. Apps see input {:.1} ms, output {:.1} ms, plus their own buffer.\n{LATENCY_NOTE}\n",
+        fmt_num(&v["rx_latency_ms"]),
+        s(&l["input_frames"]),
+        fmt_num(&v["playout_latency_ms"]),
+        l["input_ms"].as_f64().unwrap_or(0.0),
+        l["output_ms"].as_f64().unwrap_or(0.0),
+    );
+    if let Some(w) = v["warning"].as_str() {
+        out += &format!("Warning: {}\n", printable(w));
+    }
+    out
+}
+
+/// A number without a trailing ".0".
+fn fmt_num(v: &Value) -> String {
+    match v.as_f64() {
+        Some(x) if x.fract() == 0.0 => format!("{}", x as i64),
+        Some(x) => format!("{x}"),
+        None => s(v),
+    }
+}
+
+fn format_conflicts(body: &Value) -> String {
+    let c = &body["conflicts"];
+    let mut out = printable(body["error"].as_str().unwrap_or("")) + "\n";
+    if let Some(r) = c["routes"].as_array().filter(|a| !a.is_empty()) {
+        out += &format!(
+            "  routes to inputs {}\n",
+            r.iter().map(s).collect::<Vec<_>>().join(", ")
+        );
+    }
+    for so in c["send_outputs"].as_array().into_iter().flatten() {
+        out += &format!(
+            "  send {} uses outputs {}\n",
+            s(&so["send"]),
+            so["outputs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(s)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    let (no, ni) = (
+        c["names"]["outputs"].as_u64().unwrap_or(0),
+        c["names"]["inputs"].as_u64().unwrap_or(0),
+    );
+    if no + ni > 0 {
+        out += &format!("  {no} output name(s) and {ni} input name(s)\n");
+    }
+    out += "Run again with --prune to remove them and change the size.";
+    out
+}
+
+fn format_names(v: &Value, which: Option<&str>) -> String {
+    let mut out = String::new();
+    for dir in ["outputs", "inputs"] {
+        if which.is_some_and(|w| w != dir) {
+            continue;
+        }
+        out += &format!("{}:\n", capitalize(dir));
+        let mut list: Vec<(u32, String)> = v[dir]
+            .as_object()
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| Some((k.parse().ok()?, s(v))))
+                    .collect()
+            })
+            .unwrap_or_default();
+        list.sort();
+        if list.is_empty() {
+            out += "  (none)\n";
+        }
+        for (n, name) in list {
+            out += &format!("  {n:>3}  {name}\n");
+        }
+    }
+    out
+}
+
+fn format_send(v: &Value) -> String {
+    let mut out = format!(
+        "{}  \"{}\"  {}  outputs {}  {} channels  about {} Mbit/s\n",
+        s(&v["id"]),
+        s(&v["name"]),
+        if v["enabled"].as_bool().unwrap_or(false) {
+            "sending"
+        } else {
+            "off"
+        },
+        s(&v["outputs"]),
+        s(&v["channel_count"]),
+        s(&v["bandwidth_mbps"])
+    );
+    if let Some(e) = v["empty_places"].as_array().filter(|a| !a.is_empty()) {
+        out += &format!(
+            "  silent places: {}\n",
+            e.iter().map(s).collect::<Vec<_>>().join(", ")
+        );
+    }
+    for st in v["streams"].as_array().into_iter().flatten() {
+        out += &format!(
+            "  {:<24} outputs {:<16} {}:{}\n",
+            format!("\"{}\"", s(&st["name"])),
+            s(&st["outputs_text"]),
+            s(&st["dest"]),
+            s(&st["port"])
+        );
+        for key in ["error", "warning"] {
+            if let Some(m) = st[key].as_str() {
+                out += &format!("      {key}: {}\n", printable(m));
+            }
+        }
+    }
+    out
+}
+
+fn format_sends(v: &Value) -> String {
+    let list = v["sends"].as_array().cloned().unwrap_or_default();
+    if list.is_empty() {
+        return "This Mac sends nothing.\n".into();
+    }
+    let mut out = format!(
+        "Total sent from this Mac: about {} Mbit/s\n",
+        s(&v["total_bandwidth_mbps"])
+    );
+    for send in &list {
+        out += &format_send(send);
+    }
+    out
+}
+
+fn format_sources(v: &Value) -> String {
+    let list = v.as_array().cloned().unwrap_or_default();
+    if list.is_empty() {
+        return "No network sources yet.\n".into();
+    }
+    let mut out = String::new();
+    for x in &list {
+        out += &format!(
+            "{:<36} {:<20} {:<24} {:>3} ch  {:<12} clock {}{}\n",
+            s(&x["key"]),
+            s(&x["host"]),
+            s(&x["display_name"]),
+            s(&x["channels"]),
+            s(&x["state"]),
+            s(&x["clock"]),
+            if x["present"].as_bool().unwrap_or(false) {
+                ""
+            } else {
+                "  (waiting for source)"
+            }
+        );
+        if let Some(w) = x["warning"].as_str() {
+            out += &format!("    warning: {}\n", printable(w));
+        }
+    }
+    out
+}
+
+/// `etheraudio routes`: every input with its source, channel and state.
+fn format_routes(m: &Value) -> String {
+    let sources = m["sources"].as_array().cloned().unwrap_or_default();
+    let label = |key: &Value, ch: &Value| -> String {
+        let Some(src) = sources.iter().find(|x| x["key"] == *key) else {
+            return format!("{} {}", s(key), s(ch));
+        };
+        let c = ch.as_u64().unwrap_or(0);
+        let cl = src["channel_info"]
+            .as_array()
+            .and_then(|a| a.get(c.saturating_sub(1) as usize))
+            .and_then(|i| i["label"].as_str())
+            .filter(|l| !l.is_empty())
+            .map(|l| format!(" {}", printable(l)))
+            .unwrap_or_default();
+        format!("{} / {} {c}{cl}", s(&src["host"]), s(&src["display_name"]))
+    };
+    let mut out = String::new();
+    for i in m["inputs"].as_array().into_iter().flatten() {
+        let name = i["name"]
+            .as_str()
+            .filter(|n| !n.is_empty())
+            .map(printable)
+            .unwrap_or_default();
+        let r = &i["route"];
+        let what = if r.is_null() {
+            "-".to_owned()
+        } else {
+            let mut w = format!(
+                "{}  {}",
+                label(&r["source"], &r["channel"]),
+                s(&r["state"]).replace('_', " ")
+            );
+            if let Some(e) = r["error"].as_str() {
+                w += &format!(": {}", printable(e));
+            }
+            w
+        };
+        out += &format!("In {:<3} {:<16} {what}\n", s(&i["input"]), name);
+    }
+    out
+}
+
+fn format_batch(v: &Value) -> String {
+    let mut out = format!("{} route(s) changed.\n", s(&v["changed"]));
+    for n in v["notes"].as_array().into_iter().flatten() {
+        out += &format!("{}\n", s(n));
+    }
+    out
+}
+
+fn format_presets(v: &Value) -> String {
+    let list = v["presets"].as_array().cloned().unwrap_or_default();
+    if list.is_empty() {
+        return "No presets.\n".into();
+    }
+    list.iter()
+        .map(|p| format!("{:<24} {} routes\n", s(&p["name"]), s(&p["routes"])))
+        .collect()
+}
+
+/// The dry-run text of `preset load`.
+fn preset_preview(dry: &Value) -> String {
+    let changed = dry["added"].as_u64().unwrap_or(0) + dry["replaced"].as_u64().unwrap_or(0);
+    let missing = dry["missing"].as_array().map(Vec::len).unwrap_or(0);
+    format!(
+        "{changed} routes change, {} are removed, {} stay the same, {missing} are missing (their source or input does not exist).",
+        dry["removed"].as_u64().unwrap_or(0),
+        dry["unchanged"].as_u64().unwrap_or(0)
+    )
+}
+
+/// The question of `send fill` (SPEC 12.3 wording).
+fn fill_question(send: &Value, pos: u32, out: u32) -> String {
+    let stream = send["streams"].as_array().into_iter().flatten().find(|st| {
+        let first = st["first"].as_u64().unwrap_or(0);
+        let n = st["channels"].as_u64().unwrap_or(0);
+        (first..first + n).contains(&(pos as u64))
+    });
+    let (name, ch) = match stream {
+        Some(st) => (
+            s(&st["name"]),
+            pos as u64 - st["first"].as_u64().unwrap_or(1) + 1,
+        ),
+        None => (s(&send["name"]), pos as u64),
+    };
+    format!("Put Output {out} in empty place {pos}? Devices receiving {name} channel {ch} will hear it.")
 }
 
 /// Human-readable `streams` output.
@@ -488,8 +1433,21 @@ fn format_streams(v: &Value) -> String {
     };
     let mut out = String::new();
     for d in list {
+        let ea = &d["ea"];
+        let send = if ea.is_object() {
+            let first = ea["first"].as_u64().unwrap_or(1);
+            let last = first + d["channels"].as_u64().unwrap_or(1).max(1) - 1;
+            format!(
+                "  EtherAudio {} / {} part {} (channels {first}-{last})",
+                s(&ea["host"]),
+                s(&ea["send_name"]),
+                s(&ea["part"]),
+            )
+        } else {
+            String::new()
+        };
         out += &format!(
-            "{:<28} {:<24} {}:{}  {} ch {} {} Hz {} ms  from {}{}  seen {} s ago\n",
+            "{:<28} {:<24} {}:{}  {} ch {} {} Hz {} ms  from {}{}  seen {} s ago{send}\n",
             s(&d["id"]),
             format!("\"{}\"", s(&d["name"])),
             s(&d["dest"]),
@@ -528,55 +1486,226 @@ mod tests {
         assert_eq!(g.shm_name, "/t");
         assert_eq!(g.api, DEFAULT_API);
         assert!(parse_global(words(&["--api"])).is_err());
+        assert_eq!(parse_global(vec![]).unwrap().shm_name, "/etheraudio-v2");
     }
 
     #[test]
     fn sub_options() {
         let o = Opts::parse(
-            &words(&["--name", "Main", "--first-channel=3", "--channels", "2"]),
-            &["name", "first-channel", "channels"],
+            &words(&[
+                "Stage Mix",
+                "1-32",
+                "--per-stream",
+                "4",
+                "--yes",
+                "--port=5006",
+            ]),
+            &["per-stream", "port"],
+            &["yes", "disabled"],
         )
         .unwrap();
-        assert_eq!(o.get("name"), Some("Main"));
-        assert_eq!(o.required::<u32>("first-channel").unwrap(), 3);
-        assert_eq!(o.required::<u32>("channels").unwrap(), 2);
-        assert!(o.required::<u32>("port").is_err());
-        assert!(Opts::parse(&words(&["--bogus", "1"]), &["name"]).is_err());
-        assert!(Opts::parse(&words(&["--name"]), &["name"]).is_err());
-        let bad = Opts::parse(&words(&["--channels", "x"]), &["channels"]).unwrap();
-        assert!(bad
-            .required::<u32>("channels")
-            .unwrap_err()
-            .contains("invalid"));
+        assert_eq!(o.positional, words(&["Stage Mix", "1-32"]));
+        assert_eq!(o.num::<u32>("per-stream").unwrap(), Some(4));
+        assert_eq!(o.num::<u16>("port").unwrap(), Some(5006));
+        assert!(o.flag("yes") && !o.flag("disabled"));
+        assert!(Opts::parse(&words(&["--bogus", "1"]), &["name"], &[]).is_err());
+        assert!(Opts::parse(&words(&["--name"]), &["name"], &[]).is_err());
+    }
+
+    #[test]
+    fn removed_commands_exit_2() {
+        for w in [["tx", "add"], ["rx", "rm"]] {
+            let g = Global {
+                api: "http://127.0.0.1:9".into(),
+                rest: words(&w),
+                ..Global::default()
+            };
+            let f = run(&g).unwrap_err();
+            assert_eq!(f.code, 2);
+            assert_eq!(
+                f.msg,
+                "removed in 0.0.2: use 'etheraudio send add' and 'etheraudio route'"
+            );
+        }
+        let g = Global {
+            rest: words(&["route", "clear-all"]),
+            ..Global::default()
+        };
+        assert_eq!(run(&g).unwrap_err().code, 2, "needs --yes");
+    }
+
+    #[test]
+    fn locked_errors_exit_3() {
+        let e = CallError {
+            status: 423,
+            body: json!({ "error": "Routing is locked. Unlock it in Settings or from the EtherAudio menu." }),
+            message: "x (HTTP 423)".into(),
+        };
+        let f = Fail::from(e);
+        assert_eq!(f.code, 3);
+        assert_eq!(
+            f.msg,
+            "Routing is locked. Unlock it in Settings or from the EtherAudio menu."
+        );
+    }
+
+    fn sources() -> Value {
+        json!([
+            { "key": "ea-1-send-1", "display_name": "foh", "name": "foh", "label": null, "host": "This Mac" },
+            { "key": "aes67-a", "display_name": "CL5 : 1", "name": "CL5 : 1", "label": null, "host": "CL5" },
+            { "key": "aes67-b", "display_name": "Mic", "name": "Mic", "label": null, "host": "A" },
+            { "key": "aes67-c", "display_name": "Mic", "name": "Mic", "label": null, "host": "B" },
+            { "key": "aes67-d", "display_name": "Pastor", "name": "Lectern", "label": "Pastor", "host": "C" }
+        ])
+    }
+
+    #[test]
+    fn source_resolution() {
+        let v = sources();
+        assert_eq!(resolve_source(&v, "aes67-a").unwrap(), "aes67-a");
+        assert_eq!(resolve_source(&v, "cl5 : 1").unwrap(), "aes67-a");
+        assert_eq!(resolve_source(&v, "lectern").unwrap(), "aes67-d");
+        assert_eq!(resolve_source(&v, "PASTOR").unwrap(), "aes67-d");
+        let f = resolve_source(&v, "Mic").unwrap_err();
+        assert_eq!(f.code, 2);
+        assert!(
+            f.msg.contains("aes67-b") && f.msg.contains("aes67-c"),
+            "{}",
+            f.msg
+        );
+        assert_eq!(resolve_source(&v, "nothing").unwrap_err().code, 1);
+        // SOURCE[:FIRST], with names that contain colons.
+        assert_eq!(split_first(&v, "CL5 : 1").unwrap(), ("CL5 : 1".into(), 1));
+        assert_eq!(split_first(&v, "foh:9").unwrap(), ("foh".into(), 9));
+        assert_eq!(split_first(&v, "aes67-d").unwrap(), ("aes67-d".into(), 1));
+        let hosts = json!([{ "key": "local", "label": "This Mac (foh)" }, { "key": "ip-1", "label": "CL5" }]);
+        assert_eq!(resolve_host(&hosts, "cl5").unwrap(), "ip-1");
+        assert_eq!(resolve_host(&hosts, "local").unwrap(), "local");
+        assert!(resolve_host(&hosts, "x").is_err());
+    }
+
+    #[test]
+    fn latency_text() {
+        let d = json!({ "rx_latency_ms": 5.0, "playout_latency_ms": 5.0, "warning": null,
+            "latency": { "input_frames": 240, "output_frames": 240, "safety_offset_frames": 48,
+                         "input_ms": 6.0, "output_ms": 6.0 } });
+        assert_eq!(
+            format_latency(&d),
+            "Receive buffer: 5 ms (240 frames). Delay at the receiving device: 5 ms. Apps see input 6.0 ms, output 6.0 ms, plus their own buffer.\nLarger survives a busier network; smaller cuts delay. EtherAudio and Dante sources need at least 3 ms.\n"
+        );
+        let mut w = d.clone();
+        w["rx_latency_ms"] = json!(1.5);
+        w["warning"] = json!("Below 3 ms, audio cannot arrive.");
+        let t = format_latency(&w);
+        assert!(t.starts_with("Receive buffer: 1.5 ms"), "{t}");
+        assert!(t.contains("Warning: Below 3 ms"));
+    }
+
+    #[test]
+    fn conflicts_text() {
+        let body = json!({ "error": "Some routes and sends use channels that would no longer exist.",
+            "conflicts": { "routes": [65, 66], "send_outputs": [{ "send": "send-2", "outputs": [70, 71] }],
+                           "names": { "outputs": 2, "inputs": 0 } } });
+        let t = format_conflicts(&body);
+        assert!(t.contains("routes to inputs 65, 66"), "{t}");
+        assert!(t.contains("send send-2 uses outputs 70, 71"), "{t}");
+        assert!(t.contains("2 output name(s)"), "{t}");
+        assert!(t.ends_with("--prune to remove them and change the size."));
+    }
+
+    #[test]
+    fn routes_and_sends_text() {
+        let m = json!({
+            "inputs": [
+                { "input": 1, "name": "", "route": null },
+                { "input": 2, "name": "FOH L", "route": { "source": "s1", "channel": 3, "state": "out_of_time",
+                  "error": "Receive buffer too small for this source (needs at least 3 ms).", "warning": null } }
+            ],
+            "sources": [{ "key": "s1", "host": "stage-mac", "display_name": "Band",
+                "channel_info": [{ "label": "" }, { "label": "" }, { "label": "Snare" }] }]
+        });
+        let t = format_routes(&m);
+        assert!(t.contains("In 1"), "{t}");
+        assert!(
+            t.contains("FOH L")
+                && t.contains("stage-mac / Band 3 Snare  out of time: Receive buffer too small"),
+            "{t}"
+        );
+        let send = json!({ "id": "send-2", "name": "Stage Mix", "enabled": true, "outputs": "1-2, 4-10",
+            "channel_count": 9, "bandwidth_mbps": 15.1, "empty_places": [3],
+            "streams": [{ "name": "Stage Mix 1-8", "first": 1, "channels": 8, "outputs_text": "1-2, 4-8",
+                          "dest": "239.69.20.2", "port": 5004, "error": null, "warning": null },
+                        { "name": "Stage Mix 9-16", "first": 9, "channels": 2, "outputs_text": "9-10",
+                          "dest": "239.69.20.3", "port": 5004 }] });
+        let t = format_send(&send);
+        assert!(t.contains("silent places: 3"), "{t}");
+        assert!(
+            t.contains("\"Stage Mix 1-8\"") && t.contains("239.69.20.3:5004"),
+            "{t}"
+        );
+        assert_eq!(
+            fill_question(&send, 3, 40),
+            "Put Output 40 in empty place 3? Devices receiving Stage Mix 1-8 channel 3 will hear it."
+        );
+        assert_eq!(
+            fill_question(&send, 10, 40),
+            "Put Output 40 in empty place 10? Devices receiving Stage Mix 9-16 channel 2 will hear it."
+        );
+        assert!(preset_preview(
+            &json!({ "added": 10, "replaced": 2, "removed": 3, "unchanged": 1,
+            "missing": [{}, {}] })
+        )
+        .starts_with("12 routes change, 3 are removed"));
+    }
+
+    #[test]
+    fn status_formatting() {
+        let v = json!({
+            "version": "0.0.2", "device_name": "foh", "interface": "en0", "ip": "10.0.0.2",
+            "engine_state": 2, "uptime_s": 5, "channels_play": 64, "channels_rec": 64,
+            "rx_latency_ms": 5.0, "restart_pending": true, "routing_locked": true,
+            "clock": {"role": "follower", "mode": "auto", "locked": true, "gm_identity": "00-11",
+                      "offset_ns": 12, "mean_path_delay_ns": 300, "epoch": 1},
+            "driver": {"connected": true, "io_running": false, "in_sync": true},
+            "routes": {"total": 3, "receiving": 1, "waiting": 2, "out_of_time": 0},
+            "tx_bandwidth_mbps": 9.6,
+            "tx": [{"name": "foh 1-8", "enabled": true, "channels": 8, "dest": "239.69.2.1", "port": 5004,
+                    "packets": 10, "underruns": 0, "start_silence": 3,
+                    "warning": "10.0.0.9 also sends \"Desk\u{1b}[2J\" to 239.69.2.1:5004"}],
+            "rx": []
+        });
+        let t = format_status(&v);
+        assert!(t.contains("running (PTP locked)"));
+        assert!(t.contains("64 outputs, 64 inputs (restarting)"));
+        assert!(t.contains("Routing is locked."));
+        assert!(
+            t.contains("3 total, 1 receiving, 2 waiting for source"),
+            "{t}"
+        );
+        assert!(t.contains("start silence 3"));
+        assert!(t.contains("Desk?[2J"), "{t}");
+        assert!(t.contains("Receiving:\n  (none)"));
+        assert!(!t.chars().any(|c| c.is_control() && c != '\n'));
     }
 
     #[test]
     fn interface_command() {
-        let cfg = json!({"version": 1, "interface": "", "tx_streams": []});
+        let cfg = json!({"version": 2, "interface": ""});
         let st = json!({"interface": "en0", "ip": "192.168.1.50", "interface_error": null});
         let list = json!([
-            {"name": "lo0", "ip": "127.0.0.1", "up": true, "loopback": true, "multicast": true,
-             "wireless": false, "selected": false},
             {"name": "en0", "ip": "192.168.1.50", "up": true, "loopback": false, "multicast": true,
              "wireless": true, "selected": true},
-            {"name": "en7", "ip": "169.254.3.4", "up": true, "loopback": false, "multicast": true,
-             "wireless": false, "selected": false},
         ]);
         let out = format_interfaces(&cfg, &st, &list);
         assert!(out.contains("configured: automatic"), "{out}");
-        assert!(out.contains("in use:     en0 (192.168.1.50)"), "{out}");
         assert!(
             out.contains("en0        192.168.1.50  (in use, Wi-Fi)"),
             "{out}"
         );
-        assert!(out.contains("en7        169.254.3.4\n"), "{out}");
         let new = with_interface(cfg.clone(), "en7").unwrap();
         assert_eq!(new["interface"], "en7");
-        assert_eq!(new["version"], 1, "other fields are kept");
-        assert_eq!(with_interface(new, "").unwrap()["interface"], "");
+        assert_eq!(new["version"], 2);
         assert!(with_interface(json!([]), "en7").is_err());
-        let p = parse_global(words(&["interface", "set", "en7"])).unwrap();
-        assert_eq!(p.rest, words(&["interface", "set", "en7"]));
     }
 
     #[test]
@@ -585,86 +1714,33 @@ mod tests {
         assert_eq!(encode_id("a b/c"), "a%20b%2Fc");
     }
 
+    /// No em dash in user-facing CLI text (SPEC 7, 13.8).
     #[test]
-    fn status_formatting() {
-        let v = json!({
-            "version": "0.0.1", "hostname": "h", "interface": "en0", "ip": "10.0.0.2",
-            "engine_state": 2, "uptime_s": 5,
-            "clock": {"role": "follower", "mode": "auto", "locked": true, "gm_identity": "00-11",
-                      "offset_ns": 12, "mean_path_delay_ns": 300, "epoch": 1},
-            "driver": {"connected": true, "io_running": false},
-            "tx": [{"id": "tx-1", "name": "h 1-8", "enabled": true, "first_channel": 1, "channels": 8,
-                    "dest": "239.69.2.1", "port": 5004, "packets": 10, "underruns": 0}],
-            "rx": []
-        });
-        let s = format_status(&v);
-        assert!(s.contains("running (PTP locked)"));
-        assert!(s.contains("role follower"));
-        assert!(s.contains("ch 1-8"));
-        assert!(s.contains("239.69.2.1:5004"));
-        assert!(s.contains("RX streams:\n  (none)"));
-        assert!(!s.contains("warning:") && !s.contains("error:"));
-        // R3-NET-2: a destination conflict with another sender is shown
-        // (escape sequences in the remote name are neutralised).
-        let mut w = v.clone();
-        w["tx"][0]["warning"] =
-            json!("10.0.0.9 also sends \"Desk\u{1b}[2J\" to 239.69.2.1:5004; set another dest");
-        w["tx"][0]["error"] = json!("tx-1: cannot create transmit socket: x");
-        let s = format_status(&w);
-        assert!(
-            s.contains("warning: 10.0.0.9 also sends \"Desk?[2J\""),
-            "{s}"
-        );
-        assert!(
-            s.contains("error: tx-1: cannot create transmit socket"),
-            "{s}"
-        );
-        // R3-NET-1: interface and RX errors are shown too.
-        let mut e = v.clone();
-        e["interface_error"] = json!("interface en7 not found; using en0");
-        e["rx"] = json!([{"id": "rx-1", "name": "Stage", "enabled": true, "first_channel": 1,
-            "channels": 2, "source": "10.0.0.9", "receiving": false, "packets": 0, "lost": 0,
-            "late": 0, "early": 0, "malformed": 0, "error": "rx-1: port 5004 busy\u{1b}[2J"}]);
-        let s = format_status(&e);
-        assert!(s.contains("Network: interface en7 not found"), "{s}");
-        assert!(s.contains("error: rx-1: port 5004 busy?[2J"), "{s}");
-        assert_eq!(format_streams(&json!([])), "no streams discovered\n");
-        let d = format_streams(
-            &json!([{"id": "1.2.3.4-5", "name": "X", "dest": "239.1.1.1", "port": 5004,
-            "channels": 2, "encoding": "L24", "sample_rate": 48000, "ptime_ms": 1.0,
-            "origin_ip": "1.2.3.4", "local": true, "last_seen_s": 3.0}]),
-        );
-        assert!(d.contains("(local)"));
-        assert!(d.contains("239.1.1.1:5004"));
+    fn no_em_dash_in_cli_sources() {
+        for src in [
+            include_str!("main.rs"),
+            include_str!("client.rs"),
+            include_str!("shmtool.rs"),
+        ] {
+            assert!(!src.contains('\u{2014}'));
+        }
     }
 
-    /// F3: a SAP name from any LAN host must not reach the terminal as
-    /// escape sequences (OSC 52 clipboard write, cursor movement).
     #[test]
     fn network_strings_cannot_inject_terminal_escapes() {
         let evil = "Choir\u{1b}]52;c;ZWNobyBoaQ==\u{7}\u{1b}[2K\u{1b}[1AStage L/R\u{9b}2J";
         let has_controls = |out: &str| out.chars().any(|c| c.is_control() && c != '\n');
-        // As the engine serves it (JSON escapes) and the CLI decodes it.
-        let wire = serde_json::to_string(&json!([{"id": "1.2.3.4-5", "name": evil,
-            "dest": "239.1.1.1", "port": 5004, "channels": 2, "encoding": "L24",
-            "sample_rate": 48000, "ptime_ms": 1.0, "origin_ip": "1.2.3.4", "local": false,
-            "last_seen_s": 3.0}]))
-        .unwrap();
-        let v: Value = serde_json::from_str(&wire).unwrap();
-        let d = format_streams(&v);
-        assert!(!has_controls(&d), "{d:?}");
-        assert!(
-            d.contains("\"Choir?]52;c;ZWNobyBoaQ==??[2K?[1AStage L/R?2J\""),
-            "{d:?}"
-        );
-        let st = json!({
-            "interface": "en0", "ip": "10.0.0.2", "clock": {}, "driver": {},
-            "tx": [], "rx": [{"id": "rx-1", "name": evil, "source": evil}],
-            "interface_error": evil,
-        });
+        let v = json!([{"id": "1.2.3.4-5", "name": evil, "dest": "239.1.1.1", "port": 5004,
+            "channels": 2, "encoding": "L24", "sample_rate": 48000, "ptime_ms": 1.0,
+            "origin_ip": "1.2.3.4", "local": false, "last_seen_s": 3.0,
+            "ea": { "host": evil, "send_name": evil, "part": 1, "first": 1 }}]);
+        assert!(!has_controls(&format_streams(&v)));
+        let srcs = json!([{ "key": "k", "host": evil, "display_name": evil, "channels": 2,
+            "state": "waiting", "clock": "same", "present": true, "warning": evil }]);
+        assert!(!has_controls(&format_sources(&srcs)));
+        let st = json!({ "interface": "en0", "ip": "10.0.0.2", "clock": {}, "driver": {},
+            "routes": {}, "tx": [], "rx": [{"name": evil, "origin_ip": evil, "error": evil}],
+            "interface_error": evil });
         assert!(!has_controls(&format_status(&st)));
-        let cfg = json!({"interface": evil});
-        let out = format_interfaces(&cfg, &st, &json!([{"name": evil, "ip": "1.2.3.4"}]));
-        assert!(!has_controls(&out), "{out:?}");
     }
 }

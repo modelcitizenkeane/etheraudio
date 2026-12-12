@@ -163,7 +163,10 @@ pub fn v1_to_v2(v1: &Value, hostname: &str) -> Result<(Config, Vec<String>), Con
             name = format!("{base} {k}");
             k += 1;
         }
-        if let Some(n) = t.id.strip_prefix("send-").and_then(|n| n.parse::<u64>().ok()) {
+        if let Some(n) =
+            t.id.strip_prefix("send-")
+                .and_then(|n| n.parse::<u64>().ok())
+        {
             max_seq = max_seq.max(n);
         }
         cfg.sends.push(SendConfig {
@@ -408,14 +411,25 @@ mod tests {
         let (c, _) = v1_to_v2(&v, "foh-mac").unwrap();
         assert!(c.sources.is_empty());
         let key = c.local_key("tx-1");
-        let r: Vec<_> = c.routes.iter().map(|r| (r.input, r.source.as_str(), r.channel)).collect();
+        let r: Vec<_> = c
+            .routes
+            .iter()
+            .map(|r| (r.input, r.source.as_str(), r.channel))
+            .collect();
         let want: Vec<_> = (0..8).map(|i| (9 + i, key.as_str(), 1 + i)).collect();
         assert_eq!(r, want);
     }
 
     #[test]
     fn remote_streams_become_manual_sources() {
-        let other = tx_sdp("tx-1", [192, 168, 1, 31], [239, 69, 31, 1], 5004, 8, "Band 1-8");
+        let other = tx_sdp(
+            "tx-1",
+            [192, 168, 1, 31],
+            [239, 69, 31, 1],
+            5004,
+            8,
+            "Band 1-8",
+        );
         let mut v = default_v1();
         v["rx_streams"] = json!([
             {"id": "rx-1", "name": "Band 1-8", "first_channel": 1, "sdp": other},
@@ -430,14 +444,19 @@ mod tests {
         assert!(band.key.starts_with("aes67-"));
         assert!(band.manual);
         assert_eq!(band.label, None, "same as the SDP name");
-        assert_eq!(band.session.as_deref(), Some(&*format!("- {}", session_id_for("tx-1"))));
+        assert_eq!(
+            band.session.as_deref(),
+            Some(&*format!("- {}", session_id_for("tx-1")))
+        );
         assert_eq!(c.sources[1].name, "Pulpit");
         assert_eq!(c.sources[1].label.as_deref(), Some("off"));
         // rx-2 covers inputs 5..12 and wins 5..8.
         assert_eq!(c.routes.len(), 12);
         let r5 = c.routes.iter().find(|r| r.input == 5).unwrap();
         assert_eq!(r5.channel, 1);
-        assert!(notes.iter().any(|n| n.contains("input 5 was used by two receive streams")));
+        assert!(notes
+            .iter()
+            .any(|n| n.contains("input 5 was used by two receive streams")));
         assert!(notes.iter().any(|n| n.contains("dropped")));
         assert!(!c.routes.iter().any(|r| r.input >= 30));
     }
@@ -454,7 +473,9 @@ mod tests {
             panic!("{outcome:?}")
         };
         assert_eq!(backup, dir.join("config.json.v1-backup"));
-        assert!(std::fs::read_to_string(&backup).unwrap().contains("tx_streams"));
+        assert!(std::fs::read_to_string(&backup)
+            .unwrap()
+            .contains("tx_streams"));
         let (c2, outcome) = config::load_or_create(&path, "foh-mac").unwrap();
         assert!(matches!(outcome, config::LoadOutcome::Loaded { .. }));
         assert_eq!(c, c2, "loading the migrated file again changes nothing");

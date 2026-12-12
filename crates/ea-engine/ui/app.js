@@ -2,138 +2,130 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Routing UI for the engine's JSON API (SPEC 7). DOM via textContent only
-// (SAP names and OS errors are untrusted); tables reconciled by id (polls
-// never steal focus); polling pauses while hidden.
+// EtherAudio routing page (SPEC 12): shell, API client, header, Send,
+// Presets, Settings and Status tabs. The Receive matrix is in matrix.js,
+// which uses the helpers exported on window.EA. All text from the engine is
+// inserted with textContent (SAP names are untrusted). Lists are shown in
+// the order the API returns them.
 
 (function () {
 'use strict';
 
+const EA = (window.EA = {});
 const API = '/api/v1/';
-const MAX_CH = 64;
-const POLL_STATUS_MS = 1000;
-const POLL_DISC_MS = 2000;
-const POLL_METERS_MS = 250;
-const REQ_TIMEOUT_MS = 4000;
-const METER_FLOOR_DB = -60; // bottom of the bar scale
-const PALETTE = 8; // number of stream colours defined in style.css
-
+const REQ_TIMEOUT_MS = 5000;
 const $ = (id) => document.getElementById(id);
+EA.$ = $;
 
-/** Mutable UI state. `status` and `discovered` mirror the last good poll. */
-const state = {
-  status: null,
-  config: null,
-  discovered: [],
-  online: null,
-  play: [], // per-channel cell records, see buildGrid()
-  rec: [],
-  coverKey: { play: '', rec: '' },
-  coverage: { play: [], rec: [] }, // per-channel [{id,name,color}]
-  rxTarget: null, // discovered stream in the receive dialog
-};
+// ------------------------------------------------------------ helpers
 
-// == helpers
-
-/** Create an element. `props` are assigned as properties, except
- *  `class`, `text`, `attrs` and `on*` handlers. */
-function el(tag, props, children) {
+/** Create an element: props `class`, `text`, `attrs`, `on<event>`, else a property. */
+function el(tag, props, kids) {
   const n = document.createElement(tag);
   if (props) {
     for (const k in props) {
       const v = props[k];
-      if (v == null) continue;
+      if (v == null || v === false) continue;
       if (k === 'class') n.className = v;
       else if (k === 'text') n.textContent = v;
-      else if (k === 'attrs') for (const a in v) n.setAttribute(a, v[a]);
-      else if (k.startsWith('on')) n.addEventListener(k.slice(2), v);
+      else if (k === 'attrs') { for (const a in v) if (v[a] != null) n.setAttribute(a, v[a]); }
+      else if (k.slice(0, 2) === 'on') n.addEventListener(k.slice(2), v);
       else n[k] = v;
     }
   }
-  if (children) for (const c of children) if (c) n.append(c);
+  if (kids) for (const c of kids) if (c != null && c !== false) n.append(c);
   return n;
 }
-
-function setText(n, s) {
-  s = String(s);
-  if (n.textContent !== s) n.textContent = s;
-}
-
-function setAttr(n, a, v) {
-  if (n.getAttribute(a) !== v) n.setAttribute(a, v);
-}
-
-function svgIcon(path) {
-  const ns = 'http://www.w3.org/2000/svg';
-  const s = document.createElementNS(ns, 'svg');
-  s.setAttribute('viewBox', '0 0 16 16');
+const SVGNS = 'http://www.w3.org/2000/svg';
+/** An icon from the sprite in index.html. */
+function icon(name, cls) {
+  const s = document.createElementNS(SVGNS, 'svg');
   s.setAttribute('aria-hidden', 'true');
   s.setAttribute('focusable', 'false');
-  const p = document.createElementNS(ns, 'path');
-  p.setAttribute('d', path);
-  s.append(p);
+  if (cls) s.setAttribute('class', cls);
+  const u = document.createElementNS(SVGNS, 'use');
+  u.setAttribute('href', '#i-' + name);
+  s.append(u);
   return s;
 }
-const ICON_TRASH = 'M6 2h4M3 4h10M4.5 4l.6 9h5.8l.6-9M6.8 6.5v4.5M9.2 6.5v4.5';
-
-function fmtInt(n) {
-  if (typeof n !== 'number' || !isFinite(n)) return '—';
-  if (n >= 1e9) return (n / 1e9).toFixed(2) + ' G';
-  if (n >= 1e7) return (n / 1e6).toFixed(1) + ' M';
-  return Math.round(n).toLocaleString('en-US');
+function setText(n, s) { s = s == null ? '' : String(s); if (n.textContent !== s) n.textContent = s; }
+function setAttr(n, a, v) {
+  if (v == null || v === false) { if (n.hasAttribute(a)) n.removeAttribute(a); }
+  else if (n.getAttribute(a) !== String(v)) n.setAttribute(a, v);
 }
-
-/** Signed time offset in ns, scaled to a readable unit. */
-function fmtNs(ns) {
-  if (typeof ns !== 'number' || !isFinite(ns)) return '—';
-  const a = Math.abs(ns);
-  const sign = ns < 0 ? '−' : '+';
-  if (a < 1000) return sign + Math.round(a) + ' ns';
-  if (a < 1e6) return sign + (a / 1e3).toFixed(1) + ' µs';
-  return sign + (a / 1e6).toFixed(2) + ' ms';
+function show(n, on) { if (n.hidden === !!on) n.hidden = !on; }
+const num = (v, d) => (typeof v === 'number' && isFinite(v) ? v : d);
+function plural(n, one, many) { return n + ' ' + (n === 1 ? one : (many || one + 's')); }
+function fmtMs(x) { return String(Math.round(num(x, 0) * 100) / 100); }
+function fmtInt(n) { return typeof n === 'number' && isFinite(n) ? Math.round(n).toLocaleString('en-US') : '-'; }
+function fmtAgo(unixMs) {
+  if (typeof unixMs !== 'number' || !unixMs) return '';
+  const s = Math.max(0, (Date.now() - unixMs) / 1000);
+  if (s < 60) return 'just now';
+  if (s < 3600) return Math.round(s / 60) + ' min ago';
+  if (s < 86400 * 2) return Math.round(s / 3600) + ' h ago';
+  return Math.round(s / 86400) + ' days ago';
 }
-
-function fmtAgo(s) {
-  if (typeof s !== 'number' || !isFinite(s)) return '—';
-  if (s < 2) return 'now';
-  if (s < 120) return Math.round(s) + ' s';
-  return Math.round(s / 60) + ' min';
+function fmtDate(unixMs) {
+  if (!unixMs) return '-';
+  try { return new Date(unixMs).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }); }
+  catch (_) { return new Date(unixMs).toISOString(); }
 }
-
 function fmtDuration(s) {
-  if (typeof s !== 'number' || !isFinite(s)) return '';
-  s = Math.floor(s);
+  s = Math.floor(num(s, 0));
   const d = Math.floor(s / 86400), h = Math.floor(s / 3600) % 24, m = Math.floor(s / 60) % 60;
-  if (d) return d + 'd ' + h + 'h';
-  if (h) return h + 'h ' + m + 'm';
-  return m + 'm ' + (s % 60) + 's';
+  if (d) return d + ' d ' + h + ' h';
+  if (h) return h + ' h ' + m + ' min';
+  return m + ' min ' + (s % 60) + ' s';
 }
-
-function fmtPtime(ms) {
-  if (typeof ms !== 'number' || !isFinite(ms)) return '—';
-  if (ms < 1) return Math.round(ms * 1000) + ' µs';
-  return (Math.round(ms * 100) / 100) + ' ms';
+/** Ascending runs of numbers as "1-8, 10, 12-16". */
+function runs(list) {
+  const a = list.filter((x) => typeof x === 'number');
+  const out = [];
+  for (let i = 0; i < a.length;) {
+    let j = i;
+    while (j + 1 < a.length && a[j + 1] === a[j] + 1) j++;
+    out.push(j > i ? a[i] + '-' + a[j] : String(a[i]));
+    i = j + 1;
+  }
+  return out.join(', ');
 }
-
-function fmtRange(first, count, prefix) {
-  if (!count) return '—';
-  const last = first + count - 1;
-  return (prefix || '') + (count === 1 ? String(first) : first + '–' + last);
+/** SPEC 7.3 channel list text: "1-32, 40". Returns {list} or {error}. */
+function parseChannels(text, count) {
+  const out = [];
+  const seen = new Set();
+  const items = String(text).split(',');
+  for (const raw of items) {
+    const item = raw.replace(/\s+/g, '');
+    if (!item) { if (items.length === 1) return { list: [] }; continue; }
+    const m = /^(\d+)(?:-(\d+))?$/.exec(item);
+    if (!m) return { error: "'" + raw.trim() + "' is not a channel number or range" };
+    const a = +m[1], b = m[2] == null ? a : +m[2];
+    if (b < a) return { error: "'" + raw.trim() + "' is not a channel number or range" };
+    for (const n of [a, b]) if (n < 1 || n > count) return { error: 'channel ' + n + ' is outside 1..' + count };
+    for (let n = a; n <= b; n++) {
+      if (seen.has(n)) continue;
+      seen.add(n); out.push(n);
+      if (out.length > 256) return { error: 'at most 256 channels' };
+    }
+  }
+  return { list: out };
 }
+/** Bandwidth of one stream of n channels in Mbit/s (SPEC 7.3). */
+const streamMbps = (n) => ((54 + 144 * n) * 8000) / 1e6;
+const r1 = (x) => Math.round(x * 10) / 10;
+function inText(t) { const a = document.activeElement; return !!a && (a.tagName === 'INPUT' || a.tagName === 'TEXTAREA' || a.tagName === 'SELECT' || a.isContentEditable) && (!t || a === t); }
 
-function fmtDest(dest, port) {
-  if (!dest) return port ? 'auto:' + port : 'auto';
-  return port ? dest + ':' + port : dest;
+Object.assign(EA, { el, icon, setText, setAttr, show, plural, fmtMs, fmtAgo, runs, parseChannels, streamMbps, r1, inText });
+
+// ------------------------------------------------------------ API
+
+class ApiError extends Error {
+  constructor(msg, status, data) { super(msg); this.status = status; this.data = data; }
 }
+EA.ApiError = ApiError;
 
-const IPV4 = /^(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
-
-// == API
-
-class ApiError extends Error {}
-
-/** JSON request: parsed JSON (null for 204), or rejects with ApiError
- *  carrying the engine's `error`. */
+/** JSON request. Resolves with the parsed body (null for 204); rejects with ApiError. */
 async function api(method, path, body) {
   const ctl = new AbortController();
   const timer = setTimeout(() => ctl.abort(), REQ_TIMEOUT_MS);
@@ -146,759 +138,1257 @@ async function api(method, path, body) {
   try {
     res = await fetch(API + path, opts);
   } catch (e) {
-    throw new ApiError(e && e.name === 'AbortError' ? 'Engine did not answer in time.' : 'Engine not reachable.');
+    throw new ApiError(e && e.name === 'AbortError' ? 'EtherAudio did not answer in time.' : 'EtherAudio is not reachable.', 0, null);
   } finally {
     clearTimeout(timer);
   }
-  if (res.status === 204) return null;
   let data = null;
-  const text = await res.text();
-  if (text) {
-    try { data = JSON.parse(text); } catch (_) { data = null; }
+  if (res.status !== 204) {
+    const text = await res.text();
+    if (text) { try { data = JSON.parse(text); } catch (_) { data = null; } }
   }
   if (!res.ok) {
-    const msg = data && typeof data.error === 'string' ? data.error : 'HTTP ' + res.status + ' ' + res.statusText;
-    throw new ApiError(msg);
+    const msg = data && typeof data.error === 'string' ? data.error : 'The request failed (HTTP ' + res.status + ').';
+    throw new ApiError(msg, res.status, data);
   }
   return data;
 }
+EA.api = api;
 
-// == inline messages
+const S = (EA.state = {
+  status: null, matrix: null, device: null, sends: null, presets: null, config: null,
+  names: null, interfaces: null, online: null, rev: null, locked: false, tab: 'receive',
+  restartWant: null, restartSince: 0, syncBadSince: 0,
+});
 
-/** Show a dismissable, non-blocking message inside a section. */
-function notify(where, msg, kind) {
-  const box = $('msg-' + where);
-  if (!box) return;
-  for (const m of box.children) {
-    if (m.dataset.msg === msg) { m.remove(); break; } // de-duplicate, move to end
+/** A routing mutation (SPEC 12.1): sends `if_revision` when `rev` is set,
+ *  handles 409 revision mismatch and 423 lock. Rethrows every error. */
+async function mutate(method, path, body, opt) {
+  opt = opt || {};
+  const b = Object.assign({}, body || {});
+  if (opt.rev !== false && S.rev && b.if_revision === undefined) b.if_revision = S.rev;
+  try {
+    const r = await api(method, path, method === 'DELETE' && !body && !b.if_revision ? undefined : b);
+    if (r && typeof r.config_revision === 'string') S.rev = r.config_revision;
+    return r;
+  } catch (e) {
+    if (e.status === 409 && e.data && e.data.config_revision && !e.data.confirm && !e.data.conflicts) {
+      S.rev = e.data.config_revision;
+      if (!opt.quiet) toast(e.message);
+      e.handled = true;
+      refreshMatrix();
+    } else if (e.status === 423) {
+      toast(e.message, 'bad');
+      e.handled = true;
+      pollStatus.now();
+    }
+    throw e;
   }
-  const item = el('div', { class: 'msg ' + (kind || 'error'), attrs: { 'data-msg': msg } }, [
-    el('span', { text: msg }),
-    el('button', {
-      class: 'x', type: 'button', text: '×', attrs: { 'aria-label': 'Dismiss message' },
-      onclick: () => item.remove(),
-    }),
-  ]);
-  if (kind === 'ok') for (const m of [...box.querySelectorAll('.msg.ok')]) m.remove(); // keep one
-  box.append(item);
-  while (box.children.length > 3) box.firstChild.remove();
-  setTimeout(() => item.remove(), kind === 'ok' ? 4000 : 12000);
+}
+EA.mutate = mutate;
+
+/** Request with the 409 `confirm` flow (bandwidth, wireless, SPEC 7.3). */
+async function withConfirm(method, path, body) {
+  try {
+    return await mutate(method, path, body, { rev: false });
+  } catch (e) {
+    if (e.status === 409 && e.data && e.data.confirm) {
+      const ok = await confirmDlg({ title: e.data.confirm === 'wireless' ? 'Sending over Wi-Fi' : 'A lot of network traffic', body: e.message, ok: 'Send anyway' });
+      if (!ok) { const c = new ApiError('', 0, null); c.cancelled = true; throw c; }
+      return mutate(method, path, Object.assign({}, body, { confirm: true }), { rev: false });
+    }
+    throw e;
+  }
 }
 
-// == polling
+// ------------------------------------------------------------ toasts, live region
 
-/** Chained poller: never overlaps requests, pauses while hidden, now()
- *  runs it at once. */
+function toast(msg, kind) {
+  if (!msg) return;
+  const box = $('toasts');
+  const t = el('div', { class: 'toast' + (kind ? ' ' + kind : ''), text: msg });
+  box.append(t);
+  while (box.children.length > 4) box.firstChild.remove();
+  setTimeout(() => t.remove(), kind === 'bad' ? 9000 : 6000);
+  announce(msg);
+}
+let liveTimer = null;
+function announce(msg) {
+  const live = $('live');
+  clearTimeout(liveTimer);
+  live.textContent = '';
+  liveTimer = setTimeout(() => { live.textContent = msg; }, 60);
+}
+EA.toast = toast;
+EA.announce = announce;
+
+// ------------------------------------------------------------ dialogs
+
+/** showModal with focus return on close. */
+function openDlg(d, focus) {
+  const back = document.activeElement;
+  d.addEventListener('close', () => { if (back && back.isConnected && typeof back.focus === 'function') back.focus(); }, { once: true });
+  d.showModal();
+  if (focus) focus.focus();
+}
+EA.openDlg = openDlg;
+EA.anyDialogOpen = () => !!document.querySelector('dialog[open]');
+
+function confirmDlg(o) {
+  return new Promise((resolve) => {
+    const d = $('dlg-confirm');
+    setText($('dc-title'), o.title || 'Are you sure?');
+    const body = $('dc-body');
+    body.textContent = '';
+    for (const part of [].concat(o.body || [])) body.append(typeof part === 'string' ? el('p', { text: part }) : part);
+    const ok = $('dc-ok');
+    setText(ok, o.ok || 'Continue');
+    ok.className = 'btn ' + (o.danger ? 'danger' : 'primary');
+    setText($('dc-cancel'), o.cancel || 'Cancel');
+    d.returnValue = 'cancel';
+    d.addEventListener('close', () => resolve(d.returnValue === 'ok'), { once: true });
+    openDlg(d, o.danger ? $('dc-cancel') : ok);
+  });
+}
+EA.confirmDlg = confirmDlg;
+
+/** Text prompt. `submit(value)` may return an error string to keep the dialog open. */
+function promptDlg(o) {
+  return new Promise((resolve) => {
+    const d = $('dlg-text'), inp = $('dt-in'), err = $('dt-err');
+    setText($('dt-title'), o.title);
+    setText($('dt-label'), o.label || 'Name');
+    setText($('dt-hint'), o.hint || '');
+    show($('dt-hint'), !!o.hint);
+    setText($('dt-ok'), o.ok || 'Save');
+    inp.value = o.value || '';
+    inp.placeholder = o.placeholder || '';
+    inp.maxLength = o.max || 128;
+    show(err, false);
+    let done = false;
+    const finish = (v) => { if (done) return; done = true; cleanup(); d.close(); resolve(v); };
+    const onSubmit = async (e) => {
+      e.preventDefault();
+      const v = inp.value.trim();
+      if (!v && !o.allowEmpty) { setText(err, 'Please enter a name.'); show(err, true); inp.focus(); return; }
+      if (o.submit) {
+        const r = await o.submit(v);
+        if (typeof r === 'string') { setText(err, r); show(err, true); inp.focus(); return; }
+      }
+      finish(v);
+    };
+    const onCancel = () => finish(null);
+    const onClose = () => { if (!done) { done = true; cleanup(); resolve(null); } };
+    function cleanup() {
+      $('dt-form').removeEventListener('submit', onSubmit);
+      $('dt-cancel').removeEventListener('click', onCancel);
+      d.removeEventListener('close', onClose);
+    }
+    $('dt-form').addEventListener('submit', onSubmit);
+    $('dt-cancel').addEventListener('click', onCancel);
+    d.addEventListener('close', onClose);
+    openDlg(d, inp);
+    inp.select();
+  });
+}
+EA.promptDlg = promptDlg;
+
+function errText(form, msg) {
+  const p = form.querySelector('.err');
+  if (!p) return;
+  setText(p, msg || '');
+  show(p, !!msg);
+}
+
+// ------------------------------------------------------------ polling
+
+/** Chained poller: never overlaps, pauses while the page is hidden. */
 function poller(fn, ms) {
   let timer = null, running = false, again = false;
   async function tick() {
     timer = null;
     if (document.hidden) return;
     running = true;
-    try { await fn(); } catch (_) { /* fn reports its own errors */ }
+    try { await fn(); } catch (_) { /* reported by fn */ }
     running = false;
     if (again) { again = false; tick(); return; }
-    if (!document.hidden && timer === null) timer = setTimeout(tick, ms);
+    if (!document.hidden && timer === null) timer = setTimeout(tick, typeof ms === 'function' ? ms() : ms);
   }
   return {
     start() { if (timer === null && !running) tick(); },
     stop() { clearTimeout(timer); timer = null; },
-    now() {
-      if (running) { again = true; return; }
-      clearTimeout(timer); timer = null; tick();
-    },
+    now() { if (running) { again = true; return; } clearTimeout(timer); timer = null; tick(); },
   };
 }
 
 const pollStatus = poller(async () => {
   try {
     const st = await api('GET', 'status');
+    S.status = st;
     setOnline(true);
-    state.status = st;
-    renderStatus(st);
-    if (!state.config) loadConfig();
+    renderHeader(st);
+    if (S.tab === 'status') renderStatusTab();
   } catch (e) {
     setOnline(false, e.message);
   }
-}, POLL_STATUS_MS);
+}, 1000);
 
-const pollDisc = poller(async () => {
-  if (state.online === false) return;
-  try {
-    const d = await api('GET', 'discovered');
-    state.discovered = Array.isArray(d) ? d : [];
-    renderDiscovered();
-  } catch (_) { /* reflected by the status poll */ }
-}, POLL_DISC_MS);
+let matrixRev = null;
+const pollMatrix = poller(async () => {
+  if (S.online === false) return;
+  const m = await api('GET', 'matrix');
+  S.matrix = m;
+  if (typeof m.config_revision === 'string') S.rev = m.config_revision;
+  setLocked(!!m.routing_locked);
+  if (m.revision !== matrixRev) {
+    matrixRev = m.revision;
+    if (EA.matrix) EA.matrix.update(m);
+  }
+}, 1000);
+function refreshMatrix() { matrixRev = null; pollMatrix.now(); }
+EA.refreshMatrix = refreshMatrix;
 
+const pollSends = poller(async () => {
+  if (S.tab !== 'send' || S.online === false) return;
+  S.sends = await api('GET', 'sends');
+  renderSends();
+}, 2000);
+
+const pollDevice = poller(async () => {
+  if (S.tab !== 'settings' || S.online === false) return;
+  S.device = await api('GET', 'device');
+  renderDevice();
+}, 2000);
+
+function metersWanted() {
+  return (S.tab === 'receive' && EA.matrix && EA.matrix.hasRows()) || S.tab === 'status' || $('dlg-send').open;
+}
 const pollMeters = poller(async () => {
-  if (state.online === false) { renderMeters(null); return; }
-  try {
-    renderMeters(await api('GET', 'meters'));
-  } catch (_) { renderMeters(null); }
-}, POLL_METERS_MS);
+  if (S.online === false || !metersWanted()) return;
+  const m = await api('GET', 'meters');
+  const rec = Array.isArray(m && m.rec) ? m.rec : [];
+  const play = Array.isArray(m && m.play) ? m.play : [];
+  if (S.tab === 'receive' && EA.matrix) EA.matrix.meters(rec);
+  if (S.tab === 'status') renderMapMeters(play, rec);
+  if ($('dlg-send').open) sendMeters(play);
+}, 200);
+EA.metersNow = () => pollMeters.now();
 
-async function loadConfig() {
-  try {
-    state.config = await api('GET', 'config');
-    renderIdentity();
-  } catch (_) { /* optional: only provides the device name */ }
-}
-
-function refreshAll() {
-  pollStatus.now();
-  pollDisc.now();
-}
-
+const ALL_POLLS = [pollStatus, pollMatrix, pollSends, pollDevice, pollMeters];
 document.addEventListener('visibilitychange', () => {
-  const polls = [pollStatus, pollDisc, pollMeters];
-  if (document.hidden) polls.forEach((p) => p.stop());
-  else polls.forEach((p) => p.start());
+  for (const p of ALL_POLLS) (document.hidden ? p.stop : p.start)();
 });
 
+/** Peak dBFS to a 0..1 bar height and a level class. */
+function meterLevel(db) {
+  const v = num(db, -120);
+  const h = v <= -60 ? 0 : Math.min(1, (v + 60) / 60);
+  return { h, cls: v >= -0.1 ? 'clip' : v >= -18 ? 'hot' : '' };
+}
+EA.meterLevel = meterLevel;
+
+// ------------------------------------------------------------ header and banners
+
 function setOnline(on, why) {
-  if (state.online === on) return;
-  state.online = on;
+  const restarting = S.restartWant && Date.now() - S.restartSince < 45000;
+  show($('b-offline'), !on && !restarting);
+  if (!on) setText($('b-offline-msg'), (why ? why + ' ' : '') + 'Retrying every second. Check that EtherAudio is installed and running.');
+  if (S.online === on) return;
+  S.online = on;
   document.body.classList.toggle('offline', !on);
-  $('offline').hidden = on;
-  if (!on) {
-    setText($('offline-msg'), (why ? why + ' ' : '') + 'Retrying every second; values below may be stale.');
-    setPill($('p-driver'), 'idle', 'Unknown');
-    setPill($('p-clock'), 'idle', 'Unknown');
-    setText($('clock-detail'), '');
-  } else {
-    pollDisc.now();
+  if (on) { refreshMatrix(); pollSends.now(); pollDevice.now(); }
+  else for (const id of ['pill-clock', 'pill-dev', 'pill-net']) setPill($(id), 'idle', $(id).dataset.k + ': unknown');
+}
+
+function setPill(p, tone, text, title) {
+  setAttr(p, 'data-tone', tone);
+  setText(p.querySelector('.pill-t'), text);
+  setAttr(p, 'title', title || text);
+}
+
+function clockWords(c) {
+  if (!c) return { tone: 'idle', text: 'unknown' };
+  if (c.ptp_enabled === false) return { tone: 'idle', text: 'PTP off, own clock' };
+  if (c.role === 'leader') return { tone: 'lead', text: 'this Mac leads' };
+  if (c.role === 'follower' && c.locked) return { tone: 'ok', text: 'locked to network leader' };
+  if (c.role === 'follower') return { tone: 'warn', text: 'locking to network leader' };
+  return { tone: 'warn', text: 'no leader found, own clock' };
+}
+
+function renderHeader(st) {
+  const name = st.device_name || st.hostname || 'this Mac';
+  setText($('h-dev'), name);
+  document.title = 'EtherAudio on ' + name;
+  setText($('h-ver'), st.version ? 'Version ' + st.version : '');
+  const ck = clockWords(st.clock);
+  setPill($('pill-clock'), ck.tone, 'Clock: ' + ck.text, 'Clock: ' + ck.text + (st.clock && st.clock.gm_identity ? '. Leader ' + st.clock.gm_identity : ''));
+  const d = st.driver || {};
+  const size = num(st.channels_play, 0) + ' out / ' + num(st.channels_rec, 0) + ' in';
+  let tone = 'idle', words;
+  if (st.restart_pending || S.restartWant) { tone = 'warn'; words = 'restarting'; }
+  else if (d.connected && !d.in_sync) { tone = 'warn'; words = 'updating, ' + size; }
+  else if (d.io_running) { tone = 'ok'; words = 'in use, ' + size; }
+  else if (d.connected) { tone = 'ok'; words = 'ready, ' + size; }
+  else words = size + ', not in use';
+  setPill($('pill-dev'), tone, 'Audio device: ' + words);
+  const net = [st.interface, st.ip].filter(Boolean).join(' ') + (st.interface_wireless ? ' (Wi-Fi)' : '');
+  setPill($('pill-net'), st.interface_error ? 'warn' : 'ok', 'Network: ' + (net || 'none'));
+
+  setText($('b-iface-msg'), st.interface_error || '');
+  show($('b-iface'), !!st.interface_error);
+  show($('b-wifi'), !!st.interface_wireless);
+  const nc = st.node_id_conflict;
+  show($('b-conflict'), !!nc);
+  if (nc) setText($('b-conflict-msg'), [nc.other_name, nc.other_ip].filter(Boolean).join(', '));
+  // Channel-count restart (SPEC 3.3).
+  const want = S.restartWant;
+  if (want && !st.restart_pending && st.channels_play === want.outputs && st.channels_rec === want.inputs) {
+    S.restartWant = null;
+    setText($('b-done-msg'), 'The audio device now has ' + plural(want.outputs, 'output') + ' and ' + plural(want.inputs, 'input') + '.');
+    show($('b-done'), true);
+    announce($('b-done-msg').textContent);
+    pollDevice.now();
   }
+  show($('b-restart'), !!(st.restart_pending || S.restartWant));
+  // Device not in sync for 15 s.
+  const bad = d.connected && !d.in_sync && !st.restart_pending;
+  if (!bad) S.syncBadSince = 0; else if (!S.syncBadSince) S.syncBadSince = Date.now();
+  show($('b-sync'), !!S.syncBadSince && Date.now() - S.syncBadSince > 15000);
+  setLocked(!!st.routing_locked);
 }
 
-// == header/status
-
-function setPill(pill, tone, label) {
-  setAttr(pill, 'data-tone', tone);
-  setText(pill.querySelector('.pill-v'), label);
+function setLocked(on) {
+  if (S.locked === on && $('lock-btn').dataset.init) return;
+  $('lock-btn').dataset.init = '1';
+  S.locked = on;
+  const b = $('lock-btn');
+  setAttr(b, 'aria-pressed', on ? 'true' : 'false');
+  b.textContent = '';
+  b.append(icon(on ? 'lock' : 'unlock', 'ic'), el('span', { text: on ? 'Routing locked' : 'Routing unlocked' }));
+  setAttr(b, 'title', on ? 'Routing is locked. Click to unlock.' : 'Click to lock routing during a service.');
+  $('set-lock').checked = on;
+  show($('mx-lockbar'), on);
+  show($('send-lockbar'), on);
+  if (EA.matrix) EA.matrix.setLocked(on);
+  renderSendLock();
 }
+EA.isLocked = () => S.locked;
 
-function renderIdentity() {
-  const st = state.status, cfg = state.config;
-  const name = (cfg && cfg.device_name) || 'EtherAudio';
-  setText($('dev-name'), name);
-  document.title = name + (st && st.hostname ? ' · ' + st.hostname : '');
-  if (st) setText($('foot-ver'), 'EtherAudio ' + (st.version || ''));
-}
-
-function renderStatus(st) {
-  renderIdentity();
-  setText($('f-host'), st.hostname || '—');
-  setText($('f-ip'), (st.ip || '—') + (st.interface ? '  ' + st.interface : ''));
-  const sr = st.sample_rate ? (st.sample_rate / 1000) + ' kHz' : '—';
-  setText($('f-format'), sr + ' · ' + (st.channels_play || 0) + ' out / ' + (st.channels_rec || 0) + ' in');
-  setText($('foot-up'), st.uptime_s != null ? 'Engine up ' + fmtDuration(st.uptime_s) : '');
-  // SPEC 7: interface fallback/mismatch, null when fine.
-  const ie = typeof st.interface_error === 'string' ? st.interface_error : '';
-  $('if-warn').hidden = !ie;
-  setText($('if-warn-msg'), ie);
-
-  renderClock(st.clock || {});
-  const drv = st.driver || {};
-  // Never a warning: the driver heartbeats every second while loaded.
-  setPill($('p-driver'), drv.io_running ? 'ok' : 'idle',
-    drv.io_running ? 'Running' : drv.connected ? 'Idle' : 'Not loaded');
-  setAttr($('p-driver'), 'title', drv.connected
-    ? 'Core Audio driver connected; Running = an app is doing IO.'
-    : 'The Core Audio driver is not loaded or not connected.');
-
-  renderTx(Array.isArray(st.tx) ? st.tx : []);
-  renderRx(Array.isArray(st.rx) ? st.rx : []);
-  renderCoverage();
-}
-
-function renderClock(c) {
-  const pill = $('p-clock');
-  let tone, label;
-  if (c.role === 'leader') { tone = 'lead'; label = 'Leader'; }
-  else if (c.role === 'freerun') { tone = 'warn'; label = 'Free-run'; }
-  else if (c.locked) { tone = 'ok'; label = 'Locked'; }
-  else { tone = 'bad'; label = 'Unlocked'; }
-  setPill(pill, tone, label);
-
-  const gm = c.gm_identity ? 'GM ' + c.gm_identity : '';
-  let detail;
-  if (c.role === 'leader') detail = (gm || 'This Mac is grandmaster');
-  else if (c.role === 'freerun') detail = 'No PTP leader, running on local clock';
-  else detail = [gm || 'Searching for leader…', c.offset_ns != null ? 'offset ' + fmtNs(c.offset_ns) : ''].filter(Boolean).join('  ·  ');
-  setText($('clock-detail'), detail);
-  setAttr(pill, 'title', 'Mode ' + (c.mode || '?') + ', role ' + (c.role || '?') +
-    (c.mean_path_delay_ns != null ? ', path delay ' + fmtNs(c.mean_path_delay_ns) : '') +
-    (c.epoch != null ? ', epoch ' + c.epoch : ''));
-}
-
-// == shared row widgets
-
-/** Inline-editable stream name. Commits on Enter/blur, Escape reverts. */
-function nameInput(kind, id, label) {
-  const inp = el('input', {
-    class: 'name-in', type: 'text', maxLength: 64, spellcheck: false, autocomplete: 'off',
-    attrs: { 'aria-label': label + ' name' },
-  });
-  inp.addEventListener('focus', () => { inp.dataset.orig = inp.value; });
-  inp.addEventListener('input', () => fitName(inp));
-  inp.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter') { e.preventDefault(); inp.blur(); }
-    else if (e.key === 'Escape') { inp.value = inp.dataset.orig || inp.value; fitName(inp); inp.blur(); }
-  });
-  inp.addEventListener('change', async () => {
-    const name = inp.value.trim();
-    if (!name) { inp.value = inp.dataset.orig || ''; notify(kind, 'A stream name cannot be empty.'); return; }
-    if (name === inp.dataset.orig) return;
-    inp.dataset.busy = '1';
-    try {
-      await api('PATCH', kind + '/' + encodeURIComponent(id), { name });
-      inp.dataset.orig = name;
-    } catch (e) {
-      inp.value = inp.dataset.orig || '';
-      fitName(inp);
-      notify(kind, 'Rename failed: ' + e.message);
-    } finally {
-      delete inp.dataset.busy;
-      refreshAll();
-    }
-  });
-  return inp;
-}
-
-function updateNameInput(inp, name) {
-  if (document.activeElement === inp || inp.dataset.busy) return;
-  if (inp.value !== name) { inp.value = name; fitName(inp); }
-}
-
-/** Size the name field to its content so tables lay out naturally. */
-function fitName(inp) {
-  inp.size = Math.max(8, Math.min(30, inp.value.length + 1));
-}
-
-/** Enable/disable switch (a checkbox with role=switch). */
-function enableSwitch(kind, id) {
-  const cb = el('input', { type: 'checkbox', attrs: { role: 'switch' } });
-  cb.addEventListener('change', async () => {
-    const want = cb.checked;
-    cb.dataset.busy = '1';
-    cb.disabled = true;
-    try {
-      await api('PATCH', kind + '/' + encodeURIComponent(id), { enabled: want });
-    } catch (e) {
-      cb.checked = !want;
-      notify(kind, (want ? 'Enable' : 'Disable') + ' failed: ' + e.message);
-    } finally {
-      delete cb.dataset.busy;
-      cb.disabled = false;
-      refreshAll();
-    }
-  });
-  return el('label', { class: 'sw' }, [cb, el('span', { class: 'sw-track', attrs: { 'aria-hidden': 'true' } })]);
-}
-
-function updateSwitch(wrap, on, label) {
-  const cb = wrap.firstChild;
-  setAttr(cb, 'aria-label', label);
-  if (!cb.dataset.busy && cb.checked !== !!on) cb.checked = !!on;
-}
-
-function deleteButton(kind, id, getName) {
-  const b = el('button', { class: 'icon-btn', type: 'button' }, [svgIcon(ICON_TRASH)]);
-  b.addEventListener('click', async () => {
-    const name = getName();
-    const what = kind === 'tx' ? 'transmit stream' : 'receive stream';
-    const body = kind === 'tx'
-      ? 'Devices receiving “' + name + '” will lose this audio. The SAP announcement is withdrawn.'
-      : 'Device inputs fed by “' + name + '” will go silent.';
-    if (!(await confirmDialog('Delete ' + what + '?', body))) { b.focus(); return; }
-    try {
-      await api('DELETE', kind + '/' + encodeURIComponent(id));
-      const tr = b.closest('tr');
-      if (tr) tr.remove();
-    } catch (e) {
-      notify(kind, 'Delete failed: ' + e.message);
-    }
-    refreshAll();
-  });
-  return b;
-}
-
-/** Keyed tbody reconcile by data-id: rows updated in place, moved only
- *  when the order changed. */
-function reconcile(tbody, items, create, update) {
-  const existing = new Map();
-  for (const tr of tbody.children) existing.set(tr.dataset.id, tr);
-  let prev = null;
-  items.forEach((it, i) => {
-    const key = String(it.id);
-    let tr = existing.get(key);
-    if (tr) existing.delete(key);
-    else { tr = create(it); tr.dataset.id = key; tr.classList.add('fresh'); setTimeout(() => tr.classList.remove('fresh'), 1600); }
-    update(tr, it, i);
-    const want = prev ? prev.nextSibling : tbody.firstChild;
-    if (tr !== want) tbody.insertBefore(tr, want);
-    prev = tr;
-  });
-  existing.forEach((tr) => tr.remove());
-}
-
-/** Hovering/focusing a row highlights its channels in the map. */
-function linkHighlight(tr, mapKind) {
-  const on = () => highlight(mapKind, tr.dataset.id);
-  const off = () => highlight(mapKind, null);
-  tr.addEventListener('mouseenter', on);
-  tr.addEventListener('mouseleave', off);
-  tr.addEventListener('focusin', on);
-  tr.addEventListener('focusout', off);
-}
-
-function swatch() { return el('span', { class: 'sw-color', attrs: { 'aria-hidden': 'true' } }); }
-
-// == transmit / receive tables
-
-const streamColor = (kind, i) => (kind === 'tx' ? i : i + 3) % PALETTE;
-
-/** Shared TX/RX table: `cells(f)` builds the kind-specific cells (refs on
- *  `f`), `fill(f, s)` updates them. */
-function renderStreams(kind, list, cells, fill) {
-  const word = kind === 'tx' ? 'Transmit' : 'Receive';
-  setText($(kind + '-count'), list.length);
-  $(kind + '-empty').hidden = list.length > 0;
-  $('tbl-' + kind).hidden = list.length === 0;
-  reconcile($('tbl-' + kind).tBodies[0], list, (s) => {
-    const tr = el('tr');
-    const f = tr._f = {
-      name: nameInput(kind, s.id, word + ' stream'), sub: el('span', { class: 'mono sub2' }),
-      err: el('span', { class: 'sub2 warn-t', hidden: true }),
-      sw: enableSwitch(kind, s.id), del: deleteButton(kind, s.id, () => tr._name),
-    };
-    tr.append(
-      el('td', null, [el('div', { class: 'name-cell' }, [swatch(), el('div', { class: 'stack' }, [f.name, f.sub, f.err])])]),
-      ...cells(f),
-      el('td', { class: 'c' }, [f.sw]),
-      el('td', { class: 'act' }, [f.del]),
-    );
-    linkHighlight(tr, kind === 'tx' ? 'play' : 'rec');
-    return tr;
-  }, (tr, s, i) => {
-    const f = tr._f;
-    tr._name = s.name;
-    tr.style.setProperty('--sc', 'var(--s' + streamColor(kind, i) + ')');
-    tr.classList.toggle('off', !s.enabled);
-    // SPEC 7: error (not running), else TX dest-clash warning.
-    const e = [s.error, s.warning].find((x) => typeof x === 'string') || '';
-    setText(f.err, e);
-    f.err.hidden = !e;
-    updateNameInput(f.name, s.name || '');
-    updateSwitch(f.sw, s.enabled, word + ' ' + s.name);
-    setAttr(f.del, 'aria-label', 'Delete ' + word.toLowerCase() + ' stream ' + s.name);
-    fill(f, s);
-  });
-}
-
-function renderTx(list) {
-  renderStreams('tx', list, (f) => [
-    f.range = el('td', { class: 'mono' }),
-    f.packets = el('td', { class: 'num mono' }),
-    f.under = el('td', { class: 'num mono' }),
-  ], (f, s) => {
-    setText(f.sub, fmtDest(s.dest, s.port));
-    setText(f.range, fmtRange(s.first_channel, s.channels, 'Out '));
-    setText(f.packets, fmtInt(s.packets));
-    setText(f.under, fmtInt(s.underruns));
-    f.under.classList.toggle('warn-t', s.underruns > 0);
-  });
-  updateTxDefaults();
-}
-
-/** Suggest the next free output range in the add form. */
-function updateTxDefaults() {
-  const st = state.status;
-  const firstEl = $('tx-first');
-  const tx = (st && st.tx) || [];
-  const end = tx.reduce((m, s) => Math.max(m, (s.first_channel || 1) + (s.channels || 0) - 1), 0);
-  const suggested = end >= MAX_CH ? 1 : end + 1;
-  if (document.activeElement !== firstEl && !firstEl.dataset.touched) firstEl.value = String(suggested);
-  updateTxPreview();
-}
-
-function txFormValues() {
-  const first = parseInt($('tx-first').value, 10);
-  const chans = parseInt($('tx-chans').value, 10);
-  return { first, chans, last: first + chans - 1 };
-}
-
-function updateTxPreview() {
-  const { first, chans, last } = txFormValues();
-  const host = (state.status && state.status.hostname) || 'EtherAudio';
-  const ok = first >= 1 && last <= MAX_CH;
-  $('tx-name').placeholder = ok ? host + ' ' + (chans === 1 ? first : first + '-' + last) : 'Stream name';
-  const dest = $('tx-dest').value.trim();
-  setText($('tx-preview'), ok
-    ? 'Sends outputs ' + fmtRange(first, chans) + ' to ' + (dest || 'an automatic multicast address') + ' port ' + ($('tx-port').value || '5004') + '.'
-    : '');
-}
-
-async function onAddTx(e) {
-  e.preventDefault();
-  const err = $('tx-err');
-  err.hidden = true;
-  const { first, chans, last } = txFormValues();
-  const dest = $('tx-dest').value.trim();
-  const portStr = $('tx-port').value.trim();
-  const fail = (msg, field) => { err.textContent = msg; err.hidden = false; if (field) $(field).focus(); };
-  if (!(first >= 1 && first <= MAX_CH)) return fail('First output must be between 1 and 64.', 'tx-first');
-  if (!(chans >= 1 && chans <= 8)) return fail('A transmit stream carries 1 to 8 channels.', 'tx-chans');
-  if (last > MAX_CH) return fail('Outputs ' + first + '–' + last + ' run past channel 64.', 'tx-first');
-  if (dest && !IPV4.test(dest)) return fail('Destination must be an IPv4 address such as 239.69.1.10.', 'tx-dest');
-  let port;
-  if (portStr) {
-    port = Number(portStr);
-    if (!Number.isInteger(port) || port < 1 || port > 65535) return fail('Port must be between 1 and 65535.', 'tx-port');
-  }
-  const body = { name: $('tx-name').value.trim() || $('tx-name').placeholder, first_channel: first, channels: chans };
-  if (dest) body.dest = dest;
-  if (port) body.port = port;
-  const btn = $('tx-add');
-  btn.disabled = true;
+async function putLock(on) {
   try {
-    await api('POST', 'tx', body);
-    $('form-tx').reset();
-    delete $('tx-first').dataset.touched;
-    notify('tx', 'Transmit stream “' + body.name + '” created.', 'ok');
-  } catch (ex) {
-    fail('Could not add stream: ' + ex.message);
-  } finally {
-    btn.disabled = false;
-    refreshAll();
+    const r = await api('PUT', 'lock', { locked: on });
+    setLocked(!!(r && r.locked));
+    announce(on ? 'Routing locked.' : 'Routing unlocked.');
+    refreshMatrix();
+  } catch (e) { toast(e.message, 'bad'); }
+}
+
+// ------------------------------------------------------------ tabs
+
+const TABS = ['receive', 'send', 'presets', 'settings', 'status'];
+function selectTab(name, focusTab) {
+  if (!TABS.includes(name)) name = 'receive';
+  S.tab = name;
+  for (const t of TABS) {
+    const b = $('t-' + t), on = t === name;
+    setAttr(b, 'aria-selected', on ? 'true' : 'false');
+    b.tabIndex = on ? 0 : -1;
+    show($('tab-' + t), on);
   }
+  if (focusTab) $('t-' + name).focus();
+  if (location.hash !== '#' + name) history.replaceState(null, '', '#' + name);
+  if (name === 'receive' && EA.matrix) EA.matrix.shown();
+  if (name === 'send') pollSends.now();
+  if (name === 'settings') { pollDevice.now(); loadSettings(); }
+  if (name === 'presets') loadPresets();
+  if (name === 'status') renderStatusTab();
+  pollMeters.now();
+}
+EA.selectTab = selectTab;
+
+// ------------------------------------------------------------ Send tab
+
+function partOutputsWords(st) {
+  const outs = Array.isArray(st.outputs) ? st.outputs : [];
+  const used = outs.filter((o) => o != null);
+  const silent = [];
+  outs.forEach((o, i) => { if (o == null) silent.push(num(st.first, 1) + i); });
+  let s = used.length ? (used.length === 1 ? 'Output ' : 'Outputs ') + runs(used) : 'No outputs';
+  if (silent.length) s += '; ' + (silent.length === 1 ? 'place ' : 'places ') + runs(silent) + ' silent';
+  return s;
 }
 
-// == receive
-
-function renderRx(list) {
-  renderStreams('rx', list, (f) => [
-    f.range = el('td', { class: 'mono' }),
-    el('td', null, [f.sig = el('span', { class: 'sig' })]),
-    f.ll = el('td', { class: 'num mono' }, [f.lost = el('span'), el('span', { class: 'sep', text: ' / ' }), f.late = el('span')]),
-  ], (f, s) => {
-    setText(f.sub, s.source || '');
-    setText(f.range, fmtRange(s.first_channel, s.channels, 'In '));
-    const sig = !s.enabled ? 'off' : s.receiving && !s.error ? 'on' : 'none';
-    setAttr(f.sig, 'data-s', sig);
-    setText(f.sig, sig === 'on' ? 'Receiving' : sig === 'off' ? 'Off' : s.error ? 'Error' : 'No packets');
-    setText(f.lost, fmtInt(s.lost));
-    setText(f.late, fmtInt(s.late));
-    f.lost.classList.toggle('warn-t', s.lost > 0);
-    f.late.classList.toggle('warn-t', s.late > 0);
-    setAttr(f.ll, 'title', 'early ' + fmtInt(s.early) + ', malformed ' + fmtInt(s.malformed) + ', packets ' + fmtInt(s.packets));
-  });
-}
-
-// == network streams
-
-function renderDiscovered() {
-  const list = state.discovered.slice().sort((a, b) =>
-    (a.local === b.local ? 0 : a.local ? 1 : -1) || String(a.name).localeCompare(String(b.name)));
-  const tbody = $('tbl-disc').tBodies[0];
-  setText($('disc-count'), list.length);
-  $('disc-empty').hidden = list.length > 0;
-  $('tbl-disc').hidden = list.length === 0;
-  reconcile(tbody, list, (d) => {
-    const tr = el('tr');
-    const btn = el('button', { class: 'btn small', type: 'button', text: 'Receive…' });
-    btn.addEventListener('click', () => openRxDialog(tr._d));
-    tr._f = {
-      name: el('span', { class: 'dname' }), badge: el('span', { class: 'badge', text: 'This Mac' }),
-      origin: el('td', { class: 'mono' }), ch: el('td', { class: 'num mono' }),
-      enc: el('td', { class: 'mono' }), pt: el('td', { class: 'num mono' }),
-      dest: el('td', { class: 'mono' }), seen: el('td', { class: 'num mono' }), btn,
-    };
-    tr.append(
-      el('td', null, [el('div', { class: 'name-cell' }, [tr._f.name, tr._f.badge])]),
-      tr._f.origin, tr._f.ch, tr._f.enc, tr._f.pt, tr._f.dest, tr._f.seen,
-      el('td', { class: 'act' }, [btn]),
-    );
-    return tr;
-  }, (tr, d) => {
-    const f = tr._f;
-    tr._d = d;
-    setText(f.name, d.name || '(unnamed)');
-    f.badge.hidden = !d.local;
-    setText(f.origin, d.origin_ip || '—');
-    setText(f.ch, d.channels != null ? d.channels : '—');
-    setText(f.enc, (d.encoding || '?') + ' / ' + (d.sample_rate ? d.sample_rate / 1000 + 'k' : '?'));
-    setText(f.pt, fmtPtime(d.ptime_ms));
-    setText(f.dest, fmtDest(d.dest, d.port));
-    setText(f.seen, fmtAgo(d.last_seen_s));
-    tr.classList.toggle('stale', d.last_seen_s > 65);
-    setAttr(f.btn, 'aria-label', 'Receive ' + (d.name || 'stream') + ' from ' + (d.origin_ip || 'unknown'));
-  });
-}
-
-// == dialogs
-
-/** Promise-based confirm using <dialog>; resolves true on "ok". */
-function confirmDialog(title, body) {
-  const dlg = $('dlg-confirm');
-  setText($('dc-title'), title);
-  setText($('dc-body'), body);
-  return new Promise((resolve) => {
-    dlg.addEventListener('close', () => resolve(dlg.returnValue === 'ok'), { once: true });
-    dlg.returnValue = '';
-    dlg.showModal();
-  });
-}
-
-/** First free block of `n` device inputs not used by any RX stream. */
-function suggestRxFirst(n) {
-  const used = new Array(MAX_CH + 1).fill(false);
-  for (const s of (state.status && state.status.rx) || []) {
-    for (let c = s.first_channel; c < s.first_channel + (s.channels || 0) && c <= MAX_CH; c++) used[c] = true;
+const sendCards = new Map();
+function renderSends() {
+  const data = S.sends;
+  if (!data) return;
+  const list = Array.isArray(data.sends) ? data.sends : [];
+  setText($('send-total'), 'Total sent from this Mac: about ' + r1(num(data.total_bandwidth_mbps, 0)) + ' Mbit/s');
+  show($('send-empty'), list.length === 0);
+  const box = $('send-list');
+  const seen = new Set();
+  let prev = null;
+  for (const s of list) {
+    seen.add(s.id);
+    let c = sendCards.get(s.id);
+    if (!c) { c = buildSendCard(s.id); sendCards.set(s.id, c); }
+    updateSendCard(c, s);
+    const want = prev ? prev.nextSibling : box.firstChild;
+    if (want !== c.root) box.insertBefore(c.root, want);
+    prev = c.root;
   }
-  for (let f = 1; f + n - 1 <= MAX_CH; f++) {
-    let free = true;
-    for (let c = f; c < f + n; c++) if (used[c]) { free = false; break; }
-    if (free) return f;
+  for (const [id, c] of sendCards) if (!seen.has(id)) { c.root.remove(); sendCards.delete(id); }
+  renderSendLock();
+}
+
+function buildSendCard(id) {
+  const c = { id };
+  c.name = el('input', { class: 'sname', maxLength: 100, spellcheck: false, autocomplete: 'off', attrs: { 'aria-label': 'Send name' } });
+  c.name.addEventListener('focus', () => { c.name.dataset.orig = c.name.value; });
+  c.name.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); c.name.blur(); }
+    else if (e.key === 'Escape') { c.name.value = c.name.dataset.orig || ''; c.name.blur(); }
+  });
+  c.name.addEventListener('change', async () => {
+    const v = c.name.value.trim();
+    if (!v || v === c.name.dataset.orig) { c.name.value = c.name.dataset.orig || ''; return; }
+    try { await mutate('PATCH', 'sends/' + encodeURIComponent(id), { name: v }, { rev: false }); announce('Send renamed to ' + v + '.'); }
+    catch (e) { c.name.value = c.name.dataset.orig || ''; if (!e.handled) toast(e.message, 'bad'); }
+    pollSends.now(); refreshMatrix();
+  });
+  c.sw = el('input', { type: 'checkbox', attrs: { role: 'switch' } });
+  c.swText = el('span');
+  c.sw.addEventListener('change', async () => {
+    const want = c.sw.checked;
+    c.sw.disabled = true;
+    try { await withConfirm('PATCH', 'sends/' + encodeURIComponent(id), { enabled: want }); announce((want ? 'Sending ' : 'Stopped sending ') + c.data.name + '.'); }
+    catch (e) { c.sw.checked = !want; if (!e.handled && !e.cancelled) toast(e.message, 'bad'); }
+    c.sw.disabled = false;
+    pollSends.now(); refreshMatrix();
+  });
+  c.edit = el('button', { class: 'btn', type: 'button', text: 'Edit channels', onclick: () => openSendDlg(c.data) });
+  c.adv = el('button', { class: 'btn', type: 'button', text: 'Advanced', onclick: () => openAdvanced(c.data) });
+  c.del = el('button', { class: 'btn danger', type: 'button', text: 'Delete', onclick: () => deleteSend(c.data) });
+  c.sum = el('p', { class: 'sum' });
+  c.tbody = el('tbody');
+  c.root = el('article', { class: 'scard', attrs: { 'aria-label': 'Send' } }, [
+    el('div', { class: 'scard-h' }, [
+      c.name,
+      el('label', { class: 'sw' }, [c.sw, el('span', { class: 'trk', attrs: { 'aria-hidden': 'true' } }), c.swText]),
+      el('div', { class: 'acts' }, [c.edit, c.adv, c.del]),
+    ]),
+    c.sum,
+    el('div', { class: 'table-wrap' }, [el('table', { class: 'tbl' }, [
+      el('thead', null, [el('tr', null, ['Network stream', 'Carries', 'Address', 'Status'].map((h) => el('th', { attrs: { scope: 'col' }, text: h })))]),
+      c.tbody,
+    ])]),
+  ]);
+  return c;
+}
+
+function updateSendCard(c, s) {
+  c.data = s;
+  if (document.activeElement !== c.name) c.name.value = s.name;
+  setAttr(c.root, 'aria-label', 'Send ' + s.name);
+  c.root.classList.toggle('off', !s.enabled);
+  if (!c.sw.disabled) c.sw.checked = !!s.enabled;
+  setAttr(c.sw, 'aria-label', 'Sending ' + s.name);
+  setText(c.swText, s.enabled ? 'Sending' : 'Off');
+  const streams = Array.isArray(s.streams) ? s.streams : [];
+  const nch = num(s.channel_count, 0);
+  setText(c.sum, (s.outputs ? 'Outputs ' + s.outputs : 'No outputs') + ' · ' + plural(nch, 'channel') + ' · ' +
+    plural(streams.length, 'network stream') + ' · about ' + r1(num(s.bandwidth_mbps, 0)) + ' Mbit/s' +
+    (Array.isArray(s.empty_places) && s.empty_places.length ? ' · ' + plural(s.empty_places.length, 'empty place') : ''));
+  const rows = streams.map((st) => {
+    let status, cls;
+    if (st.error) { status = 'Error: ' + st.error; cls = 'st-bad'; }
+    else if (st.warning) { status = 'Warning: ' + st.warning; cls = 'st-warn'; }
+    else if (!s.enabled) { status = 'Off'; cls = ''; }
+    else { status = 'Sending'; cls = 'st-ok'; }
+    return el('tr', null, [
+      el('td', { text: st.name }),
+      el('td', { text: partOutputsWords(st) }),
+      el('td', { class: 'mono', text: (st.dest || 'automatic') + ':' + st.port }),
+      el('td', { class: cls, text: status }),
+    ]);
+  });
+  c.tbody.replaceChildren(...rows);
+}
+
+function renderSendLock() {
+  for (const c of sendCards.values()) for (const b of [c.edit, c.adv, c.del, c.sw, c.name]) b.disabled = S.locked;
+  $('send-new').disabled = S.locked;
+}
+
+function localRouteCount(key) {
+  const m = S.matrix;
+  if (!m || !Array.isArray(m.inputs)) return 0;
+  return m.inputs.filter((i) => i.route && i.route.source === key).length;
+}
+
+async function deleteSend(s) {
+  const n = localRouteCount(s.local_source_key);
+  const body = ['Delete ' + s.name + '? Receivers lose these ' + plural(num(s.channel_count, 0), 'channel') + '.'];
+  if (n) body.push(plural(n, 'route') + ' on this Mac ' + (n === 1 ? 'uses' : 'use') + ' it and ' + (n === 1 ? 'is' : 'are') + ' removed.');
+  if (!(await confirmDlg({ title: 'Delete ' + s.name + '?', body, ok: 'Delete', danger: true }))) return;
+  try {
+    const r = await mutate('DELETE', 'sends/' + encodeURIComponent(s.id), undefined, { rev: false });
+    announce('Deleted ' + s.name + '.');
+    if (r && Array.isArray(r.before) && r.before.length && EA.matrix) EA.matrix.pushUndo(r.before, r.config_revision || S.rev, 'delete ' + s.name);
+  } catch (e) { if (!e.handled) toast(e.message, 'bad'); }
+  pollSends.now(); refreshMatrix();
+}
+
+// --- New send / Edit channels dialog
+
+const SD = { mode: 'new', send: null, sel: [], anchor: null, cells: [], outputs: 64 };
+
+function outputNames() { return (S.names && S.names.outputs) || {}; }
+
+function openSendDlg(send) {
+  SD.mode = send ? 'edit' : 'new';
+  SD.send = send || null;
+  SD.outputs = num(S.status && S.status.channels_configured && S.status.channels_configured.outputs, num(S.status && S.status.channels_play, 64));
+  SD.sel = send ? send.slots.filter((x) => x != null) : [];
+  SD.anchor = null;
+  setText($('dsn-title'), send ? 'Edit channels of ' + send.name : 'New send');
+  setText($('dsn-ok'), send ? 'Save' : 'Create');
+  show($('dsn-name-wrap'), !send);
+  if (!send) $('dsn-name').value = defaultSendName();
+  errText($('dsn-form'), '');
+  loadNames().then(() => { buildOutGrid(); syncSendDlg(true); });
+  buildOutGrid();
+  syncSendDlg(true);
+  openDlg($('dlg-send'), send ? $('dsn-list') : $('dsn-name'));
+  pollMeters.now();
+}
+
+function defaultSendName() {
+  const list = (S.sends && S.sends.sends) || [];
+  if (!list.length) return (S.status && S.status.device_name) || 'Send 1';
+  const used = new Set(list.map((s) => s.name.trim().toLowerCase()));
+  for (let n = 1; ; n++) if (!used.has('send ' + n)) return 'Send ' + n;
+}
+
+function buildOutGrid() {
+  const grid = $('dsn-grid');
+  const names = outputNames();
+  SD.cells = [];
+  const kids = [];
+  for (let o = 1; o <= SD.outputs; o++) {
+    const nm = names[String(o)] || '';
+    const b = el('button', {
+      class: 'og', type: 'button', tabIndex: -1,
+      attrs: { 'aria-pressed': 'false', 'aria-label': 'Output ' + o + (nm ? ' ' + nm : ''), 'data-o': o },
+    }, [el('span', { class: 'n', text: String(o) }), el('span', { class: 'l', text: nm }), el('i', { class: 'om' })]);
+    const pen = el('button', { class: 'ibtn', type: 'button', tabIndex: -1, attrs: { 'aria-label': 'Name output ' + o, title: 'Name output ' + o } }, [icon('pencil')]);
+    pen.addEventListener('click', () => renameOutput(o));
+    SD.cells.push(b);
+    kids.push(el('div', { class: 'og-wrap' }, [b, pen]));
   }
-  return 1;
+  grid.replaceChildren(...kids);
+  if (SD.cells[0]) SD.cells[0].tabIndex = 0;
 }
 
-/** Open the receive dialog for a discovered stream. */
-function openRxDialog(d) {
-  state.rxTarget = d;
-  $('dr-err').hidden = true;
-  setText($('dr-title'), 'Receive “' + (d.name || 'stream') + '”');
-  setText($('dr-meta'), [d.channels + ' ch', d.encoding, fmtPtime(d.ptime_ms), 'from ' + d.origin_ip,
-    'to ' + fmtDest(d.dest, d.port)].join('  ·  '));
-  $('dr-name').value = d.name || '';
-  $('dr-first').value = String(suggestRxFirst(d.channels || 1));
-  updateRxPreview();
-  $('dlg-rx').showModal();
-  $('dr-first').focus();
-  $('dr-first').select();
+async function renameOutput(o) {
+  const cur = outputNames()[String(o)] || '';
+  const v = await promptDlg({
+    title: 'Name output ' + o, label: 'Name', value: cur, max: 32, allowEmpty: true,
+    hint: 'Shown on receivers as the channel name. Leave empty to remove the name.',
+    submit: async (val) => {
+      try { S.names = await api('PUT', 'channel-names', { outputs: { [o]: val } }); return null; }
+      catch (e) { return e.message; }
+    },
+  });
+  if (v != null) { buildOutGrid(); syncSendDlg(true); pollSends.now(); }
 }
 
-function updateRxPreview() {
-  const first = parseInt($('dr-first').value, 10);
-  const n = (state.rxTarget && state.rxTarget.channels) || 0;
-  const out = $('dr-preview');
-  out.classList.remove('warn-t');
-  $('dr-ok').disabled = false;
-  if (!n || !(first >= 1 && first <= MAX_CH)) { setText(out, ''); return; }
-  const last = first + n - 1;
-  if (last > MAX_CH) {
-    setText(out, n + ' channels from input ' + first + ' would run past input 64. Choose ' + (MAX_CH - n + 1) + ' or lower.');
-    out.classList.add('warn-t');
-    $('dr-ok').disabled = true;
+$('dsn-grid').addEventListener('click', (e) => {
+  const b = e.target.closest('.og');
+  if (!b) return;
+  const o = +b.dataset.o;
+  if (e.shiftKey && SD.anchor) {
+    const on = SD.sel.includes(SD.anchor);
+    const [a, z] = SD.anchor < o ? [SD.anchor, o] : [o, SD.anchor];
+    for (let i = a; i <= z; i++) toggleOut(i, on);
+  } else {
+    toggleOut(o, !SD.sel.includes(o));
+    SD.anchor = o;
+  }
+  focusOut(o);
+  syncSendDlg(true);
+});
+$('dsn-grid').addEventListener('keydown', (e) => {
+  const b = e.target.closest('.og');
+  if (!b) return;
+  const o = +b.dataset.o;
+  const cols = Math.max(1, Math.round($('dsn-grid').clientWidth / (b.parentNode.offsetWidth + 3)));
+  const mv = { ArrowRight: 1, ArrowLeft: -1, ArrowDown: cols, ArrowUp: -cols, Home: 1 - o, End: SD.outputs - o }[e.key];
+  if (mv !== undefined) {
+    e.preventDefault();
+    const t = Math.min(SD.outputs, Math.max(1, o + mv));
+    if (e.shiftKey && e.key.startsWith('Arrow')) toggleOut(t, SD.sel.includes(o));
+    focusOut(t);
+    if (e.shiftKey) syncSendDlg(true);
+  } else if (e.key === ' ' || e.key === 'Enter') {
+    e.preventDefault();
+    toggleOut(o, !SD.sel.includes(o));
+    SD.anchor = o;
+    syncSendDlg(true);
+  }
+});
+function focusOut(o) {
+  for (const c of SD.cells) c.tabIndex = -1;
+  const c = SD.cells[o - 1];
+  if (c) { c.tabIndex = 0; c.focus(); }
+}
+function toggleOut(o, on) {
+  const i = SD.sel.indexOf(o);
+  if (on && i < 0) {
+    // Keep the current places first; new outputs go at the end in ascending order.
+    SD.sel.push(o);
+  } else if (!on && i >= 0) SD.sel.splice(i, 1);
+}
+const quick = [['1-8', 8], ['1-16', 16], ['1-32', 32], ['1-64', 64], ['All', 0], ['None', -1]];
+$('dsn-quick').replaceChildren(...quick.map(([t, n]) => el('button', {
+  class: 'btn small', type: 'button', text: t,
+  onclick: () => {
+    const max = n === 0 ? SD.outputs : n;
+    SD.sel = n < 0 ? [] : SD.sel.filter((o) => o <= max);
+    for (let o = 1; n >= 0 && o <= Math.min(max, SD.outputs); o++) if (!SD.sel.includes(o)) SD.sel.push(o);
+    syncSendDlg(true);
+  },
+})));
+$('dsn-list').addEventListener('input', () => {
+  const r = parseChannels($('dsn-list').value, SD.outputs);
+  if (r.error) { setAttr($('dsn-list'), 'aria-invalid', 'true'); errText($('dsn-form'), r.error.charAt(0).toUpperCase() + r.error.slice(1) + '.'); return; }
+  setAttr($('dsn-list'), 'aria-invalid', null);
+  errText($('dsn-form'), '');
+  SD.sel = r.list;
+  syncSendDlg(false);
+});
+$('dsn-name').addEventListener('input', () => syncSendDlg(false));
+
+/** The places after removing and adding (SPEC 7.3: remove, trim, append). */
+function simulate(slots, sel) {
+  const want = new Set(sel);
+  const out = slots.map((x) => (x != null && !want.has(x) ? null : x));
+  while (out.length && out[out.length - 1] == null) out.pop();
+  const have = new Set(out.filter((x) => x != null));
+  for (const o of sel) if (!have.has(o)) out.push(o);
+  return out;
+}
+function partName(name, cps, part) { return name + ' ' + ((part - 1) * cps + 1) + '-' + part * cps; }
+
+function syncSendDlg(updateText) {
+  const quickBtns = $('dsn-quick').children;
+  quick.forEach(([, n], i) => { quickBtns[i].disabled = n > SD.outputs; });
+  const selSet = new Set(SD.sel);
+  for (const c of SD.cells) setAttr(c, 'aria-pressed', selSet.has(+c.dataset.o) ? 'true' : 'false');
+  if (updateText) {
+    const ordered = SD.mode === 'new' ? SD.sel.slice().sort((a, b) => a - b) : SD.sel;
+    if (SD.mode === 'new') SD.sel = ordered;
+    $('dsn-list').value = runsInOrder(ordered);
+    setAttr($('dsn-list'), 'aria-invalid', null);
+    errText($('dsn-form'), '');
+  }
+  const pv = $('dsn-preview');
+  pv.textContent = '';
+  if (SD.mode === 'new') {
+    const name = $('dsn-name').value.trim() || 'Send';
+    const n = SD.sel.length;
+    if (!n) { pv.append('Choose at least one output.'); return; }
+    const parts = Math.ceil(n / 8);
+    const names = [];
+    let mb = 0;
+    for (let k = 1; k <= parts; k++) { names.push(partName(name, 8, k)); mb += streamMbps(Math.min(8, n - (k - 1) * 8)); }
+    pv.append('Sent as ' + plural(parts, 'network stream') + ': ' + names.join(', ') + ' (about ' + r1(mb) + ' Mbit/s).');
     return;
   }
-  const clash = ((state.status && state.status.rx) || []).filter((s) =>
-    s.first_channel <= last && s.first_channel + (s.channels || 0) - 1 >= first);
-  if (clash.length) {
-    setText(out, 'Writes inputs ' + fmtRange(first, n) + ', overlapping “' + clash.map((s) => s.name).join('”, “') + '”. Overlapping streams overwrite each other.');
-    out.classList.add('warn-t');
-  } else {
-    setText(out, 'Writes to device inputs ' + fmtRange(first, n) + '.');
-  }
-}
-
-async function onRxSubmit(e) {
-  e.preventDefault();
-  const err = $('dr-err');
-  err.hidden = true;
-  const fail = (msg) => { err.textContent = msg; err.hidden = false; };
-  const first = parseInt($('dr-first').value, 10);
-  if (!(first >= 1 && first <= MAX_CH)) { fail('First device input must be between 1 and 64.'); $('dr-first').focus(); return; }
-  const body = { first_channel: first, discovered_id: state.rxTarget.id };
-  const name = $('dr-name').value.trim();
-  if (name) body.name = name;
-  const ok = $('dr-ok');
-  ok.disabled = true;
-  try {
-    await api('POST', 'rx', body);
-    $('dlg-rx').close();
-    notify('rx', 'Receiving “' + (name || state.rxTarget.name || 'stream') + '”.', 'ok');
-  } catch (ex) {
-    fail('Could not receive: ' + ex.message);
-  } finally {
-    ok.disabled = false;
-    refreshAll();
-  }
-}
-
-// == channel map
-
-/** Build the 64-cell grid once, cells placed explicitly so label bands
- *  can overlay rows (16 columns, gap after 8). */
-function buildGrid(kind) {
-  const grid = $('grid-' + kind);
-  const cells = [];
-  for (let ch = 1; ch <= MAX_CH; ch++) {
-    const { row, col } = gridPos(ch);
-    const bar = el('i');
-    const cell = el('div', { class: 'cell' }, [
-      el('span', { class: 'n', text: String(ch) }),
-      el('span', { class: 'm' }, [bar]),
-    ]);
-    cell.style.gridRow = String(row);
-    cell.style.gridColumn = String(col);
-    cell.dataset.ch = String(ch);
-    grid.append(cell);
-    cells.push({ cell, bar, lv: -1, cls: -1, db: -120 });
-  }
-  // Hover: exact level and owner. Cells are aria-hidden (the legend
-  // serves assistive tech).
-  grid.addEventListener('mouseover', (e) => {
-    const c = e.target.closest('.cell');
-    if (!c) return;
-    const ch = +c.dataset.ch, rec = state[kind][ch - 1];
-    const owners = state.coverage[kind][ch - 1] || [];
-    const db = rec.db <= -120 ? '−∞' : rec.db.toFixed(1);
-    c.title = (kind === 'play' ? 'Output ' : 'Input ') + ch + '  ' + db + ' dBFS\n' +
-      (owners.length ? owners.map((o) => o.name).join(', ') : 'not routed');
-  });
-  state[kind] = cells;
-}
-
-function gridPos(ch) {
-  const i = ch - 1, row = Math.floor(i / 16) + 1, c = i % 16;
-  return { row, col: c < 8 ? c + 1 : c + 2 }; // column 9 is the group spacer
-}
-
-const mapStream = (kind) => (s, i) =>
-  ({ id: String(s.id), name: s.name, first: s.first_channel, n: s.channels, color: streamColor(kind, i), on: s.enabled });
-
-/** Recompute channel coverage; rebuilds bands only if routing changed. */
-function renderCoverage() {
-  const st = state.status || {};
-  const sets = {
-    play: (st.tx || []).map(mapStream('tx')),
-    rec: (st.rx || []).map(mapStream('rx')),
+  const s = SD.send;
+  const cps = num(s.channels_per_stream, 8);
+  const before = s.slots;
+  const after = simulate(before, SD.sel);
+  const lines = [];
+  const nParts = Math.ceil(before.length / cps);
+  const where = (pos) => {
+    const part = Math.ceil(pos / cps);
+    const pn = part <= nParts && s.streams[part - 1] ? s.streams[part - 1].name : partName(s.name, cps, part);
+    return part <= nParts ? pn + ' channel ' + (pos - (part - 1) * cps) : 'new stream ' + pn;
   };
-  for (const kind of ['play', 'rec']) {
-    const streams = sets[kind];
-    const key = JSON.stringify(streams);
-    if (key === state.coverKey[kind]) continue;
-    state.coverKey[kind] = key;
-    const cover = Array.from({ length: MAX_CH }, () => []);
-    for (const s of streams) for (let c = s.first; c < s.first + (s.n || 0) && c <= MAX_CH; c++) if (c >= 1) cover[c - 1].push(s);
-    state.coverage[kind] = cover;
-    state[kind].forEach((rec, i) => {
-      const owners = cover[i], o = owners[0];
-      rec.cell.classList.toggle('routed', !!o);
-      rec.cell.classList.toggle('multi', owners.length > 1);
-      rec.cell.classList.toggle('muted', !!o && !o.on);
-      rec.cell.dataset.sid = o ? owners.map((x) => x.id).join(' ') : '';
-      if (o) rec.cell.style.setProperty('--sc', 'var(--s' + o.color + ')');
-      else rec.cell.style.removeProperty('--sc');
-    });
-    buildBands(kind, streams);
-    buildLegend(kind, streams, cover);
+  for (let i = 0; i < Math.max(before.length, after.length); i++) {
+    const a = before[i], b = after[i];
+    if (a === b || (a == null && b == null)) continue;
+    const pos = i + 1;
+    let what;
+    if (b === undefined) what = 'Output ' + a + ' is removed';
+    else if (b == null) what = 'Output ' + a + ' becomes silent';
+    else if (a == null || a === undefined) what = 'Output ' + b;
+    else what = 'Output ' + a + ' becomes Output ' + b;
+    lines.push('Place ' + pos + ' (' + where(pos) + '): ' + what);
   }
-}
-
-/** Label bands: one per stream per grid row it touches. */
-function buildBands(kind, streams) {
-  const grid = $('grid-' + kind);
-  grid.querySelectorAll('.band').forEach((b) => b.remove());
-  for (const s of streams) {
-    let c = Math.max(1, s.first);
-    const end = Math.min(MAX_CH, s.first + (s.n || 0) - 1);
-    let firstBand = true;
-    while (c <= end) {
-      const rowEnd = Math.min(end, (Math.floor((c - 1) / 16) + 1) * 16);
-      const a = gridPos(c), b = gridPos(rowEnd);
-      const band = el('div', { class: 'band' + (s.on ? '' : ' muted') }, [
-        el('span', { text: firstBand ? s.name : '… ' + s.name }),
+  if (!SD.sel.length) pv.append('A send needs at least one channel. Delete the send instead.');
+  else if (!lines.length) pv.append('No changes.');
+  else {
+    pv.append(el('p', { text: 'New channels are added at the end, so everything already being received stays where it is. Removed outputs become silent places, so the other channels do not move.' }));
+    pv.append(el('ul', { class: 'chg' }, lines.map((l) => el('li', { text: l }))));
+  }
+  const empties = [];
+  before.forEach((x, i) => { if (x == null) empties.push(i + 1); });
+  if (empties.length) {
+    const free = [];
+    for (let o = 1; o <= SD.outputs; o++) if (!before.includes(o)) free.push(o);
+    pv.append(el('p', { text: 'Empty places' }));
+    pv.append(el('div', { class: 'fills' }, empties.map((pos) => {
+      const selId = 'fill-' + pos;
+      const sel = el('select', { id: selId, attrs: { 'aria-label': 'Output for empty place ' + pos } }, free.map((o) => el('option', { value: String(o), text: 'Output ' + o })));
+      return el('div', { class: 'fill' }, [
+        el('span', { text: 'Place ' + pos + ' (' + where(pos) + ')' }), sel,
+        el('button', { class: 'btn small', type: 'button', text: 'Fill…', disabled: !free.length || S.locked, onclick: () => fillPlace(s, pos, +sel.value, where(pos)) }),
       ]);
-      band.style.gridRow = String(a.row);
-      band.style.gridColumn = a.col + ' / ' + (b.col + 1);
-      band.style.setProperty('--sc', 'var(--s' + s.color + ')');
-      band.dataset.sid = s.id;
-      grid.append(band);
-      firstBand = false;
-      c = rowEnd + 1;
+    })));
+  }
+}
+function runsInOrder(list) {
+  const out = [];
+  for (let i = 0; i < list.length;) {
+    let j = i;
+    while (j + 1 < list.length && list[j + 1] === list[j] + 1) j++;
+    out.push(j > i ? list[i] + '-' + list[j] : String(list[i]));
+    i = j + 1;
+  }
+  return out.join(', ');
+}
+
+async function fillPlace(s, pos, output, where) {
+  const ok = await confirmDlg({ title: 'Fill an empty place', body: 'Put Output ' + output + ' in empty place ' + pos + '? Devices receiving ' + where + ' will hear it.', ok: 'Put it there' });
+  if (!ok) return;
+  try {
+    const r = await withConfirm('PATCH', 'sends/' + encodeURIComponent(s.id), { place: [{ position: pos, output }] });
+    SD.send = r;
+    SD.sel = r.slots.filter((x) => x != null);
+    syncSendDlg(true);
+    announce('Place ' + pos + ' now carries Output ' + output + '.');
+    pollSends.now();
+  } catch (e) { if (!e.cancelled && !e.handled) errText($('dsn-form'), e.message); }
+}
+
+$('dsn-cancel').addEventListener('click', () => $('dlg-send').close());
+$('dsn-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const form = $('dsn-form');
+  const r = parseChannels($('dsn-list').value, SD.outputs);
+  if (r.error) { errText(form, r.error); return; }
+  SD.sel = r.list;
+  try {
+    if (SD.mode === 'new') {
+      const name = $('dsn-name').value.trim();
+      if (!name) { errText(form, 'Please give the send a name.'); $('dsn-name').focus(); return; }
+      if (!SD.sel.length) { errText(form, 'Choose at least one output.'); return; }
+      const s = await withConfirm('POST', 'sends', { name, outputs: SD.sel });
+      announce('Created ' + (s && s.name ? s.name : name) + '.');
+    } else {
+      const s = SD.send;
+      const cur = new Set(s.slots.filter((x) => x != null));
+      const want = new Set(SD.sel);
+      const body = {};
+      const rem = [...cur].filter((o) => !want.has(o));
+      const add = SD.sel.filter((o) => !cur.has(o));
+      if (rem.length) body.remove_outputs = rem;
+      if (add.length) body.add_outputs = add;
+      if (!rem.length && !add.length) { $('dlg-send').close(); return; }
+      await withConfirm('PATCH', 'sends/' + encodeURIComponent(s.id), body);
+      announce('Saved the channels of ' + s.name + '.');
+    }
+    $('dlg-send').close();
+  } catch (err) {
+    if (!err.cancelled && !err.handled) errText(form, err.message);
+  }
+  pollSends.now(); refreshMatrix();
+});
+
+function sendMeters(play) {
+  for (const c of SD.cells) {
+    const lv = meterLevel(play[+c.dataset.o - 1]);
+    const bar = c.lastChild;
+    bar.style.width = Math.round(lv.h * 100) + '%';
+    bar.className = 'om' + (lv.cls ? ' ' + lv.cls : '');
+  }
+}
+
+// --- Advanced dialog
+
+let advSend = null;
+function openAdvanced(s) {
+  advSend = s;
+  setText($('da-title'), 'Advanced: ' + s.name);
+  $('da-cps').value = s.channels_per_stream;
+  errText($('da-form'), '');
+  renderAdvStreams();
+  openDlg($('dlg-adv'), $('da-cps'));
+}
+function renderAdvStreams() {
+  const s = advSend;
+  $('da-streams').tBodies[0].replaceChildren(...s.streams.map((st) => {
+    const name = el('input', { value: st.custom_name ? st.name : '', placeholder: st.name, maxLength: 128, attrs: { 'aria-label': 'Name of stream ' + st.part } });
+    const dest = el('input', { value: st.dest || '', placeholder: 'automatic', attrs: { 'aria-label': 'Address of stream ' + st.part, inputmode: 'decimal' } });
+    const port = el('input', { type: 'number', min: 1, max: 65535, value: st.port, attrs: { 'aria-label': 'Port of stream ' + st.part } });
+    const save = el('button', { class: 'btn small', type: 'button', text: 'Save', onclick: async () => {
+      const body = { name: name.value.trim() ? name.value.trim() : null, port: +port.value };
+      if (dest.value.trim() && dest.value.trim() !== st.dest) body.dest = dest.value.trim();
+      try {
+        advSend = await mutate('PATCH', 'sends/' + encodeURIComponent(s.id) + '/streams/' + st.part, body, { rev: false });
+        errText($('da-form'), '');
+        renderAdvStreams();
+        announce('Saved stream ' + st.part + '.');
+        pollSends.now();
+      } catch (e) { if (!e.handled) errText($('da-form'), e.message); }
+    } });
+    return el('tr', null, [el('td', null, [name]), el('td', null, [dest]), el('td', null, [port]), el('td', null, [save])]);
+  }));
+}
+$('da-cps-ok').addEventListener('click', async () => {
+  const v = +$('da-cps').value;
+  if (!(v >= 1 && v <= 8 && Math.floor(v) === v)) { errText($('da-form'), 'Channels per stream must be a whole number from 1 to 8.'); return; }
+  if (v === advSend.channels_per_stream) return;
+  if (!(await confirmDlg({ title: 'Change channels per stream?', body: 'Channels move to other network streams. Devices receiving ' + advSend.name + ' may need to be routed again.', ok: 'Change' }))) return;
+  try { advSend = await withConfirm('PATCH', 'sends/' + encodeURIComponent(advSend.id), { channels_per_stream: v }); renderAdvStreams(); errText($('da-form'), ''); announce('Channels per stream changed to ' + v + '.'); }
+  catch (e) { if (!e.cancelled && !e.handled) errText($('da-form'), e.message); }
+  pollSends.now();
+});
+$('da-compact').addEventListener('click', async () => {
+  if (!(await confirmDlg({ title: 'Tidy up ' + advSend.name + '?', body: 'Empty places are removed and the channels after them move up. Devices receiving ' + advSend.name + ' may need to be routed again.', ok: 'Tidy up' }))) return;
+  try { advSend = await mutate('POST', 'sends/' + encodeURIComponent(advSend.id) + '/compact', {}, { rev: false }); renderAdvStreams(); announce('Tidied up ' + advSend.name + '.'); }
+  catch (e) { if (!e.handled) errText($('da-form'), e.message); }
+  pollSends.now();
+});
+$('da-close').addEventListener('click', () => $('dlg-adv').close());
+$('da-form').addEventListener('submit', (e) => e.preventDefault());
+
+// ------------------------------------------------------------ Presets tab
+
+async function loadPresets() {
+  try { S.presets = await api('GET', 'presets'); renderPresets(); } catch (e) { toast(e.message, 'bad'); }
+}
+function renderPresets() {
+  const list = (S.presets && S.presets.presets) || [];
+  show($('pre-empty'), !list.length);
+  $('pre-tbl').tBodies[0].replaceChildren(...list.map((p) => el('tr', null, [
+    el('td', { text: p.name }),
+    el('td', { text: fmtDate(p.saved_unix_ms) }),
+    el('td', { class: 'num', text: String(p.routes) }),
+    el('td', { class: 'acts' }, [
+      el('button', { class: 'btn small', type: 'button', text: 'Load…', disabled: S.locked, attrs: { 'aria-label': 'Load ' + p.name }, onclick: () => loadPreset(p.name) }),
+      ' ',
+      el('button', { class: 'btn small', type: 'button', text: 'Replace with current routing', attrs: { 'aria-label': 'Replace ' + p.name + ' with current routing' }, onclick: () => savePreset(p.name, true) }),
+      ' ',
+      el('button', { class: 'btn small danger', type: 'button', text: 'Delete', attrs: { 'aria-label': 'Delete ' + p.name }, onclick: () => deletePreset(p.name) }),
+    ]),
+  ])));
+}
+function sourceName(key) {
+  const m = S.matrix;
+  const s = m && Array.isArray(m.sources) ? m.sources.find((x) => x.key === key) : null;
+  return s ? s.display_name + (s.host && !s.local ? ' (' + s.host + ')' : '') : key;
+}
+EA.sourceName = sourceName;
+function presetSummary(r) {
+  const changed = num(r.added, 0) + num(r.replaced, 0);
+  const removed = num(r.removed, 0);
+  const missing = Array.isArray(r.missing) ? r.missing : [];
+  const miss = [...new Set(missing.map((x) => x.source))];
+  const parts = [];
+  if (changed) parts.push(plural(changed, 'route') + ' change');
+  if (removed) parts.push(removed + (removed === 1 ? ' is' : ' are') + ' removed');
+  if (miss.length) parts.push(plural(miss.length, 'source') + (miss.length === 1 ? ' is' : ' are') + ' missing: ' + miss.map(sourceName).join(', '));
+  if (!parts.length) return 'Nothing changes: the routing already matches this preset.';
+  return parts.join(', ') + '.';
+}
+async function loadPreset(name) {
+  const path = 'presets/' + encodeURIComponent(name) + '/apply';
+  let dry;
+  try { dry = await api('POST', path, { dry_run: true }); } catch (e) { toast(e.message, 'bad'); return; }
+  if (!(await confirmDlg({ title: 'Load preset ' + name + '?', body: presetSummary(dry), ok: 'Load' }))) return;
+  try {
+    const r = await mutate('POST', path, {});
+    let rev = r && r.config_revision;
+    if (!rev) { try { rev = (await api('GET', 'routes')).config_revision; S.rev = rev; } catch (_) { rev = S.rev; } }
+    if (r && Array.isArray(r.before) && r.before.length && EA.matrix) EA.matrix.pushUndo(r.before, rev, 'load ' + name);
+    announce('Loaded preset ' + name + '. ' + presetSummary(r));
+  } catch (e) { if (!e.handled) toast(e.message, 'bad'); }
+  refreshMatrix();
+}
+async function savePreset(name, replace) {
+  if (!name) {
+    name = await promptDlg({ title: 'Save current routing as a preset', label: 'Preset name', max: 64, ok: 'Save',
+      submit: async (v) => {
+        if (v.includes('/')) return 'A preset name cannot contain "/".';
+        try { await api('POST', 'presets', { name: v }); return null; }
+        catch (e) {
+          if (e.status === 409) {
+            const ok = await confirmDlg({ title: 'Replace preset ' + v + '?', body: 'A preset called ' + v + ' already exists.', ok: 'Replace' });
+            if (!ok) return 'Choose another name.';
+            try { await api('POST', 'presets', { name: v, replace: true }); return null; } catch (e2) { return e2.message; }
+          }
+          return e.message;
+        }
+      } });
+    if (name) announce('Saved preset ' + name + '.');
+  } else if (replace) {
+    if (!(await confirmDlg({ title: 'Replace preset ' + name + '?', body: 'The preset is overwritten with the current routing.', ok: 'Replace' }))) return;
+    try { await api('POST', 'presets', { name, replace: true }); announce('Replaced preset ' + name + '.'); } catch (e) { toast(e.message, 'bad'); }
+  }
+  loadPresets();
+}
+async function deletePreset(name) {
+  if (!(await confirmDlg({ title: 'Delete preset ' + name + '?', body: 'The routes themselves do not change.', ok: 'Delete', danger: true }))) return;
+  try { await api('DELETE', 'presets/' + encodeURIComponent(name)); announce('Deleted preset ' + name + '.'); } catch (e) { toast(e.message, 'bad'); }
+  loadPresets();
+}
+$('pre-save').addEventListener('click', () => savePreset(null, false));
+
+// ------------------------------------------------------------ Settings tab
+
+async function loadNames() {
+  try { S.names = await api('GET', 'channel-names'); } catch (_) { /* keep old */ }
+  return S.names;
+}
+async function loadSettings() {
+  const [cfg, ifs] = await Promise.all([
+    api('GET', 'config').catch(() => null),
+    api('GET', 'interfaces').catch(() => null),
+    loadNames(),
+  ]);
+  if (cfg) S.config = cfg;
+  if (Array.isArray(ifs)) S.interfaces = ifs;
+  renderSettings();
+}
+const CH_PRESETS = [[2, 2], [8, 8], [16, 16], [32, 32], [64, 64], [128, 128], [256, 256]];
+const LAT_PRESETS = [3, 5, 10, 20, 50];
+$('set-ch-presets').replaceChildren(...CH_PRESETS.map(([o, i]) => el('button', {
+  class: 'btn small', type: 'button', text: o + ' x ' + i + (o === 64 ? ' (default)' : ''),
+  onclick: () => { $('set-ch-out').value = o; $('set-ch-in').value = i; },
+})));
+$('set-lat-presets').replaceChildren(...LAT_PRESETS.map((v) => el('button', {
+  class: 'btn small', type: 'button', text: v + ' ms' + (v === 5 ? ' (default)' : ''), attrs: { 'aria-pressed': 'false', 'data-v': v },
+  onclick: () => { $('set-lat-in').value = v; latWarn(); },
+})));
+
+function renderSettings() {
+  const cfg = S.config, st = S.status;
+  const nameIn = $('set-name-in');
+  if (document.activeElement !== nameIn) nameIn.value = (cfg && cfg.device_name) || (st && st.device_name) || '';
+  // Interfaces.
+  const sel = $('set-if');
+  if (document.activeElement !== sel) {
+    const cur = cfg ? cfg.interface || '' : '';
+    const opts = [el('option', { value: '', text: 'Automatic' + (st && st.interface ? ' (now ' + st.interface + ')' : '') })];
+    for (const i of S.interfaces || []) opts.push(el('option', { value: i.name, text: i.name + (i.ip ? ' ' + i.ip : '') + (i.wireless ? ' (Wi-Fi)' : '') + (i.loopback ? ' (this Mac only)' : '') }));
+    if (cur && !(S.interfaces || []).some((i) => i.name === cur)) opts.push(el('option', { value: cur, text: cur + ' (not available)' }));
+    sel.replaceChildren(...opts);
+    sel.value = cur;
+  }
+  if (cfg && cfg.ptp && document.activeElement !== $('set-ptp')) $('set-ptp').value = cfg.ptp.mode || 'auto';
+  const c = (st && st.clock) || {};
+  const facts = [['Clock', clockWords(c).text], ['Leader', c.gm_identity || '-'], ['This Mac', c.identity || '-']];
+  if (c.role === 'follower') facts.push(['Offset', c.offset_ns != null ? Math.round(c.offset_ns / 100) / 10 + ' µs' : '-']);
+  $('set-clock').replaceChildren(...facts.flatMap(([k, v]) => [el('dt', { text: k }), el('dd', { text: v })]));
+  renderNames();
+  // Sources added by SDP.
+  const man = ((S.matrix && S.matrix.sources) || []).filter((s) => s.manual && !s.local);
+  show($('set-manual-empty'), !man.length);
+  $('set-manual').replaceChildren(...man.map((s) => el('li', null, [
+    el('span', { text: s.display_name + (s.host ? ' (' + s.host + ')' : '') + (s.present ? '' : ', waiting for source') }),
+    el('button', { class: 'btn small danger', type: 'button', text: 'Forget', disabled: S.locked, onclick: () => EA.matrix && EA.matrix.forget(s.key) }),
+  ])));
+  setText($('set-node'), (st && st.node_id) || '-');
+  $('set-ident-adv').open = $('set-ident-adv').open || !!(st && st.node_id_conflict);
+  renderDevice();
+}
+
+function renderDevice() {
+  const d = S.device;
+  if (!d) return;
+  const outIn = $('set-ch-out'), inIn = $('set-ch-in');
+  const form = $('set-ch');
+  if (!form.contains(document.activeElement) && !form.dataset.dirty) { outIn.value = d.outputs; inIn.value = d.inputs; }
+  const ca = d.core_audio || {};
+  let now = 'Configured: ' + d.outputs + ' outputs, ' + d.inputs + ' inputs.';
+  if (d.running && (d.running.outputs !== d.outputs || d.running.inputs !== d.inputs)) now += ' Running: ' + d.running.outputs + ' x ' + d.running.inputs + '.';
+  now += ca.connected ? ' Audio device: ' + ca.outputs + ' outputs, ' + ca.inputs + ' inputs' + (ca.in_sync ? '.' : ', updating.') : ' The audio device is not connected right now.';
+  setText($('set-ch-now'), now);
+  const lat = $('set-lat');
+  if (!lat.contains(document.activeElement) && !lat.dataset.dirty) $('set-lat-in').value = d.rx_latency_ms;
+  for (const b of $('set-lat-presets').children) setAttr(b, 'aria-pressed', +b.dataset.v === d.rx_latency_ms ? 'true' : 'false');
+  const L = d.latency || {};
+  setText($('set-lat-apps'), 'Now ' + fmtMs(d.rx_latency_ms) + ' ms. Apps see ' + num(L.input_ms, 0).toFixed(1) + ' ms input and ' + num(L.output_ms, 0).toFixed(1) + ' ms output delay, plus their own buffer.');
+  latWarn();
+  const play = $('set-play');
+  if (!play.contains(document.activeElement) && !play.dataset.dirty) $('set-play-in').value = d.playout_latency_ms;
+}
+function latWarn() {
+  const v = parseFloat($('set-lat-in').value);
+  const w = $('set-lat-warn');
+  const low = isFinite(v) && v < 3 && v >= 0.25;
+  setText(w, low ? 'Below 3 ms, audio from EtherAudio Macs and Dante devices cannot arrive in time and those inputs stay silent.' : '');
+  show(w, low);
+}
+for (const f of ['set-ch', 'set-lat', 'set-play']) $(f).addEventListener('input', () => { $(f).dataset.dirty = '1'; if (f === 'set-lat') latWarn(); });
+
+function renderNames() {
+  const st = S.status;
+  if (!st || !S.names) return;
+  const fill = (grid, kind, count) => {
+    if (grid.contains(document.activeElement)) return;
+    const names = S.names[kind] || {};
+    if (grid.dataset.n === String(count) && grid.dataset.v === JSON.stringify(names)) return;
+    grid.dataset.n = String(count);
+    grid.dataset.v = JSON.stringify(names);
+    const word = kind === 'outputs' ? 'Output' : 'Input';
+    const kids = [];
+    for (let i = 1; i <= count; i++) {
+      const inp = el('input', { value: names[String(i)] || '', maxLength: 32, attrs: { 'aria-label': word + ' ' + i + ' name', 'data-i': i } });
+      inp.addEventListener('change', () => saveName(kind, i, inp));
+      kids.push(el('label', null, [el('span', { text: (kind === 'outputs' ? 'Out ' : 'In ') + i }), inp]));
+    }
+    grid.replaceChildren(...kids);
+  };
+  fill($('set-names-out-grid'), 'outputs', num(st.channels_play, 64));
+  fill($('set-names-in-grid'), 'inputs', num(st.channels_rec, 64));
+}
+async function saveName(kind, i, inp) {
+  const v = inp.value.trim();
+  try {
+    S.names = await api('PUT', 'channel-names', { [kind]: { [i]: v } });
+    announce((kind === 'outputs' ? 'Output ' : 'Input ') + i + (v ? ' named ' + v + '.' : ' name removed.'));
+    if (kind === 'inputs') refreshMatrix();
+  } catch (e) { toast(e.message, 'bad'); }
+}
+EA.saveName = async (kind, i, v) => { S.names = await api('PUT', 'channel-names', { [kind]: { [i]: v } }); };
+
+$('set-name').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const v = $('set-name-in').value.trim();
+  if (!v) { errText($('set-name'), 'Please enter a name.'); return; }
+  try {
+    const cfg = await api('GET', 'config');
+    cfg.device_name = v;
+    S.config = await mutate('PUT', 'config', stripCfg(cfg), { rev: false });
+    errText($('set-name'), '');
+    announce('This Mac is now called ' + v + ' on the network.');
+    pollStatus.now(); refreshMatrix();
+  } catch (err) { if (!err.handled) errText($('set-name'), err.message); }
+});
+/** PUT /api/v1/config takes the config as GET returns it. */
+function stripCfg(cfg) { const c = Object.assign({}, cfg); delete c.if_revision; return c; }
+
+$('set-ch').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const form = $('set-ch');
+  const o = +$('set-ch-out').value, i = +$('set-ch-in').value;
+  for (const [v, w, inp] of [[o, 'Outputs', $('set-ch-out')], [i, 'Inputs', $('set-ch-in')]]) {
+    if (!(v >= 1 && v <= 256 && Math.floor(v) === v)) { errText(form, w + ' must be a whole number from 1 to 256.'); setAttr(inp, 'aria-invalid', 'true'); inp.focus(); return; }
+    setAttr(inp, 'aria-invalid', null);
+  }
+  errText(form, '');
+  const d = S.device || {};
+  if (o === d.outputs && i === d.inputs) { delete form.dataset.dirty; announce('The device already has ' + o + ' outputs and ' + i + ' inputs.'); return; }
+  const ok = await confirmDlg({ title: 'Change the device size?', body: 'Change EtherAudio to ' + plural(o, 'output') + ' and ' + plural(i, 'input') + '? EtherAudio restarts and the audio device changes size. Audio stops for a few seconds. Apps using EtherAudio may need to be restarted.', ok: 'Change' });
+  if (!ok) return;
+  await putChannels(o, i, false);
+});
+async function putChannels(o, i, prune) {
+  const form = $('set-ch');
+  try {
+    const r = await mutate('PUT', 'device/channels', { outputs: o, inputs: i, prune }, { rev: false });
+    delete form.dataset.dirty;
+    S.device = r;
+    if (r && r.restart_pending) { S.restartWant = { outputs: o, inputs: i }; S.restartSince = Date.now(); show($('b-restart'), true); show($('b-done'), false); announce('EtherAudio is restarting to change the channel count.'); }
+    renderDevice();
+  } catch (e) {
+    if (e.status === 409 && e.data && e.data.conflicts) {
+      const c = e.data.conflicts;
+      const items = [];
+      if (c.routes && c.routes.length) items.push(plural(c.routes.length, 'route') + ' into ' + (c.routes.length === 1 ? 'input ' : 'inputs ') + runs(c.routes));
+      const sendName = (id) => { const x = ((S.sends && S.sends.sends) || []).find((y) => y.id === id); return x ? x.name : id; };
+      for (const so of c.send_outputs || []) items.push('Send ' + sendName(so.send) + ': ' + (so.outputs.length === 1 ? 'output ' : 'outputs ') + runs(so.outputs));
+      if (c.names && (c.names.outputs || c.names.inputs)) items.push(plural(num(c.names.outputs, 0) + num(c.names.inputs, 0), 'channel name'));
+      const ok = await confirmDlg({ title: 'Some channels would no longer exist', body: [e.message, el('ul', { class: 'plan' }, items.map((t) => el('li', { text: t })))], ok: 'Remove them and apply', danger: true });
+      if (ok) return putChannels(o, i, true);
+    } else if (!e.handled) errText(form, e.message);
+  }
+}
+
+$('set-lat').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const v = parseFloat($('set-lat-in').value);
+  if (!(isFinite(v) && v >= 0.25 && v <= 100)) { errText($('set-lat'), 'The receive buffer must be between 0.25 and 100 ms.'); setAttr($('set-lat-in'), 'aria-invalid', 'true'); return; }
+  setAttr($('set-lat-in'), 'aria-invalid', null);
+  await putLatency({ rx_latency_ms: v }, $('set-lat'), 'Receive buffer set to ' + fmtMs(v) + ' ms.');
+});
+$('set-play').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const v = parseFloat($('set-play-in').value);
+  if (!(isFinite(v) && v >= 0 && v <= 100)) { errText($('set-play'), 'The delay at the receiving device must be between 0 and 100 ms.'); setAttr($('set-play-in'), 'aria-invalid', 'true'); return; }
+  setAttr($('set-play-in'), 'aria-invalid', null);
+  await putLatency({ playout_latency_ms: v }, $('set-play'), 'Delay at the receiving device set to ' + fmtMs(v) + ' ms.');
+});
+async function putLatency(body, form, msg) {
+  try {
+    S.device = await mutate('PUT', 'device/latency', body, { rev: false });
+    delete form.dataset.dirty;
+    errText(form, '');
+    renderDevice();
+    announce(msg + (S.device.warning ? ' ' + S.device.warning : ''));
+    pollStatus.now(); refreshMatrix();
+  } catch (e) { if (!e.handled) errText(form, e.message); }
+}
+$('set-lock').addEventListener('change', () => putLock($('set-lock').checked));
+$('set-net').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  try {
+    const cfg = await api('GET', 'config');
+    const iface = $('set-if').value, mode = $('set-ptp').value;
+    if (cfg.interface === iface && cfg.ptp && cfg.ptp.mode === mode) return;
+    cfg.interface = iface;
+    cfg.ptp = Object.assign({}, cfg.ptp, { mode });
+    S.config = await mutate('PUT', 'config', stripCfg(cfg), { rev: false });
+    errText($('set-net'), '');
+    announce('Saved. EtherAudio restarts if the network interface changes.');
+  } catch (err) { if (!err.handled) errText($('set-net'), err.message); }
+});
+$('set-node-new').addEventListener('click', async () => {
+  const ok = await confirmDlg({ title: 'Make a new identity?', body: "Other Macs will see this Mac's sends as new sources and their routes to this Mac must be set up again. Do this only on a Mac that was copied from another one.", ok: 'Make a new identity', danger: true });
+  if (!ok) return;
+  try { const r = await mutate('POST', 'node-id/regenerate', { confirm: true }, { rev: false }); announce('New identity ' + (r && r.node_id ? r.node_id : '') + '.'); pollStatus.now(); refreshMatrix(); }
+  catch (e) { if (!e.handled) toast(e.message, 'bad'); }
+});
+$('b-conflict-go').addEventListener('click', () => { setTimeout(() => { $('set-ident-adv').open = true; $('set-node-new').focus(); }, 50); });
+
+// --- Add a source from SDP
+function openSdp() {
+  $('ds-text').value = '';
+  $('ds-label').value = '';
+  $('ds-file').value = '';
+  errText($('ds-form'), '');
+  openDlg($('dlg-sdp'), $('ds-text'));
+}
+EA.openSdp = openSdp;
+document.addEventListener('click', (e) => { if (e.target.closest('[data-add-sdp]')) openSdp(); if (e.target.closest('[data-unlock]')) putLock(false); });
+$('ds-file').addEventListener('change', async () => {
+  const f = $('ds-file').files[0];
+  if (f) $('ds-text').value = (await f.text()).slice(0, 8192);
+});
+$('ds-cancel').addEventListener('click', () => $('dlg-sdp').close());
+$('ds-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const sdp = $('ds-text').value.trim();
+  if (!sdp) { errText($('ds-form'), 'Paste the SDP text first.'); return; }
+  const body = { sdp: sdp + '\r\n' };
+  if ($('ds-label').value.trim()) body.label = $('ds-label').value.trim();
+  try {
+    const s = await mutate('POST', 'sources', body, { rev: false });
+    $('dlg-sdp').close();
+    announce('Added source ' + (s && s.display_name ? s.display_name : '') + '.');
+    refreshMatrix();
+  } catch (err) { if (!err.handled) errText($('ds-form'), err.message); }
+});
+
+// ------------------------------------------------------------ Status tab
+
+function renderStatusTab() {
+  const st = S.status;
+  if (!st) return;
+  const P = num(st.channels_play, 0), R = num(st.channels_rec, 0);
+  const sent = new Set();
+  for (const t of st.tx || []) if (t.enabled) for (const o of t.outputs || []) if (o != null) sent.add(o);
+  const recv = new Set();
+  for (const i of (S.matrix && S.matrix.inputs) || []) if (i.route) recv.add(i.input);
+  buildMap($('map-play'), P, sent, 'Out');
+  buildMap($('map-rec'), R, recv, 'In');
+  setText($('map-play-sum'), plural(sent.size, 'output') + ' of ' + P + ' sent.');
+  setText($('map-rec-sum'), plural(recv.size, 'input') + ' of ' + R + ' receiving a route.');
+  const txRows = (st.tx || []).map((t) => el('tr', null, [
+    el('td', { text: t.name }),
+    el('td', { class: 'mono', text: t.dest + ':' + t.port }),
+    el('td', { class: 'num', text: fmtInt(t.packets) }),
+    el('td', { class: 'num', text: fmtInt(t.underruns) }),
+    el('td', { class: 'num', text: fmtInt(t.start_silence) }),
+    el('td', { class: 'num', text: fmtInt(t.skipped) }),
+    el('td', { class: 'num', text: fmtInt(t.send_errors) }),
+    el('td', { class: 'num', text: String(r1(num(t.bandwidth_mbps, 0))) }),
+    el('td', { class: t.error ? 'st-bad' : t.warning ? 'st-warn' : '', text: t.error ? 'Error: ' + t.error : t.warning ? 'Warning: ' + t.warning : t.enabled ? 'Sending' : 'Off' }),
+  ]));
+  $('st-tx').tBodies[0].replaceChildren(...txRows);
+  const rx = st.rx || [];
+  show($('st-rx-empty'), !rx.length);
+  show($('st-rx-wrap'), rx.length > 0);
+  $('st-rx').tBodies[0].replaceChildren(...rx.map((r) => el('tr', null, [
+    el('td', { text: r.name + (r.stale ? ' (stored, waiting)' : '') }),
+    el('td', { text: runs(r.inputs || []) || '-' }),
+    el('td', { class: r.error ? 'st-bad' : '', text: r.error ? 'Error: ' + r.error : stateWord(r.state) }),
+    ...['packets', 'written', 'lost', 'late', 'early', 'malformed', 'foreign'].map((k) => el('td', { class: 'num', text: fmtInt(r[k]) })),
+  ])));
+  const facts = [
+    ['Version', st.version], ['Uptime', fmtDuration(st.uptime_s)], ['Device', P + ' outputs, ' + R + ' inputs at ' + (num(st.sample_rate, 48000) / 1000) + ' kHz'],
+    ['Receive buffer', fmtMs(st.rx_latency_ms) + ' ms'], ['Delay at the receiving device', fmtMs(st.playout_latency_ms) + ' ms'],
+    ['Sent', 'about ' + r1(num(st.tx_bandwidth_mbps, 0)) + ' Mbit/s'],
+    ['Routes', st.routes ? st.routes.total + ' (' + ['receiving', 'out_of_time', 'no_audio', 'waiting', 'connecting', 'error'].filter((k) => st.routes[k]).map((k) => st.routes[k] + ' ' + stateWord(k).toLowerCase()).join(', ') + ')' : '-'],
+    ['Network', [st.interface, st.ip].filter(Boolean).join(' ')], ['Identity', st.node_id || '-'],
+  ];
+  $('st-facts').replaceChildren(...facts.flatMap(([k, v]) => [el('dt', { text: k }), el('dd', { text: v == null ? '-' : String(v) })]));
+}
+const STATE_WORDS = { receiving: 'Receiving', connecting: 'Connecting', waiting: 'Waiting for source', no_audio: 'No audio arriving', out_of_time: 'Out of time', error: 'Error', available: 'Available' };
+function stateWord(s) { return STATE_WORDS[s] || (s ? String(s) : '-'); }
+EA.stateWord = stateWord;
+
+function buildMap(box, n, on, word) {
+  if (box.childElementCount !== n) {
+    const kids = [];
+    for (let i = 1; i <= n; i++) kids.push(el('div', { class: 'cm', title: word + ' ' + i }, [el('b', { text: String(i) }), el('i')]));
+    box.replaceChildren(...kids);
+  }
+  for (let i = 0; i < n; i++) box.children[i].classList.toggle('on', on.has(i + 1));
+}
+function renderMapMeters(play, rec) {
+  for (const [box, vals] of [[$('map-play'), play], [$('map-rec'), rec]]) {
+    for (let i = 0; i < box.children.length; i++) {
+      const lv = meterLevel(vals[i]);
+      const bar = box.children[i].lastChild;
+      bar.style.height = Math.round(lv.h * 26) + 'px';
+      bar.className = lv.cls;
     }
   }
 }
 
-function buildLegend(kind, streams, cover) {
-  const ul = $('legend-' + kind);
-  ul.textContent = '';
-  const word = kind === 'play' ? 'Out ' : 'In ';
-  for (const s of streams) {
-    const shared = [];
-    for (let c = s.first; c < s.first + s.n && c <= MAX_CH; c++) if (cover[c - 1].length > 1) shared.push(c);
-    const li = el('li', { tabIndex: 0 }, [
-      el('span', { class: 'sw-color', attrs: { 'aria-hidden': 'true' } }),
-      el('span', { class: 'lg-name', text: s.name }),
-      el('span', { class: 'mono lg-range', text: fmtRange(s.first, s.n, word) }),
-      !s.on ? el('span', { class: 'lg-flag', text: 'off' }) : null,
-      shared.length ? el('span', { class: 'lg-flag warn-t', text: 'shared ' + fmtRange(shared[0], shared.length) }) : null,
-    ]);
-    li.style.setProperty('--sc', 'var(--s' + s.color + ')');
-    li.addEventListener('mouseenter', () => highlight(kind, s.id));
-    li.addEventListener('mouseleave', () => highlight(kind, null));
-    li.addEventListener('focus', () => highlight(kind, s.id));
-    li.addEventListener('blur', () => highlight(kind, null));
-    ul.append(li);
-  }
-  if (!streams.length) {
-    ul.append(el('li', { class: 'lg-empty', text: kind === 'play' ? 'No outputs are transmitted.' : 'No inputs are fed from the network.' }));
-  }
-}
-
-function highlight(kind, id) {
-  const grid = $('grid-' + kind);
-  grid.classList.toggle('hl', !!id);
-  for (const n of grid.children) {
-    n.classList.toggle('lit', !!id && (n.dataset.sid || '').split(' ').indexOf(id) >= 0);
-  }
-}
-
-/** dBFS to bar fraction (−60..0 → 0..1) and colour class. Every 250 ms;
- *  touches the DOM only for changed cells. */
-function renderMeters(m) {
-  for (const kind of ['play', 'rec']) {
-    const arr = m && Array.isArray(m[kind]) ? m[kind] : null;
-    const cells = state[kind];
-    for (let i = 0; i < cells.length; i++) {
-      const r = cells[i];
-      const db = arr && typeof arr[i] === 'number' ? arr[i] : -120;
-      r.db = db;
-      const lv = db <= METER_FLOOR_DB ? 0 : db >= 0 ? 1 : (db - METER_FLOOR_DB) / -METER_FLOOR_DB;
-      if (Math.abs(lv - r.lv) > 0.003) { r.bar.style.transform = 'scaleX(' + lv.toFixed(3) + ')'; r.lv = lv; }
-      const cls = db >= -3 ? 3 : db >= -18 ? 2 : db > METER_FLOOR_DB ? 1 : 0;
-      if (cls !== r.cls) { r.bar.className = 'l' + cls; r.cell.classList.toggle('has-sig', cls > 0); r.cls = cls; }
-    }
-  }
-}
-
-// == init
+// ------------------------------------------------------------ init
 
 function init() {
-  buildGrid('play');
-  buildGrid('rec');
-  renderCoverage();
-  renderMeters(null);
-
-  $('form-tx').addEventListener('submit', onAddTx);
-  for (const id of ['tx-first', 'tx-chans', 'tx-dest', 'tx-port']) {
-    $(id).addEventListener('input', () => { if (id === 'tx-first') $('tx-first').dataset.touched = '1'; $('tx-err').hidden = true; updateTxPreview(); });
-  }
-  $('form-tx').addEventListener('reset', () => setTimeout(updateTxDefaults, 0));
-
-  $('form-rx').addEventListener('submit', onRxSubmit);
-  $('dr-first').addEventListener('input', updateRxPreview);
-  $('dr-cancel').addEventListener('click', () => $('dlg-rx').close());
-
-  pollStatus.start();
-  pollDisc.start();
-  pollMeters.start();
+  const tablist = document.querySelector('.tabs');
+  tablist.addEventListener('click', (e) => { const t = e.target.closest('[role="tab"]'); if (t) selectTab(t.dataset.tab); });
+  tablist.addEventListener('keydown', (e) => {
+    const i = TABS.indexOf(S.tab);
+    const j = { ArrowRight: i + 1, ArrowLeft: i - 1, Home: 0, End: TABS.length - 1 }[e.key];
+    if (j === undefined) return;
+    e.preventDefault();
+    selectTab(TABS[(j + TABS.length) % TABS.length], true);
+  });
+  window.addEventListener('hashchange', () => selectTab(location.hash.slice(1)));
+  $('lock-btn').addEventListener('click', () => putLock(!S.locked));
+  $('send-new').addEventListener('click', () => { loadNames(); openSendDlg(null); });
+  $('b-done-x').addEventListener('click', () => show($('b-done'), false));
+  // Below 720 px the wordmark is hidden; the symbol then carries the name.
+  const mq = window.matchMedia('(max-width: 719px)');
+  const alt = () => setAttr($('brand-symbol'), 'alt', mq.matches ? 'EtherAudio' : '');
+  alt();
+  if (mq.addEventListener) mq.addEventListener('change', alt);
+  setLocked(false);
+  if (EA.matrix) EA.matrix.init();
+  selectTab(location.hash.slice(1) || 'receive');
+  for (const p of ALL_POLLS) p.start();
+  loadNames();
 }
-
-if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
-else init();
+document.addEventListener('DOMContentLoaded', init);
+EA.reloadStatus = () => pollStatus.now();
+EA.reloadSends = () => pollSends.now();
 })();

@@ -352,7 +352,14 @@ mod tests {
         entry_map(channels, &map, group)
     }
 
-    fn packet_ssrc(seq: u16, ts: u32, channels: usize, frames: usize, value: f32, ssrc: u32) -> Vec<u8> {
+    fn packet_ssrc(
+        seq: u16,
+        ts: u32,
+        channels: usize,
+        frames: usize,
+        value: f32,
+        ssrc: u32,
+    ) -> Vec<u8> {
         let samples: Vec<f32> = (0..channels * frames)
             .map(|i| value * (1.0 + (i % channels) as f32) / channels as f32)
             .collect();
@@ -410,29 +417,80 @@ mod tests {
         assert_eq!(h.rec_written_until.load(Acquire), at + 48);
         // Gap of two packets, then a duplicate.
         let ts2 = ts.wrapping_add(48 * 3);
-        handle_packet(&e, &packet(13, ts2, 2, 48, 0.25), &d, m_now, 240, 8, h, &rec);
+        handle_packet(
+            &e,
+            &packet(13, ts2, 2, 48, 0.25),
+            &d,
+            m_now,
+            240,
+            8,
+            h,
+            &rec,
+        );
         assert_eq!(
-            handle_packet(&e, &packet(13, ts2, 2, 48, 0.25), &d, m_now, 240, 9, h, &rec),
+            handle_packet(
+                &e,
+                &packet(13, ts2, 2, 48, 0.25),
+                &d,
+                m_now,
+                240,
+                9,
+                h,
+                &rec
+            ),
             PacketOutcome::Duplicate
         );
         let s = e.rt.counters.snapshot();
-        assert_eq!((s.packets, s.lost, s.late, s.early, s.malformed), (2, 2, 0, 0, 0));
-        assert_eq!((s.written, s.last_written_host_ns, s.last_rx_host_ns), (2, 8, 8));
+        assert_eq!(
+            (s.packets, s.lost, s.late, s.early, s.malformed),
+            (2, 2, 0, 0, 0)
+        );
+        assert_eq!(
+            (s.written, s.last_written_host_ns, s.last_rx_host_ns),
+            (2, 8, 8)
+        );
         // Late: lands before M_now.
         let late_ts = (m_now - 1000) as u32;
         assert_eq!(
-            handle_packet(&e, &packet(14, late_ts, 2, 48, 0.1), &d, m_now, 240, 9, h, &rec),
+            handle_packet(
+                &e,
+                &packet(14, late_ts, 2, 48, 0.1),
+                &d,
+                m_now,
+                240,
+                9,
+                h,
+                &rec
+            ),
             PacketOutcome::Late
         );
         // Early: ends beyond M_now + latency + 480.
         let early_ts = (m_now + 480 - 47) as u32;
         assert_eq!(
-            handle_packet(&e, &packet(15, early_ts, 2, 48, 0.1), &d, m_now, 240, 9, h, &rec),
+            handle_packet(
+                &e,
+                &packet(15, early_ts, 2, 48, 0.1),
+                &d,
+                m_now,
+                240,
+                9,
+                h,
+                &rec
+            ),
             PacketOutcome::Early
         );
         let ok_ts = (m_now + 480 - 48) as u32;
         assert!(matches!(
-            handle_packet(&e, &packet(16, ok_ts, 2, 48, 0.1), &d, m_now, 240, 9, h, &rec),
+            handle_packet(
+                &e,
+                &packet(16, ok_ts, 2, 48, 0.1),
+                &d,
+                m_now,
+                240,
+                9,
+                h,
+                &rec
+            ),
             PacketOutcome::Written { .. }
         ));
         // Malformed: payload of another frame count.
@@ -455,7 +513,16 @@ mod tests {
         maintain_rec_ring(h, &rec, m, 1, &mut RecState::default());
         let d = info(Ipv4Addr::LOCALHOST);
         assert_eq!(
-            handle_packet(&e, &packet(1, (m - 48) as u32, 2, 48, 0.5), &d, m, 240, 1, h, &rec),
+            handle_packet(
+                &e,
+                &packet(1, (m - 48) as u32, 2, 48, 0.5),
+                &d,
+                m,
+                240,
+                1,
+                h,
+                &rec
+            ),
             PacketOutcome::Malformed
         );
         for ch in 0..8 {
@@ -479,22 +546,58 @@ mod tests {
         let ok = info_from(Ipv4Addr::LOCALHOST, [10, 0, 0, 9]);
         let ms = 1_000_000u64;
         assert!(matches!(
-            handle_packet(&e, &packet_ssrc(1, ts, 1, 48, 0.5, 7), &ok, m, 240, ms, h, &rec),
+            handle_packet(
+                &e,
+                &packet_ssrc(1, ts, 1, 48, 0.5, 7),
+                &ok,
+                m,
+                240,
+                ms,
+                h,
+                &rec
+            ),
             PacketOutcome::Written { .. }
         ));
         // A second SSRC interleaved is dropped.
         assert_eq!(
-            handle_packet(&e, &packet_ssrc(50, ts, 1, 48, 0.5, 8), &ok, m, 240, ms + 1, h, &rec),
+            handle_packet(
+                &e,
+                &packet_ssrc(50, ts, 1, 48, 0.5, 8),
+                &ok,
+                m,
+                240,
+                ms + 1,
+                h,
+                &rec
+            ),
             PacketOutcome::Foreign
         );
         assert!(matches!(
-            handle_packet(&e, &packet_ssrc(2, ts + 48, 1, 48, 0.5, 7), &ok, m + 48, 240, ms + 1_000_000, h, &rec),
+            handle_packet(
+                &e,
+                &packet_ssrc(2, ts + 48, 1, 48, 0.5, 7),
+                &ok,
+                m + 48,
+                240,
+                ms + 1_000_000,
+                h,
+                &rec
+            ),
             PacketOutcome::Written { .. }
         ));
         // After 200 ms without the locked SSRC the new one is accepted.
         let later = ms + 1_000_000 + SSRC_RELOCK_NS;
         assert!(matches!(
-            handle_packet(&e, &packet_ssrc(900, ts + 96, 1, 48, 0.5, 8), &ok, m + 96, 240, later, h, &rec),
+            handle_packet(
+                &e,
+                &packet_ssrc(900, ts + 96, 1, 48, 0.5, 8),
+                &ok,
+                m + 96,
+                240,
+                later,
+                h,
+                &rec
+            ),
             PacketOutcome::Written { .. }
         ));
         let s = e.rt.counters.snapshot();
@@ -502,7 +605,16 @@ mod tests {
         // Clearing the filter accepts any sender with the locked SSRC.
         e.rt.set_origin_filter(None);
         assert!(matches!(
-            handle_packet(&e, &packet_ssrc(901, ts + 144, 1, 48, 0.5, 8), &d, m + 144, 240, later + 1, h, &rec),
+            handle_packet(
+                &e,
+                &packet_ssrc(901, ts + 144, 1, 48, 0.5, 8),
+                &d,
+                m + 144,
+                240,
+                later + 1,
+                h,
+                &rec
+            ),
             PacketOutcome::Written { .. }
         ));
     }
@@ -515,7 +627,16 @@ mod tests {
         let e = entry(1, 0, Some(g));
         let p = packet(1, 100, 1, 48, 0.5);
         assert_eq!(
-            handle_packet(&e, &p, &info(Ipv4Addr::new(239, 69, 9, 8)), 200, 240, 1, h, &rec),
+            handle_packet(
+                &e,
+                &p,
+                &info(Ipv4Addr::new(239, 69, 9, 8)),
+                200,
+                240,
+                1,
+                h,
+                &rec
+            ),
             PacketOutcome::Ignored
         );
         assert!(matches!(

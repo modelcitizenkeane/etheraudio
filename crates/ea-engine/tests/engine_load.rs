@@ -38,8 +38,12 @@ fn thread_cpu(pid: u32) -> Vec<(String, f64)> {
     let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
     let mut out = Vec::new();
     for t in dir.flatten() {
-        let Ok(stat) = std::fs::read_to_string(t.path().join("stat")) else { continue };
-        let (Some(a), Some(b)) = (stat.find('('), stat.rfind(')')) else { continue };
+        let Ok(stat) = std::fs::read_to_string(t.path().join("stat")) else {
+            continue;
+        };
+        let (Some(a), Some(b)) = (stat.find('('), stat.rfind(')')) else {
+            continue;
+        };
         let name = stat[a + 1..b].to_owned();
         let f: Vec<&str> = stat[b + 2..].split_whitespace().collect();
         let ticks = f.get(11).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0)
@@ -63,12 +67,20 @@ fn load_256_channels_32_streams_each_way() {
     let mut cfg = base_config("auto");
     cfg["channels"] = json!({ "outputs": 256, "inputs": 256 });
     // EA_LOAD_RX_MS overrides the receive buffer (diagnosis on slow VMs).
-    if let Some(ms) = std::env::var("EA_LOAD_RX_MS").ok().and_then(|v| v.parse::<f64>().ok()) {
+    if let Some(ms) = std::env::var("EA_LOAD_RX_MS")
+        .ok()
+        .and_then(|v| v.parse::<f64>().ok())
+    {
         cfg["rx_latency_ms"] = json!(ms);
     }
     let dests: Vec<(String, u16)> = (1..=32).map(|k| (format!("239.69.99.{k}"), port)).collect();
     let d: Vec<(&str, u16)> = dests.iter().map(|(a, p)| (a.as_str(), *p)).collect();
-    cfg["sends"] = json!([common::send_json("send-1", "Load", &(1..=256).collect::<Vec<_>>(), &d)]);
+    cfg["sends"] = json!([common::send_json(
+        "send-1",
+        "Load",
+        &(1..=256).collect::<Vec<_>>(),
+        &d
+    )]);
     let mut e = EngineProc::start("load", cfg, &["--no-ptp"]);
     let node = e.get("status")["node_id"].as_str().unwrap().to_owned();
     let key = format!("ea-{node}-send-1");
@@ -104,7 +116,12 @@ fn load_256_channels_32_streams_each_way() {
     println!("LOAD threads: {}", per_thread.join(", "));
     let st = e.get("status");
     let (lost1, late1, written1, early1) = totals(&st);
-    let under: u64 = st["tx"].as_array().unwrap().iter().map(|t| t["underruns"].as_u64().unwrap()).sum();
+    let under: u64 = st["tx"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["underruns"].as_u64().unwrap())
+        .sum();
     assert!(e.terminate().success());
     let wakes = e
         .log()
@@ -125,7 +142,10 @@ fn load_256_channels_32_streams_each_way() {
         early1 - early0,
         wakes.split("rt: ").nth(1).unwrap_or("")
     );
-    assert!(written1 - written0 > 32 * 1000 * 19, "too few packets written");
+    assert!(
+        written1 - written0 > 32 * 1000 * 19,
+        "too few packets written"
+    );
     assert_eq!(lost1 - lost0, 0, "lost packets");
     assert_eq!(late1 - late0, 0, "late packets");
 }

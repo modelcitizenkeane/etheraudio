@@ -40,9 +40,9 @@
   <a class="brand" href="#receive"><img class="brand-symbol" id="brand-symbol" src="/brand/symbol-32.png" srcset="/brand/symbol-64.png 2x" alt="" width="32" height="32"><img class="brand-wordmark" src="/brand/wordmark.svg" alt="EtherAudio" height="40"></a>
   <span class="on-dev">on <strong id="h-dev">this Mac</strong></span>
   <ul class="pills" aria-label="Status">
-    <li class="pill" id="pill-clock" data-tone="idle"><span class="dot" aria-hidden="true"></span><span class="pill-t">Clock: -</span></li>
-    <li class="pill" id="pill-dev" data-tone="idle"><span class="dot" aria-hidden="true"></span><span class="pill-t">Audio device: -</span></li>
-    <li class="pill" id="pill-net" data-tone="idle"><span class="dot" aria-hidden="true"></span><span class="pill-t">Network: -</span></li>
+    <li class="pill" id="pill-clock" data-k="Clock" data-tone="idle"><span class="dot" aria-hidden="true"></span><span class="pill-t">Clock: -</span></li>
+    <li class="pill" id="pill-dev" data-k="Audio device" data-tone="idle"><span class="dot" aria-hidden="true"></span><span class="pill-t">Audio device: -</span></li>
+    <li class="pill" id="pill-net" data-k="Network" data-tone="idle"><span class="dot" aria-hidden="true"></span><span class="pill-t">Network: -</span></li>
   </ul>
   <span class="ver" id="h-ver"></span>
   <button class="lockbtn" id="lock-btn" type="button" aria-pressed="false"><svg class="ic" aria-hidden="true"><use href="#i-unlock"/></svg><span>Routing unlocked</span></button>
@@ -90,17 +90,19 @@
       <ul class="legend" aria-label="Legend">
         <li><span class="lg st-receiving" aria-hidden="true"><svg><use href="#i-check"/></svg></span>Receiving</li>
         <li><span class="lg st-connecting" aria-hidden="true"><svg><use href="#i-check"/></svg></span>Connecting</li>
-        <li><span class="lg st-waiting" aria-hidden="true"><svg><use href="#i-check"/></svg><svg class="badge"><use href="#i-clock"/></svg></span>Waiting for source</li>
-        <li><span class="lg st-no_audio" aria-hidden="true"><svg><use href="#i-check"/></svg><svg class="badge"><use href="#i-tri"/></svg></span>No audio arriving</li>
-        <li><span class="lg st-out_of_time" aria-hidden="true"><svg><use href="#i-check"/></svg><svg class="badge"><use href="#i-excl"/></svg></span>Out of time</li>
+        <li><span class="lg st-waiting" aria-hidden="true"><svg><use href="#i-check"/></svg><svg class="badge b-clock"><use href="#i-clock"/></svg></span>Waiting for source</li>
+        <li><span class="lg st-no_audio" aria-hidden="true"><svg><use href="#i-check"/></svg><svg class="badge b-tri"><use href="#i-tri"/></svg></span>No audio arriving</li>
+        <li><span class="lg st-out_of_time" aria-hidden="true"><svg><use href="#i-check"/></svg><svg class="badge b-excl"><use href="#i-excl"/></svg></span>Out of time</li>
         <li><span class="lg st-error" aria-hidden="true"><svg><use href="#i-cross"/></svg></span>Error</li>
       </ul>
     </div>
   </div>
   <div class="lockbar" id="mx-lockbar" hidden><svg class="ic" aria-hidden="true"><use href="#i-lock"/></svg> Routing is locked. <button class="btn small" type="button" data-unlock>Unlock</button></div>
   <div class="updbar" id="mx-update" hidden>New sources available. <button class="btn small" type="button" id="mx-update-btn">Update</button></div>
-  <p class="hint mx-hint" id="mx-hint">Click a square to route a source channel to an input. Shift+click routes 1:1 from there. Drag down and right for 1:1, straight down to send one channel to several inputs.</p>
-  <p class="dragline" id="mx-drag" hidden></p>
+  <div class="mx-line">
+    <p class="hint mx-hint" id="mx-hint">Click a square to route a source channel to an input. Shift+click routes 1:1 from there. Drag down and right for 1:1, straight down to send one channel to several inputs.</p>
+    <p class="dragline" id="mx-drag" hidden></p>
+  </div>
   <div class="empty" id="mx-empty" hidden>
     <p>No network sources yet. Sources appear here when other EtherAudio Macs, or Dante and AES67 devices, announce audio on this network. Check that this Mac is on the audio network. Dante devices must have AES67 turned on and an AES67 multicast flow created in Dante Controller (see the routing guide).</p>
     <p><button class="link" type="button" data-add-sdp>Add a source from an SDP file</button></p>
@@ -144,7 +146,7 @@
 
 <section class="tab" id="tab-settings" role="tabpanel" aria-labelledby="t-settings" hidden>
   <h1>Settings</h1>
-
+  <div class="set-grid">
   <form class="card set" id="set-name" novalidate>
     <h2 id="h-name">Name of this Mac on the network</h2>
     <div class="row">
@@ -236,6 +238,7 @@
       <p><button class="btn danger" type="button" id="set-node-new">Make a new identity…</button></p>
     </details>
   </div>
+  </div>
 </section>
 
 <section class="tab" id="tab-status" role="tabpanel" aria-labelledby="t-status" hidden>
@@ -258,7 +261,7 @@
   <div class="card">
     <h2>Received streams</h2>
     <p class="hint">Late or early: audio that arrived out of time, usually a clock problem or a receive buffer that is too small. Ignored: packets from another sender on the same address.</p>
-    <div class="table-wrap"><table class="tbl" id="st-rx">
+    <div class="table-wrap" id="st-rx-wrap"><table class="tbl" id="st-rx">
       <thead><tr><th scope="col">Stream</th><th scope="col">Inputs</th><th scope="col">State</th><th scope="col" class="num">Packets</th><th scope="col" class="num">Written</th><th scope="col" class="num">Lost</th><th scope="col" class="num">Late</th><th scope="col" class="num">Early</th><th scope="col" class="num">Malformed</th><th scope="col" class="num">Ignored</th></tr></thead>
       <tbody></tbody></table></div>
     <p class="empty" id="st-rx-empty" hidden>Nothing is being received.</p>

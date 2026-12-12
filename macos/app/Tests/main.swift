@@ -3,7 +3,10 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // Unit tests for the Foundation-only parts of the app: status JSON decoding
-// (SPEC section 7), poll result interpretation, and menu text presentation.
+// (SPEC section 7.8; 0.0.2 and 0.0.1 documents), poll result
+// interpretation, menu text presentation, the control menus (device
+// channels, receive buffer, presets, lock) and API requests (SPEC 10,
+// 13.9).
 //
 // No XCTest dependency: this is a small executable that runs every test and
 // exits non-zero on failure, so it works with a bare `swiftc` on macOS and on
@@ -259,13 +262,14 @@ test("present online, locked follower") {
     let s = try decode(fullStatusJSON)
     let p = StatusPresenter.present(.online(s, at: Date()))
     checkEqual(p.health, .ok)
-    checkEqual(p.symbolName, "waveform")
+    checkEqual(p.symbolName, "infinity")
     checkEqual(p.lines, [
         "Engine: running · v0.0.1 · up 1h 02m",
         "Clock: PTP locked · GM 00-1D-C1-FF-FE-12-34-56 · offset -1.2 µs",
         "Driver: running",
         "Network: en0 · 192.168.1.20",
-        "Streams: 1 of 1 sending · 2 of 2 receiving (1 silent)",
+        "Sending: 1 stream",
+        "Receiving: 1 of 2 streams (1 silent)",
     ])
 }
 
@@ -279,7 +283,8 @@ test("present online, leader, driver idle") {
     checkEqual(p.health, .ok)
     checkEqual(p.lines[1], "Clock: PTP leader (this Mac)")
     checkEqual(p.lines[2], "Driver: idle")
-    checkEqual(p.lines[4], "Streams: 1 of 1 sending · 0 of 0 receiving")
+    checkEqual(p.lines[4], "Sending: 1 stream")
+    checkEqual(p.lines[5], "Receiving: 0 of 0 streams")
 }
 
 test("present online, driver not loaded is not degraded") {
@@ -296,7 +301,7 @@ test("present online, driver not loaded is not degraded") {
     checkEqual(s.driver, DriverStatus(connected: false, ioRunning: false))
     let p = StatusPresenter.present(.online(s, at: Date()))
     checkEqual(p.health, .ok)
-    checkEqual(p.symbolName, "waveform")
+    checkEqual(p.symbolName, "infinity")
     checkEqual(p.tooltip, "EtherAudio: running")
     checkEqual(p.lines[2], "Driver: not loaded")
 }
@@ -330,7 +335,7 @@ test("present online, free-run with driver missing is ok") {
     s.clock.locked = false
     let p = StatusPresenter.present(.online(s, at: Date()))
     checkEqual(p.health, .ok)
-    checkEqual(p.symbolName, "waveform")
+    checkEqual(p.symbolName, "infinity")
     checkEqual(p.lines[1], "Clock: free-running (no PTP leader)")
     checkEqual(p.lines[2], "Driver: not loaded")
 }
@@ -361,7 +366,7 @@ test("present stopped engine is degraded and omits uptime") {
     checkEqual(p.health, .degraded)
     checkEqual(p.lines[0], "Engine: stopped · v0.0.1")
     // No network line when both interface and ip are empty.
-    checkEqual(p.lines.count, 4)
+    checkEqual(p.lines.count, 5)
 }
 
 // MARK: - Engine-reported problems (interface_error, stream error)
@@ -399,7 +404,7 @@ test("present interface_error: degraded with a network problem line") {
     checkEqual(p.tooltip, "EtherAudio: needs attention")
     checkEqual(p.lines[3], "Network: en0 · 192.168.1.20")
     checkEqual(p.lines[4], "Network problem: network interface \"en7\" not found; using automatic selection")
-    checkEqual(p.lines[5], "Streams: 1 of 1 sending · 2 of 2 receiving (1 silent)")
+    checkEqual(p.lines[5], "Sending: 1 stream")
     // An empty or whitespace-only message is not a problem.
     s.interfaceError = "  "
     checkEqual(StatusPresenter.present(.online(s, at: Date())).health, .ok)
@@ -417,7 +422,8 @@ test("present stream errors: degraded, one line per failed stream") {
         "Clock: PTP locked · GM 00-1D-C1-FF-FE-12-34-56 · offset -1.2 µs",
         "Driver: running",
         "Network: en0 · 192.168.1.20",
-        "Streams: 0 of 1 sending · 2 of 2 receiving (1 silent)",
+        "Sending: 0 of 1 stream",
+        "Receiving: 1 of 2 streams (1 silent)",
         "Send stream \"studio-mac 1-8\": bind 0.0.0.0:5004: Address already in use",
         "Receive stream \"Spare\": join 239.69.2.9 on en0: No such device",
     ])
@@ -434,7 +440,7 @@ test("present many stream errors: bounded lines") {
     }
     let p = StatusPresenter.present(.online(s, at: Date()))
     checkEqual(p.health, .degraded)
-    let errorLines = Array(p.lines.dropFirst(5))
+    let errorLines = Array(p.lines.dropFirst(6))
     checkEqual(errorLines.count, StatusPresenter.maxStreamErrorLines)
     checkEqual(errorLines.last, "3 more streams failed to start")
     check(errorLines[0].hasSuffix("…"), "long message is truncated")
@@ -456,7 +462,7 @@ test("present offline shows warning and outage duration") {
 test("present connecting") {
     let p = StatusPresenter.present(.connecting)
     checkEqual(p.lines, ["Engine: connecting…"])
-    checkEqual(p.symbolName, "waveform")
+    checkEqual(p.symbolName, "infinity")
 }
 
 test("duration formatting") {
@@ -476,7 +482,7 @@ test("nanosecond formatting") {
     checkEqual(StatusPresenter.formatNanoseconds(-999), "-999 ns")
     checkEqual(StatusPresenter.formatNanoseconds(1_500), "1.5 µs")
     checkEqual(StatusPresenter.formatNanoseconds(-2_500_000), "-2.50 ms")
-    checkEqual(StatusPresenter.formatNanoseconds(.infinity), "–")
+    checkEqual(StatusPresenter.formatNanoseconds(.infinity), "-")
 }
 
 // MARK: - Open at Login (APP-2)
@@ -530,6 +536,494 @@ test("login item: menu toggle and state") {
     checkEqual(LoginItemPolicy.menuState(for: .notFound), .off)
     checkEqual(LoginItemPolicy.menuTitle, "Open at Login")
     check(LoginItemPolicy.menuToolTip(for: .requiresApproval).contains("Login Items"), "tooltip")
+}
+
+// MARK: - 0.0.2 status (SPEC 7.8)
+
+/// The status example of SPEC 7.8 (0.0.2), with a few values changed so
+/// every line of the menu has something to show.
+let v2StatusJSON = """
+{
+  "version": "0.0.2-alpha.1", "hostname": "foh-mac", "device_name": "foh-mac", "node_id": "3f9c2a1b7d4e6f80",
+  "node_id_conflict": null,
+  "interface": "en0", "ip": "192.168.1.20", "interface_error": null, "interface_wireless": false,
+  "engine_state": 2, "sample_rate": 48000,
+  "channels_play": 64, "channels_rec": 64,
+  "channels_configured": { "outputs": 64, "inputs": 64 },
+  "restart_pending": false,
+  "rx_latency_ms": 5.0, "playout_latency_ms": 5.0,
+  "latency": { "input_frames": 240, "output_frames": 240, "safety_offset_frames": 48 },
+  "routing_locked": false, "config_revision": "5c1e0a9f3b2d4e61-12",
+  "uptime_s": 12, "discovered_dropped": 0,
+  "clock": { "mode": "auto", "role": "follower", "locked": true, "ptp_enabled": true, "identity": "00-11-22-FF-FE-33-44-55",
+             "gm_identity": "00-1D-C1-FF-FE-12-34-56", "offset_ns": 120, "mean_path_delay_ns": 4100, "epoch": 0 },
+  "driver": { "connected": true, "io_running": true, "channels_play": 64, "channels_rec": 64,
+              "rec_latency_frames": 240, "play_latency_frames": 240, "updating": false, "in_sync": true },
+  "tx_bandwidth_mbps": 9.6,
+  "tx": [ { "id": "tx-1", "send": "tx-1", "part": 1, "name": "foh-mac 1-8", "enabled": true,
+            "error": null, "warning": null, "dest": "239.69.20.1", "port": 5004, "channels": 8,
+            "outputs": [1, 2, null, 4, 5, 6, 7, 8], "bandwidth_mbps": 9.6,
+            "packets": 10, "bytes": 11920, "underruns": 1, "start_silence": 7, "skipped": 2, "send_errors": 3 } ],
+  "rx": [ { "id": "ea-9b0e4d2c1a7f3e65-send-1#1", "source": "ea-9b0e4d2c1a7f3e65-send-1", "part": 1,
+            "name": "Band 1-8", "enabled": true, "error": null, "warning": "Packets from another sender are being ignored.",
+            "stale": true, "channels": 8, "inputs": [1, 2],
+            "dest": "239.69.31.1", "port": 5004, "origin_ip": "192.168.1.31", "state": "receiving",
+            "packets": 100, "bytes": 0, "written": 99, "lost": 1, "late": 2, "early": 3, "malformed": 4,
+            "foreign": 5, "relocks": 6, "receiving": true } ],
+  "routes": { "total": 24, "receiving": 22, "out_of_time": 0, "connecting": 0, "no_audio": 0, "waiting": 2, "error": 0 }
+}
+"""
+
+test("decodes the 0.0.2 status") {
+    let s = try decode(v2StatusJSON)
+    checkEqual(s.version, "0.0.2-alpha.1")
+    checkEqual(s.deviceName, "foh-mac")
+    checkEqual(s.nodeId, "3f9c2a1b7d4e6f80")
+    checkEqual(s.nodeIdConflict, nil)
+    checkEqual(s.interfaceWireless, false)
+    checkEqual(s.channelsConfigured, ChannelCounts(outputs: 64, inputs: 64))
+    checkEqual(s.restartPending, false)
+    checkEqual(s.rxLatencyMs, 5.0)
+    checkEqual(s.playoutLatencyMs, 5.0)
+    checkEqual(s.latency, LatencyFrames(inputFrames: 240, outputFrames: 240, safetyOffsetFrames: 48))
+    checkEqual(s.latency?.inputMs, 6.0)
+    checkEqual(s.latency?.outputMs, 6.0)
+    checkEqual(s.routingLocked, false)
+    checkEqual(s.configRevision, "5c1e0a9f3b2d4e61-12")
+    checkEqual(s.driver.connected, true)
+    checkEqual(s.driver.ioRunning, true)
+    checkEqual(s.driver.channelsPlay, 64)
+    checkEqual(s.driver.channelsRec, 64)
+    checkEqual(s.driver.recLatencyFrames, 240)
+    checkEqual(s.driver.playLatencyFrames, 240)
+    checkEqual(s.driver.updating, false)
+    checkEqual(s.driver.inSync, true)
+    checkEqual(s.txBandwidthMbps, 9.6)
+    checkEqual(s.tx.count, 1)
+    checkEqual(s.tx[0].send, "tx-1")
+    checkEqual(s.tx[0].part, 1)
+    checkEqual(s.tx[0].firstChannel, 0, "first_channel is optional")
+    checkEqual(s.tx[0].outputs, [1, 2, nil, 4, 5, 6, 7, 8])
+    checkEqual(s.tx[0].bandwidthMbps, 9.6)
+    checkEqual(s.tx[0].underruns, 1)
+    checkEqual(s.tx[0].startSilence, 7)
+    checkEqual(s.tx[0].skipped, 2)
+    checkEqual(s.tx[0].sendErrors, 3)
+    checkEqual(s.rx.count, 1)
+    checkEqual(s.rx[0].source, "ea-9b0e4d2c1a7f3e65-send-1")
+    checkEqual(s.rx[0].part, 1)
+    checkEqual(s.rx[0].stale, true)
+    checkEqual(s.rx[0].inputs, [1, 2])
+    checkEqual(s.rx[0].originIp, "192.168.1.31")
+    checkEqual(s.rx[0].state, "receiving")
+    checkEqual(s.rx[0].written, 99)
+    checkEqual(s.rx[0].foreign, 5)
+    checkEqual(s.rx[0].relocks, 6)
+    checkEqual(s.rx[0].warning, "Packets from another sender are being ignored.")
+    checkEqual(s.routes, RouteCounts(total: 24, receiving: 22, waiting: 2))
+    checkEqual(s.configuredCounts, ChannelCounts(outputs: 64, inputs: 64))
+    // Round trip keeps every value and the SPEC field names.
+    let data = try JSONEncoder().encode(s)
+    checkEqual(try JSONDecoder().decode(EngineStatus.self, from: data), s)
+    let object = try JSONSerialization.jsonObject(with: data) as? [String: Any] ?? [:]
+    for key in ["device_name", "node_id", "interface_wireless", "channels_configured", "restart_pending",
+                "rx_latency_ms", "playout_latency_ms", "latency", "routing_locked", "config_revision",
+                "tx_bandwidth_mbps", "routes"] {
+        check(object[key] != nil, "missing key \(key)")
+    }
+}
+
+test("a 0.0.1 status still decodes, without the 0.0.2 fields") {
+    let s = try decode(fullStatusJSON)
+    checkEqual(s.channelsConfigured, nil)
+    checkEqual(s.rxLatencyMs, nil)
+    checkEqual(s.latency, nil)
+    checkEqual(s.routes, nil)
+    checkEqual(s.driver.inSync, nil)
+    checkEqual(s.routingLocked, false)
+    checkEqual(s.nodeIdConflict, nil)
+    checkEqual(s.tx[0].firstChannel, 1)
+    checkEqual(s.configuredCounts, ChannelCounts(outputs: 64, inputs: 64))
+    let p = StatusPresenter.present(.online(s, at: Date()))
+    check(!p.lines.contains { $0.hasPrefix("Device:") }, "no device line for a 0.0.1 engine")
+    check(!p.lines.contains { $0.hasPrefix("Receive buffer:") }, "no buffer line for a 0.0.1 engine")
+    check(!p.lines.contains { $0.hasPrefix("Routes:") }, "no routes line for a 0.0.1 engine")
+    var w = DeviceSyncWatch()
+    checkEqual(w.update(.online(s, at: Date()), now: Date().addingTimeInterval(100)), false)
+}
+
+test("mistyped 0.0.2 fields fall back") {
+    let s = try decode("""
+    { "channels_configured": "64x64", "rx_latency_ms": "5", "latency": [], "routes": 3,
+      "node_id_conflict": { "other_ip": 5 }, "driver": { "in_sync": "yes", "channels_play": 32.0 },
+      "tx": [ { "outputs": [1, "x"] } ] }
+    """)
+    checkEqual(s.channelsConfigured, nil)
+    checkEqual(s.rxLatencyMs, nil)
+    checkEqual(s.latency, nil)
+    checkEqual(s.routes, nil)
+    checkEqual(s.nodeIdConflict, NodeIdConflict(otherIp: "", otherName: ""))
+    checkEqual(s.driver.inSync, nil)
+    checkEqual(s.driver.channelsPlay, 32)
+    checkEqual(s.tx[0].outputs, [], "a mistyped list falls back to empty")
+}
+
+test("present the 0.0.2 status") {
+    let s = try decode(v2StatusJSON)
+    let p = StatusPresenter.present(.online(s, at: Date()))
+    checkEqual(p.health, .ok)
+    checkEqual(p.symbolName, StatusPresenter.okSymbol)
+    checkEqual(p.lines, [
+        "Engine: running · v0.0.2-alpha.1 · up 12s",
+        "Clock: PTP locked · GM 00-1D-C1-FF-FE-12-34-56 · offset 120 ns",
+        "Driver: running",
+        "Network: en0 · 192.168.1.20",
+        "Device: 64 outputs, 64 inputs",
+        "Receive buffer: 5 ms (apps see 6.0 ms in, 6.0 ms out)",
+        "Sending: 1 stream, about 9.6 Mbit/s",
+        "Routes: 22 receiving, 2 waiting for source",
+    ])
+}
+
+test("present restart pending, lock, identity conflict, Wi-Fi and not in sync") {
+    var s = try decode(v2StatusJSON)
+    s.channelsConfigured = ChannelCounts(outputs: 128, inputs: 32)
+    s.restartPending = true
+    s.routingLocked = true
+    s.interfaceWireless = true
+    s.nodeIdConflict = NodeIdConflict(otherIp: "192.168.1.32", otherName: "copy-mac")
+    let p = StatusPresenter.present(.online(s, at: Date()), deviceNotInSync: true)
+    checkEqual(p.health, .ok, "these are shown as text, not as a warning icon")
+    checkEqual(p.lines, [
+        "Engine: running · v0.0.2-alpha.1 · up 12s",
+        "Clock: PTP locked · GM 00-1D-C1-FF-FE-12-34-56 · offset 120 ns",
+        "Driver: running",
+        "Network: en0 · 192.168.1.20 (Wi-Fi)",
+        "Device: 128 outputs, 32 inputs (restarting…)",
+        "Receive buffer: 5 ms (apps see 6.0 ms in, 6.0 ms out)",
+        "Sending: 1 stream, about 9.6 Mbit/s",
+        "Routes: 22 receiving, 2 waiting for source",
+        "Routing is locked",
+        "Another Mac uses this Mac's EtherAudio identity. See Settings.",
+        "Audio device has not picked up the change",
+    ])
+    // Not pending: the running counts are shown.
+    s.restartPending = false
+    s.channelsPlay = 1
+    s.channelsRec = 2
+    checkEqual(StatusPresenter.deviceText(s), "Device: 1 output, 2 inputs")
+}
+
+test("receive buffer line formats") {
+    var s = try decode(v2StatusJSON)
+    s.rxLatencyMs = 7.5
+    s.latency = LatencyFrames(inputFrames: 360, outputFrames: 240, safetyOffsetFrames: 48)
+    checkEqual(StatusPresenter.receiveBufferText(s), "Receive buffer: 7.5 ms (apps see 8.5 ms in, 6.0 ms out)")
+    s.rxLatencyMs = 0.25
+    s.latency = nil
+    checkEqual(StatusPresenter.receiveBufferText(s), "Receive buffer: 0.25 ms")
+    s.rxLatencyMs = nil
+    checkEqual(StatusPresenter.receiveBufferText(s), nil)
+    checkEqual(StatusPresenter.formatMs(5), "5")
+    checkEqual(StatusPresenter.formatMs(100), "100")
+    checkEqual(StatusPresenter.formatMs(2.5), "2.5")
+    checkEqual(StatusPresenter.formatMs(0.25), "0.25")
+    checkEqual(StatusPresenter.formatMs(3.333), "3.33")
+    checkEqual(StatusPresenter.formatMs(.nan), "-")
+}
+
+test("routes line lists only nonzero states") {
+    checkEqual(StatusPresenter.routesText(RouteCounts()), nil, "no routes, no line")
+    checkEqual(StatusPresenter.routesText(RouteCounts(total: 8, receiving: 8)), "Routes: 8 receiving")
+    checkEqual(StatusPresenter.routesText(RouteCounts(total: 9, receiving: 0, outOfTime: 2, connecting: 1,
+                                                      noAudio: 1, waiting: 2, error: 1)),
+               "Routes: 0 receiving, 1 connecting, 2 out of time, 1 no audio, 2 waiting for source, 1 error")
+    checkEqual(StatusPresenter.routesText(RouteCounts(total: 3, receiving: 1, error: 2)),
+               "Routes: 1 receiving, 2 errors")
+}
+
+test("sending line") {
+    checkEqual(StatusPresenter.sendingText([], bandwidth: 0), "Sending: nothing")
+    var on = TxStreamStatus()
+    on.enabled = true
+    var off = TxStreamStatus()
+    off.enabled = false
+    checkEqual(StatusPresenter.sendingText([on, on, on, on], bandwidth: 38.6),
+               "Sending: 4 streams, about 38.6 Mbit/s")
+    checkEqual(StatusPresenter.sendingText([on, off], bandwidth: 9.6),
+               "Sending: 1 of 2 streams, about 9.6 Mbit/s")
+    checkEqual(StatusPresenter.sendingText([off], bandwidth: 0), "Sending: 0 of 1 stream")
+}
+
+test("device sync watch: warning after 15 s connected and not in sync") {
+    var s = try decode(v2StatusJSON)
+    s.driver.inSync = false
+    let t0 = Date(timeIntervalSince1970: 1_000)
+    var w = DeviceSyncWatch()
+    checkEqual(w.update(.online(s, at: t0), now: t0), false)
+    checkEqual(w.update(.online(s, at: t0), now: t0.addingTimeInterval(14.9)), false)
+    checkEqual(w.update(.online(s, at: t0), now: t0.addingTimeInterval(15)), true)
+    checkEqual(w.outOfSyncSince, t0)
+    // Back in sync: the period ends.
+    s.driver.inSync = true
+    checkEqual(w.update(.online(s, at: t0), now: t0.addingTimeInterval(16)), false)
+    checkEqual(w.outOfSyncSince, nil)
+    // A new period starts from scratch.
+    s.driver.inSync = false
+    checkEqual(w.update(.online(s, at: t0), now: t0.addingTimeInterval(20)), false)
+    checkEqual(w.update(.online(s, at: t0), now: t0.addingTimeInterval(34)), false)
+    checkEqual(w.update(.online(s, at: t0), now: t0.addingTimeInterval(35)), true)
+    // Driver not connected (engine restarting, driver remapping): no warning.
+    s.driver.connected = false
+    checkEqual(w.update(.online(s, at: t0), now: t0.addingTimeInterval(60)), false)
+    s.driver.connected = true
+    checkEqual(w.update(.offline(reason: "x", since: t0), now: t0.addingTimeInterval(61)), false)
+    checkEqual(w.update(.connecting, now: t0.addingTimeInterval(62)), false)
+    checkEqual(w.outOfSyncSince, nil)
+}
+
+// MARK: - Control menus (SPEC 10)
+
+test("device channels presets and check mark") {
+    checkEqual(MenuModel.channelPresets.map { $0.title },
+               ["2 x 2", "8 x 8", "16 x 16", "32 x 32", "64 x 64 (default)", "128 x 128", "256 x 256"])
+    checkEqual(MenuModel.checkedChannelPreset(ChannelCounts(outputs: 64, inputs: 64)), 4)
+    checkEqual(MenuModel.checkedChannelPreset(ChannelCounts(outputs: 2, inputs: 2)), 0)
+    checkEqual(MenuModel.checkedChannelPreset(ChannelCounts(outputs: 256, inputs: 256)), 6)
+    checkEqual(MenuModel.checkedChannelPreset(ChannelCounts(outputs: 128, inputs: 32)), nil)
+    checkEqual(MenuModel.checkedChannelPreset(nil), nil)
+    checkEqual(MenuModel.channelsMenuTitle(ChannelCounts(outputs: 64, inputs: 64)), "Device Channels")
+    checkEqual(MenuModel.channelsMenuTitle(ChannelCounts(outputs: 128, inputs: 32)),
+               "Device Channels (custom: 128 x 32)")
+    checkEqual(MenuModel.channelsMenuTitle(nil), "Device Channels")
+    // The menu checks the configured counts while a restart is pending.
+    var s = try decode(v2StatusJSON)
+    s.channelsConfigured = ChannelCounts(outputs: 32, inputs: 32)
+    s.restartPending = true
+    checkEqual(MenuModel.checkedChannelPreset(s.configuredCounts), 3)
+}
+
+test("device channels confirmation and 409 conflict text") {
+    let (message, info) = MenuModel.channelChangeQuestion(outputs: 128, inputs: 32)
+    checkEqual(message, "Change EtherAudio to 128 outputs and 32 inputs?")
+    checkEqual(info, "EtherAudio restarts and the audio device changes size. Audio stops for a few seconds. "
+               + "Apps using EtherAudio may need to be restarted.")
+    checkEqual(MenuModel.channelChangeQuestion(outputs: 1, inputs: 1).0,
+               "Change EtherAudio to 1 output and 1 input?")
+
+    let body = """
+    { "error": "Some routes and sends use channels that would no longer exist.",
+      "conflicts": { "routes": [65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76],
+                     "send_outputs": [ { "send": "send-2", "outputs": [70, 71] } ],
+                     "names": { "outputs": 0, "inputs": 0 } } }
+    """
+    let r = APIResponse(status: 409, body: Data(body.utf8), errorMessage: nil)
+    let decoded = r.decode(ChannelConflictResponse.self)
+    checkEqual(decoded?.error, "Some routes and sends use channels that would no longer exist.")
+    guard let c = decoded?.conflicts else {
+        check(false, "conflicts must decode")
+        return
+    }
+    checkEqual(c.routes.count, 12)
+    checkEqual(c.sendOutputs, [ChannelConflicts.SendOutputs(send: "send-2", outputs: [70, 71])])
+    checkEqual(MenuModel.conflictText(c), "12 routes and 2 send channels use channels that would no longer exist.")
+    checkEqual(MenuModel.conflictText(ChannelConflicts(
+        routes: [65], sendOutputs: [], names: .init(outputs: 0, inputs: 0))),
+        "1 route uses channels that would no longer exist.")
+    checkEqual(MenuModel.conflictText(ChannelConflicts(
+        routes: [65, 66], sendOutputs: [.init(send: "a", outputs: [70]), .init(send: "b", outputs: [71, 72])],
+        names: .init(outputs: 2, inputs: 1))),
+        "2 routes, 3 send channels and 3 channel names use channels that would no longer exist.")
+    checkEqual(MenuModel.conflictText(ChannelConflicts(
+        routes: [], sendOutputs: [], names: .init(outputs: 0, inputs: 0))),
+        "Some routes and sends use channels that would no longer exist.")
+}
+
+test("receive buffer presets, check mark and custom title") {
+    checkEqual(MenuModel.bufferPresets.map(MenuModel.bufferTitle),
+               ["3 ms", "5 ms (default)", "10 ms", "20 ms", "50 ms"])
+    checkEqual(MenuModel.checkedBufferPreset(5), 1)
+    checkEqual(MenuModel.checkedBufferPreset(5.0000000001), 1)
+    checkEqual(MenuModel.checkedBufferPreset(50), 4)
+    checkEqual(MenuModel.checkedBufferPreset(7.5), nil)
+    checkEqual(MenuModel.checkedBufferPreset(nil), nil)
+    checkEqual(MenuModel.bufferMenuTitle(5), "Receive Buffer")
+    checkEqual(MenuModel.bufferMenuTitle(7.5), "Receive Buffer (custom: 7.5 ms)")
+    checkEqual(MenuModel.bufferMenuTitle(0.25), "Receive Buffer (custom: 0.25 ms)")
+    checkEqual(MenuModel.bufferMenuTitle(nil), "Receive Buffer")
+    checkEqual(MenuModel.bufferNote, "Larger survives a busier network; smaller cuts delay.")
+}
+
+test("preset load question from the dry run") {
+    let json = """
+    { "added": 10, "removed": 3, "replaced": 2, "unchanged": 5,
+      "missing": [ { "input": 1, "source": "aes67-1", "channel": 1 },
+                   { "input": 2, "source": "aes67-1", "channel": 2 },
+                   { "input": 3, "source": "ea-x-send-1", "channel": 1 } ] }
+    """
+    guard let r = APIResponse(status: 200, body: Data(json.utf8), errorMessage: nil)
+        .decode(PresetApplyResult.self) else {
+        check(false, "dry run result must decode")
+        return
+    }
+    checkEqual(r.added, 10)
+    checkEqual(r.replaced, 2)
+    checkEqual(r.unchanged, 5)
+    checkEqual(r.missing.count, 3)
+    checkEqual(r.missing[2], RouteRef(input: 3, source: "ea-x-send-1", channel: 1))
+    checkEqual(MenuModel.presetLoadQuestion(name: "Sunday", result: r),
+               "Load preset Sunday? 12 routes change, 3 are removed, 2 sources are missing.")
+    checkEqual(MenuModel.presetLoadQuestion(
+        name: "Sunday", result: PresetApplyResult(added: 1, removed: 1, replaced: 0, unchanged: 0, missing: [])),
+        "Load preset Sunday? 1 route changes, 1 is removed.")
+    checkEqual(MenuModel.presetLoadQuestion(
+        name: "Wed", result: PresetApplyResult(added: 0, removed: 2, replaced: 0, unchanged: 4,
+                                              missing: [RouteRef(input: 1, source: "k", channel: 1)])),
+        "Load preset Wed? 2 routes are removed, 1 source is missing.")
+    checkEqual(MenuModel.presetLoadQuestion(
+        name: "Same", result: PresetApplyResult(added: 0, removed: 0, replaced: 0, unchanged: 8, missing: [])),
+        "Load preset Same? The routing already matches it.")
+    checkEqual(MenuModel.presetReplaceQuestion(name: "Sunday"), "Replace preset Sunday?")
+}
+
+test("preset list decodes in the engine's order") {
+    let json = """
+    { "presets": [ { "name": "Sunday 2", "saved_unix_ms": 1765500000000, "routes": 12 },
+                   { "name": "Sunday 10", "saved_unix_ms": 1765500000001, "routes": 1 },
+                   { "name": "", "routes": 1 } ] }
+    """
+    let list = APIResponse(status: 200, body: Data(json.utf8), errorMessage: nil).decode(PresetList.self)
+    checkEqual(list?.presets, [PresetSummary(name: "Sunday 2", savedUnixMs: 1765500000000, routes: 12),
+                               PresetSummary(name: "Sunday 10", savedUnixMs: 1765500000001, routes: 1)])
+    checkEqual(APIResponse(status: 200, body: Data("{}".utf8), errorMessage: nil)
+        .decode(PresetList.self)?.presets, [])
+    checkEqual(MenuModel.cleanPresetName("  Sunday \n"), "Sunday")
+    checkEqual(MenuModel.cleanPresetName("   "), nil)
+    checkEqual(MenuModel.cleanPresetName("a/b"), nil)
+}
+
+test("restart Core Audio texts") {
+    checkEqual(MenuModel.restartCoreAudioScript,
+               "do shell script \"/usr/bin/killall coreaudiod\" with administrator privileges")
+    check(MenuModel.restartCoreAudioExplanation.contains("administrator password"), "explains the prompt")
+    checkEqual(MenuModel.restartCoreAudioFailure(errorNumber: -128, message: "User canceled."),
+               "The password prompt was cancelled, so Core Audio was not restarted.")
+    checkEqual(MenuModel.restartCoreAudioFailure(errorNumber: 1, message: "No matching processes"),
+               "Core Audio could not be restarted: No matching processes")
+    checkEqual(MenuModel.restartCoreAudioFailure(errorNumber: nil, message: nil),
+               "Core Audio could not be restarted.")
+}
+
+test("routing window links open the right tab") {
+    let base = URL(string: "http://127.0.0.1:47800/")!
+    checkEqual(MenuModel.routingURL(base: base, tab: .receive).absoluteString, "http://127.0.0.1:47800/#receive")
+    checkEqual(MenuModel.routingURL(base: base, tab: .send).absoluteString, "http://127.0.0.1:47800/#send")
+    checkEqual(MenuModel.routingURL(base: base, tab: .settings).absoluteString, "http://127.0.0.1:47800/#settings")
+    let bare = URL(string: "http://localhost:47800")!
+    checkEqual(MenuModel.routingURL(base: bare, tab: .presets).absoluteString, "http://localhost:47800/#presets")
+}
+
+// MARK: - API requests (SPEC 7.8, 10)
+
+/// Decodes a request body as a JSON object.
+func jsonObject(_ data: Data?) -> [String: Any] {
+    guard let d = data, let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return [:] }
+    return o
+}
+
+test("requests: path, method, headers, no Origin") {
+    let base = URL(string: "http://127.0.0.1:47800/")!
+    let body = try JSONEncoder().encode(LockBody(locked: true))
+    let r = APIClient.makeRequest(baseURL: base, method: .put, path: ["lock"], body: body)
+    checkEqual(r.url?.absoluteString, "http://127.0.0.1:47800/api/v1/lock")
+    checkEqual(r.httpMethod, "PUT")
+    checkEqual(r.value(forHTTPHeaderField: "Content-Type"), "application/json")
+    checkEqual(r.value(forHTTPHeaderField: "Origin"), nil)
+    checkEqual(jsonObject(r.httpBody)["locked"] as? Bool, true)
+
+    let get = APIClient.makeRequest(baseURL: URL(string: "http://127.0.0.1:47800")!, method: .get,
+                                    path: ["presets"], body: nil)
+    checkEqual(get.url?.absoluteString, "http://127.0.0.1:47800/api/v1/presets")
+    checkEqual(get.httpMethod, "GET")
+    checkEqual(get.value(forHTTPHeaderField: "Content-Type"), nil, "no body, no content type")
+    checkEqual(get.httpBody, nil)
+
+    let apply = APIClient.makeRequest(baseURL: base, method: .post,
+                                      path: ["presets", "Sunday 9:30 / Ü?#%", "apply"], body: Data("{}".utf8))
+    checkEqual(apply.url?.absoluteString,
+               "http://127.0.0.1:47800/api/v1/presets/Sunday%209%3A30%20%2F%20%C3%9C%3F%23%25/apply")
+    checkEqual(APIClient.encodePathComponent("ea-3f9c2a1b7d4e6f80-send.1_x~"), "ea-3f9c2a1b7d4e6f80-send.1_x~")
+}
+
+test("request bodies use the SPEC field names") {
+    let e = JSONEncoder()
+    let channels = jsonObject(try e.encode(ChannelsBody(outputs: 128, inputs: 32, prune: nil)))
+    checkEqual(channels["outputs"] as? Int, 128)
+    checkEqual(channels["inputs"] as? Int, 32)
+    check(channels["prune"] == nil, "prune omitted unless set")
+    checkEqual(channels.count, 2)
+    let pruned = jsonObject(try e.encode(ChannelsBody(outputs: 8, inputs: 8, prune: true)))
+    checkEqual(pruned["prune"] as? Bool, true)
+
+    let latency = jsonObject(try e.encode(LatencyBody(rxLatencyMs: 10, playoutLatencyMs: nil)))
+    checkEqual(latency["rx_latency_ms"] as? Double, 10)
+    checkEqual(latency.count, 1)
+
+    let dry = jsonObject(try e.encode(PresetApplyBody(dryRun: true)))
+    checkEqual(dry["dry_run"] as? Bool, true)
+    checkEqual(jsonObject(try e.encode(PresetApplyBody(dryRun: nil))).count, 0, "apply sends {}")
+
+    let save = jsonObject(try e.encode(PresetSaveBody(name: "Sunday", replace: nil)))
+    checkEqual(save["name"] as? String, "Sunday")
+    checkEqual(save.count, 1)
+    checkEqual(jsonObject(try e.encode(PresetSaveBody(name: "Sunday", replace: true)))["replace"] as? Bool, true)
+}
+
+test("responses: engine errors verbatim, 423 included") {
+    let url = URL(string: "http://127.0.0.1:47800/api/v1/lock")!
+    func http(_ code: Int) -> HTTPURLResponse? {
+        HTTPURLResponse(url: url, statusCode: code, httpVersion: "HTTP/1.1", headerFields: nil)
+    }
+    let ok = APIClient.interpret(data: Data("{\"locked\":true}".utf8), response: http(200), error: nil)
+    check(ok.isSuccess, "200 is success")
+    checkEqual(ok.errorMessage, nil)
+    checkEqual(ok.decode(LockState.self), LockState(locked: true))
+
+    let locked = "Routing is locked. Unlock it in Settings or from the EtherAudio menu."
+    let r423 = APIClient.interpret(data: Data("{\"error\": \"\(locked)\"}".utf8), response: http(423), error: nil)
+    check(!r423.isSuccess, "423 is a failure")
+    checkEqual(r423.status, 423)
+    checkEqual(r423.errorMessage, locked)
+
+    let r500 = APIClient.interpret(data: Data("oops".utf8), response: http(500), error: nil)
+    checkEqual(r500.errorMessage, "The EtherAudio engine answered with error 500.")
+
+    let ctl = APIClient.interpret(data: Data("{\"error\": \"a\\u0007b\"}".utf8), response: http(400), error: nil)
+    checkEqual(ctl.errorMessage, "a b", "control characters replaced")
+
+    let down = APIClient.interpret(data: nil, response: nil, error: URLError(.cannotConnectToHost))
+    checkEqual(down.status, 0)
+    checkEqual(down.errorMessage, "The EtherAudio engine is not running.")
+    let slow = APIClient.interpret(data: nil, response: nil, error: URLError(.timedOut))
+    checkEqual(slow.errorMessage, "The EtherAudio engine did not answer in time.")
+}
+
+test("no em dash in any text the presenter or the menus produce") {
+    let emDash = "\u{2014}"
+    var texts: [String] = []
+    for json in [fullStatusJSON, v2StatusJSON] {
+        let s = try decode(json)
+        texts += StatusPresenter.present(.online(s, at: Date()), deviceNotInSync: true).lines
+    }
+    texts += StatusPresenter.present(.offline(reason: "x", since: Date(timeIntervalSince1970: 0))).lines
+    texts += MenuModel.channelPresets.map { $0.title }
+    texts += MenuModel.bufferPresets.map(MenuModel.bufferTitle)
+    texts += [MenuModel.bufferNote, MenuModel.restartCoreAudioExplanation, MenuModel.restartCoreAudioQuestion,
+              MenuModel.channelChangeQuestion(outputs: 2, inputs: 2).1, StatusPresenter.notInSyncLine,
+              StatusPresenter.nodeConflictLine, StatusPresenter.lockedLine]
+    for t in texts {
+        check(!t.contains(emDash), "em dash in \(t)")
+    }
 }
 
 // MARK: - Summary

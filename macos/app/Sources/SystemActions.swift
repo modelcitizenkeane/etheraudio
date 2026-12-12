@@ -2,10 +2,12 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Helpers that open other apps and files: Audio MIDI Setup, the engine log,
-// and the web UI in the default browser. All functions run on the main actor
-// (menu actions) and return immediately: NSWorkspace launches apps
-// asynchronously.
+// Helpers that open other apps and files (Audio MIDI Setup, the engine log,
+// the web UI in the default browser), restart Core Audio, show the About
+// panel, and the alerts the menu actions use. All functions run on the main
+// actor (menu actions). Opening apps returns immediately (NSWorkspace
+// launches them asynchronously); alerts and the Core Audio restart are
+// modal.
 
 import AppKit
 
@@ -77,6 +79,42 @@ enum SystemActions {
         }
     }
 
+    /// Restarts coreaudiod with an administrator prompt (SPEC 10): runs
+    /// `killall coreaudiod` through NSAppleScript's `do shell script ... with
+    /// administrator privileges`. launchd starts coreaudiod again at once.
+    /// A cancelled password prompt or another failure is shown in an alert.
+    static func restartCoreAudio() {
+        guard let script = NSAppleScript(source: MenuModel.restartCoreAudioScript) else {
+            showError(title: "Could not restart Core Audio",
+                      message: MenuModel.restartCoreAudioFailure(errorNumber: nil, message: nil))
+            return
+        }
+        var errorInfo: NSDictionary?
+        _ = script.executeAndReturnError(&errorInfo)
+        if let info = errorInfo {
+            let number = (info[NSAppleScript.errorNumber] as? NSNumber)?.intValue
+            let message = info[NSAppleScript.errorMessage] as? String
+            showError(title: "Could not restart Core Audio",
+                      message: MenuModel.restartCoreAudioFailure(errorNumber: number, message: message))
+        }
+    }
+
+    /// The standard About panel with the app icon: "EtherAudio 0.0.2...",
+    /// The Barn Church, MPL-2.0 (SPEC 10).
+    static func showAbout(version: String) {
+        NSApp.activate()
+        let credits = NSAttributedString(
+            string: "Made for The Barn Church.\nLicensed under the Mozilla Public License 2.0 (MPL-2.0).",
+            attributes: [.font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
+                         .foregroundColor: NSColor.labelColor])
+        NSApp.orderFrontStandardAboutPanel(options: [
+            .applicationName: "EtherAudio",
+            .applicationVersion: version,
+            .version: "",
+            .credits: credits,
+        ])
+    }
+
     /// Shows a modal informational alert. The app is an accessory (menu bar)
     /// app, so it activates itself first to bring the alert to the front.
     static func showError(title: String, message: String) {
@@ -87,5 +125,43 @@ enum SystemActions {
         alert.informativeText = message
         alert.addButton(withTitle: "OK")
         _ = alert.runModal()
+    }
+}
+
+/// Modal alerts for the menu actions. The app is an accessory (menu bar)
+/// app, so each activates it first to bring the alert to the front.
+@MainActor
+enum Alerts {
+    /// Asks a question with [button] and [Cancel]; true for [button].
+    static func confirm(_ message: String, _ informative: String, button: String) -> Bool {
+        NSApp.activate()
+        let alert = NSAlert()
+        alert.messageText = message
+        alert.informativeText = informative
+        alert.addButton(withTitle: button)
+        alert.addButton(withTitle: "Cancel")
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    /// Shows an error from the engine verbatim (423 included).
+    static func error(_ title: String, _ message: String?) {
+        SystemActions.showError(title: title,
+                                message: message ?? "Something went wrong. Please try again.")
+    }
+
+    /// Asks for one line of text; nil when cancelled.
+    static func askText(_ message: String, _ informative: String, button: String) -> String? {
+        NSApp.activate()
+        let alert = NSAlert()
+        alert.messageText = message
+        alert.informativeText = informative
+        alert.addButton(withTitle: button)
+        alert.addButton(withTitle: "Cancel")
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24))
+        field.placeholderString = "Sunday"
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        guard alert.runModal() == .alertFirstButtonReturn else { return nil }
+        return field.stringValue
     }
 }

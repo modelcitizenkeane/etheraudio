@@ -2,122 +2,104 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Routing UI test against a mocked API (no engine needed): the per-stream
-// `error` of /api/v1/status (socket could not be created, SPEC 7) and the
-// top-level `interface_error` (loopback fallback, configured interface
-// missing) must be visible, and must disappear again when the engine
-// reports null. Also checks that error text is inserted as text, not HTML.
+// Header, banners and error text against the mocked API (SPEC 12.1,
+// 12.6): status pills in plain words, the banners for interface warnings,
+// Wi-Fi, node-id conflict and an unreachable engine; per-stream send errors
+// and warnings shown as text (never parsed as HTML) on the Send and Status
+// tabs, cleared again when the engine reports null; an idle Core Audio
+// driver is not a warning; the wordmark is hidden below 720 px and the
+// symbol then carries the name.
 //
-// Needs Node 18+ and Playwright with Chromium (require('playwright')).
 // Usage: node crates/ea-engine/ui/test/ui-status-errors.js
 
 'use strict';
-const fs = require('fs');
-const path = require('path');
 const assert = require('assert');
-const { chromium } = require('playwright');
+const H = require('./harness');
+const FX = require('./fixtures/fixtures');
 
-const UI = path.resolve(__dirname, '..');
-const BASE = 'http://ea-ui.test/';
-const TYPES = { 'index.html': 'text/html', 'app.js': 'text/javascript', 'style.css': 'text/css' };
-
-function status(broken) {
-  const err = (m) => (broken ? m : null);
-  return {
-    version: '0.0.1', hostname: 'foh-mac', interface: 'lo0', ip: '127.0.0.1',
-    interface_error: err('network interface "en7" not found; using loopback lo0'),
-    engine_state: 1, sample_rate: 48000, channels_play: 64, channels_rec: 64, uptime_s: 12,
-    clock: { role: 'freerun' }, driver: { connected: false, io_running: false },
-    tx: [
-      { id: 'tx1', name: 'Mains', enabled: true, error: err('bind 0.0.0.0:5004: Address in use <b>x</b>'),
-        warning: null, dest: '239.69.1.1', port: 5004, channels: 2, first_channel: 1,
-        packets: 0, bytes: 0, underruns: 0, skipped: 0, send_errors: 0 },
-      { id: 'tx2', name: 'Fine', enabled: true, error: null,
-        warning: err('10.0.0.9 also sends "Desk" to 239.69.1.2:5004; receivers may get both streams: set another dest'),
-        dest: '239.69.1.2',
-        port: 5004, channels: 2, first_channel: 3, packets: 10, bytes: 0, underruns: 0, skipped: 0, send_errors: 0 },
-    ],
-    rx: [
-      { id: 'rx1', name: 'Stage', enabled: true, error: err('join 239.1.2.3 on lo0: No such device'),
-        first_channel: 1, channels: 2, source: '10.0.0.5 -> 239.1.2.3:5004', packets: 0, bytes: 0,
-        lost: 0, late: 0, early: 0, malformed: 0, receiving: false },
-    ],
-  };
-}
+const step = H.stepper('status');
 
 async function main() {
-  let broken = true;
-  const browser = await chromium.launch();
+  const { page, engine, errs } = await H.open(FX.standard(), { hash: '#send' });
   try {
-    const p = await browser.newPage();
-    const errs = [];
-    p.on('console', (m) => { if (m.type() === 'error') errs.push(m.text()); });
-    p.on('pageerror', (e) => errs.push('pageerror ' + e.message));
-    await p.route(BASE + '**', (route) => {
-      const u = new URL(route.request().url());
-      const api = u.pathname.replace(/^\/api\/v1\//, '');
-      const json = (v) => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify(v) });
-      if (api === 'status') return json(status(broken));
-      if (api === 'config') return json({ device_name: 'EtherAudio' });
-      if (api === 'discovered') return json([]);
-      if (api === 'meters') return json({});
-      const f = u.pathname === '/' ? 'index.html' : u.pathname.slice(1);
-      if (!TYPES[f]) return route.fulfill({ status: 404, body: '' });
-      return route.fulfill({ status: 200, contentType: TYPES[f], body: fs.readFileSync(path.join(UI, f)) });
-    });
-    const step = (s) => console.log('ok -', s);
+    await page.waitForSelector('#send-list .scard');
+    assert.strictEqual(await page.textContent('#pill-clock'), 'Clock: locked to network leader');
+    assert.strictEqual(await page.getAttribute('#pill-clock', 'data-tone'), 'ok');
+    assert.strictEqual(await page.textContent('#pill-dev'), 'Audio device: in use, 64 out / 64 in');
+    assert.strictEqual(await page.textContent('#pill-net'), 'Network: en0 192.168.1.20');
+    assert.strictEqual(await page.textContent('#h-dev'), 'foh-mac');
+    for (const id of ['b-offline', 'b-iface', 'b-wifi', 'b-conflict', 'b-restart', 'b-sync']) assert.strictEqual(await page.isVisible('#' + id), false, id);
+    step('pills in plain words; no banners when all is well');
 
-    await p.goto(BASE);
-    await p.waitForSelector('#tbl-rx tbody tr');
-    await p.waitForSelector('#if-warn', { state: 'visible' });
-    assert.match(await p.textContent('#if-warn-msg'), /not found; using loopback lo0/);
-    step('interface_error shown as a banner');
+    engine.statusExtra = {
+      interface_error: 'network interface "en7" not found; using loopback lo0',
+      interface_wireless: true,
+      node_id_conflict: { other_ip: '192.168.1.77', other_name: 'old-mac' },
+      clock: { mode: 'auto', role: 'freerun', locked: false, ptp_enabled: true },
+      driver: { connected: false, io_running: false, in_sync: false },
+    };
+    await page.waitForSelector('#b-iface', { state: 'visible' });
+    assert.match(await page.textContent('#b-iface-msg'), /not found; using loopback lo0/);
+    assert.strictEqual(await page.isVisible('#b-wifi'), true);
+    assert.match(await page.textContent('#b-wifi'), /over Wi-Fi\. Use a wired connection/);
+    assert.match(await page.textContent('#b-conflict'), /old-mac, 192\.168\.1\.77/);
+    assert.strictEqual(await page.textContent('#pill-clock'), 'Clock: no leader found, own clock');
+    assert.strictEqual(await page.textContent('#pill-dev'), 'Audio device: 64 out / 64 in, not in use');
+    assert.strictEqual(await page.getAttribute('#pill-dev', 'data-tone'), 'idle', 'an idle driver is not a warning');
+    assert.strictEqual(await page.getAttribute('#pill-net', 'data-tone'), 'warn');
+    step('interface warning, Wi-Fi and node-id conflict banners; clock and idle driver pills');
 
-    const txErr = p.locator('#tbl-tx tbody tr').nth(0).locator('.warn-t.sub2');
-    assert(await txErr.isVisible());
-    assert.strictEqual(await txErr.textContent(), 'bind 0.0.0.0:5004: Address in use <b>x</b>');
-    assert.strictEqual(await txErr.locator('b').count(), 0, 'error text must not be parsed as HTML');
-    step('tx error shown on its row, as text');
+    // Send errors as text.
+    const orig = engine.sendJson.bind(engine);
+    engine.sendJson = (s) => { const j = orig(s); j.streams[0].error = 'bind 0.0.0.0:5004: Address in use <b>x</b>'; return j; };
+    await page.waitForFunction(() => /Error: bind 0\.0\.0\.0:5004/.test(document.getElementById('send-list').textContent));
+    const cell = page.locator('#send-list td.st-bad');
+    assert.strictEqual(await cell.textContent(), 'Error: bind 0.0.0.0:5004: Address in use <b>x</b>');
+    assert.strictEqual(await cell.locator('b').count(), 0, 'error text must not be parsed as HTML');
+    await page.click('#t-status');
+    await page.waitForFunction(() => /Address in use/.test(document.getElementById('st-tx').textContent));
+    assert.strictEqual(await page.locator('#st-tx b').count(), 0);
+    assert.match(await page.textContent('#st-tx thead'), /Start silence/);
+    engine.sendJson = orig;
+    await page.waitForFunction(() => !/Address in use/.test(document.getElementById('st-tx').textContent));
+    await page.click('#t-send');
+    await page.waitForFunction(() => !/Address in use/.test(document.getElementById('send-list').textContent));
+    step('send stream error shown as text on the Send and Status tabs, cleared when null');
 
-    const txWarn = p.locator('#tbl-tx tbody tr').nth(1).locator('.warn-t.sub2');
-    assert(await txWarn.isVisible());
-    assert.match(await txWarn.textContent(), /^10\.0\.0\.9 also sends "Desk" to 239\.69\.1\.2:5004/);
-    step('tx dest warning shown on its row');
+    engine.statusExtra = {};
+    await page.waitForSelector('#b-iface', { state: 'hidden' });
+    assert.strictEqual(await page.isVisible('#b-conflict'), false);
+    engine.offline = true;
+    await page.waitForSelector('#b-offline', { state: 'visible' });
+    assert.match(await page.textContent('#b-offline'), /EtherAudio is not reachable\./);
+    assert.match(await page.textContent('#pill-clock'), /Clock: unknown/);
+    engine.offline = false;
+    await page.waitForSelector('#b-offline', { state: 'hidden' });
+    step('banners clear; "not reachable" banner while the engine is down');
 
-    const rxRow = p.locator('#tbl-rx tbody tr').nth(0);
-    assert.strictEqual(await rxRow.locator('.warn-t.sub2').textContent(), 'join 239.1.2.3 on lo0: No such device');
-    assert.strictEqual(await rxRow.locator('.sig').textContent(), 'Error');
-    step('rx error shown, signal reads Error');
+    // Status tab counters.
+    await page.click('#t-status');
+    await page.waitForSelector('#st-rx tbody tr');
+    assert.match(await page.textContent('#st-rx tbody'), /Band 1-8.*3-5.*Receiving/);
+    assert.strictEqual(await page.locator('#map-play .cm').count(), 64);
+    assert.strictEqual(await page.locator('#map-play .cm.on').count(), 8);
+    step('Status tab: channel map sized to the counts, counter tables');
 
-    broken = false;
-    await p.waitForSelector('#if-warn', { state: 'hidden' });
-    await p.waitForFunction(() => document.querySelector('#tbl-rx .sig').textContent === 'No packets');
-    assert(!(await txErr.isVisible()));
-    assert(!(await txWarn.isVisible()));
-    assert(!(await rxRow.locator('.warn-t.sub2').isVisible()));
-    step('errors cleared when the engine reports null');
+    // Small window: wordmark hidden, symbol named.
+    await page.setViewportSize({ width: 680, height: 500 });
+    await page.waitForFunction(() => document.getElementById('brand-symbol').alt === 'EtherAudio');
+    assert.strictEqual(await page.isVisible('.brand-wordmark'), false);
+    await page.setViewportSize({ width: 1200, height: 800 });
+    await page.waitForFunction(() => document.getElementById('brand-symbol').alt === '');
+    assert.strictEqual(await page.isVisible('.brand-wordmark'), true);
+    const wm = await page.locator('.brand-wordmark').boundingBox();
+    assert(wm.width >= 180 && Math.round(wm.height) === 40, 'wordmark 40 px tall and at least 180 px wide: ' + JSON.stringify(wm));
+    step('below 720 px the wordmark is hidden and the symbol has alt "EtherAudio"; wordmark 40 px tall, >= 180 px wide');
 
-    // R1-UI-1 regression: the logo's waveform stroke must resolve to a
-    // colour (an undefined custom property computes to none), in both
-    // colour schemes, and must differ from the logo's accent fill.
-    for (const scheme of ['light', 'dark']) {
-      await p.emulateMedia({ colorScheme: scheme });
-      const logo = await p.evaluate(() => {
-        const svg = document.querySelector('svg.logo');
-        return {
-          stroke: getComputedStyle(svg.querySelector('path')).stroke,
-          fill: getComputedStyle(svg.querySelector('rect')).fill,
-        };
-      });
-      assert.match(logo.stroke, /^rgb\(/, `logo stroke (${scheme}) is ${logo.stroke}`);
-      assert.notStrictEqual(logo.stroke, logo.fill, `logo stroke equals its fill (${scheme})`);
-    }
-    step('logo waveform visible in light and dark');
-
-    assert.deepStrictEqual(errs, [], 'browser console errors');
-    step('no console errors');
+    assert.deepStrictEqual(errs.filter((e) => !/ERR_CONNECTION_REFUSED|ERR_FAILED/.test(e)), [], 'browser console errors');
+    step('no console errors (other than the deliberate offline period)');
   } finally {
-    await browser.close();
+    await H.closeBrowser();
   }
 }
 

@@ -225,8 +225,10 @@ impl RxRuntime {
 
     /// Sets the expected sender address (None = any).
     pub fn set_origin_filter(&self, ip: Option<Ipv4Addr>) {
-        self.origin_filter
-            .store(ip.map(u32::from).unwrap_or(0), std::sync::atomic::Ordering::Release);
+        self.origin_filter.store(
+            ip.map(u32::from).unwrap_or(0),
+            std::sync::atomic::Ordering::Release,
+        );
     }
 
     /// The socket's file descriptor. RT-safe.

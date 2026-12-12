@@ -110,7 +110,11 @@ pub fn classify(window: &PlayWindow, s: u64, n: u64, lo: u64, hi: u64) -> Packet
         return PacketFill::Full;
     }
     // Missing frames: [s, lo) and [hi, s+n) (all of them if none copied).
-    let last_missing = if !copied || hi < s + n { s + n - 1 } else { lo - 1 };
+    let last_missing = if !copied || hi < s + n {
+        s + n - 1
+    } else {
+        lo - 1
+    };
     if last_missing >= window.valid_from {
         PacketFill::Underrun
     } else {
@@ -616,7 +620,11 @@ mod tests {
         drv_write(&shm, t, 48, 0.75);
         let (len, fill) = build_tx_packet(&e, &src, s, 2, &mut buf);
         assert_eq!(peak_of_packet(&buf, len, 8), 0.0);
-        assert_eq!(fill, PacketFill::StartSilence, "new timeline during the copy");
+        assert_eq!(
+            fill,
+            PacketFill::StartSilence,
+            "new timeline during the copy"
+        );
     }
 
     #[test]
@@ -715,7 +723,10 @@ mod tests {
         assert_eq!(classify(&a, 1200, 48, lo, hi), PacketFill::Full);
         // Closed window while running: start silence.
         let closed = PlayWindow::from_fields(true, EA_PLAY_WINDOW_CLOSED, 1, 2000, 1);
-        assert_eq!(classify(&closed, 1200, 48, 1200, 1200), PacketFill::StartSilence);
+        assert_eq!(
+            classify(&closed, 1200, 48, 1200, 1200),
+            PacketFill::StartSilence
+        );
         // Driver idle: neither.
         let idle = PlayWindow::from_fields(false, 1000, 1, 2000, 1);
         assert_eq!(classify(&idle, 1200, 48, 1200, 1200), PacketFill::Full);

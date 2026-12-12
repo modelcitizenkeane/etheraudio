@@ -133,7 +133,7 @@ pub fn finish_write(h: &ShmHeader, w: &ToneWrite) {
     h.publish_play_written_until(w.to);
 }
 
-/// Writes the tone for frames `[from, to)` (all 64 channels, silence on
+/// Writes the tone for frames `[from, to)` (all P channels, silence on
 /// the others, like a mixed driver output).
 pub fn write_tone(ring: &Ring<'_>, from: u64, to: u64, ch: usize, freq_mhz: u64, amp: f32) {
     if to <= from {
@@ -152,7 +152,7 @@ pub fn write_tone(ring: &Ring<'_>, from: u64, to: u64, ch: usize, freq_mhz: u64,
 mod imp {
     use super::*;
     use ea_core::hostclock;
-    use ea_core::shm::{PosixShm, DRIVER_STATE_IDLE, DRIVER_STATE_IO_RUNNING, EA_MAX_CHANNELS};
+    use ea_core::shm::{PosixShm, DRIVER_STATE_IDLE, DRIVER_STATE_IO_RUNNING};
 
     fn open(name: &str) -> Result<PosixShm, String> {
         PosixShm::open(name).map_err(|e| {
@@ -161,9 +161,6 @@ mod imp {
     }
 
     pub fn tone(shm_name: &str, o: &ToneOpts) -> Result<(), String> {
-        if o.channel < 1 || o.channel > EA_MAX_CHANNELS {
-            return Err(format!("--channel must be 1..{EA_MAX_CHANNELS}"));
-        }
         if !(o.freq_hz > 0.0 && o.freq_hz < 24_000.0) {
             return Err("--freq must be between 0 and 24000 Hz".into());
         }
@@ -173,6 +170,11 @@ mod imp {
         hostclock::init();
         install_signal_handlers();
         let shm = open(shm_name)?;
+        // SPEC 8: P and R come from the header.
+        let (p, _) = shm.view().geometry();
+        if o.channel < 1 || o.channel > p {
+            return Err(format!("--channel must be 1..{p}"));
+        }
         let h = shm.header();
         let ring = shm.play_ring();
         let ch = o.channel as usize - 1;
@@ -226,7 +228,7 @@ mod imp {
         let shm = open(shm_name)?;
         let h = shm.header();
         let ring = shm.rec_ring();
-        let n = EA_MAX_CHANNELS as usize;
+        let n = ring.channels();
         let mut peaks = vec![0f32; n];
         let start = Instant::now();
         while !STOP.load(Ordering::SeqCst) && !duration.is_some_and(|d| start.elapsed() >= d) {
@@ -287,7 +289,7 @@ pub fn format_meter_line(elapsed_s: f64, peaks: &[f32]) -> String {
 mod tests {
     use super::*;
     use ea_core::ring::OwnedRing;
-    use ea_core::shm::{ShmView, DRIVER_STATE_IO_RUNNING, EA_MAX_IO_FRAMES, EA_SHM_TOTAL_SIZE};
+    use ea_core::shm::{total_size, ShmView, DRIVER_STATE_IO_RUNNING, EA_MAX_IO_FRAMES};
 
     #[test]
     fn sine_is_exact_and_continuous() {
@@ -321,7 +323,7 @@ mod tests {
     struct Region(Vec<std::sync::atomic::AtomicU64>);
     impl Region {
         fn new() -> Region {
-            let n = EA_SHM_TOTAL_SIZE.div_ceil(8) + 8;
+            let n = total_size(64, 64).div_ceil(8) + 8;
             Region(
                 (0..n)
                     .map(|_| std::sync::atomic::AtomicU64::new(0))
@@ -333,8 +335,8 @@ mod tests {
             // SAFETY: the buffer covers aligned..aligned+TOTAL and outlives
             // the view in each test.
             let mut v =
-                unsafe { ShmView::from_raw(aligned as *mut u8, EA_SHM_TOTAL_SIZE) }.unwrap();
-            v.init_header(1);
+                unsafe { ShmView::from_raw(aligned as *mut u8, total_size(64, 64)) }.unwrap();
+            v.init_header(1, 64, 64, 240, 240);
             v
         }
     }

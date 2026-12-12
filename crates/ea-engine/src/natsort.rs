@@ -108,7 +108,11 @@ mod tests {
     #[test]
     fn case_insensitive_then_bytes() {
         assert_eq!(cmp("Band", "band 2"), Ordering::Less);
-        assert_eq!(cmp("band", "Band"), Ordering::Greater, "byte order tie-break");
+        assert_eq!(
+            cmp("band", "Band"),
+            Ordering::Greater,
+            "byte order tie-break"
+        );
         assert_eq!(cmp("Band", "band"), Ordering::Less);
         assert_eq!(cmp("alpha", "Beta"), Ordering::Less);
         assert_eq!(cmp("Ärger", "ärger"), Ordering::Less);

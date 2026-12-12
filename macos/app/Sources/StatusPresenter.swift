@@ -4,7 +4,7 @@
 
 // Turns an `EngineConnection` into the text and icon shown in the status
 // menu. Pure Foundation code with no AppKit dependency, so it is unit tested
-// (see Tests/StatusTests.swift).
+// (see Tests/main.swift). Menu lines follow docs/SPEC.md section 10.
 
 import Foundation
 
@@ -27,22 +27,38 @@ struct StatusPresentation: Equatable {
     }
 
     var health: Health
-    /// SF Symbol name for the status item.
+    /// SF Symbol name for the status item. For `okSymbol` the app shows
+    /// the brand template image (`templateImageName`) when the bundle has
+    /// it, and this symbol otherwise.
     var symbolName: String
     /// Short tooltip / accessibility description.
     var tooltip: String
     /// Status lines in display order (engine, clock, driver, network,
-    /// network problem, streams, stream errors).
+    /// network problem, device, receive buffer, sending, routes, lock,
+    /// identity conflict, device not in sync, stream errors).
     var lines: [String]
 }
 
 enum StatusPresenter {
-    /// Normal icon (SF Symbols, macOS 11+).
-    static let okSymbol = "waveform"
+    /// Normal icon: the brand guide's stand-in for the braid (SF Symbols,
+    /// macOS 11+), used when the template image is missing.
+    static let okSymbol = "infinity"
     /// Icon when the engine is unreachable or needs attention.
     static let warningSymbol = "exclamationmark.triangle"
+    /// Brand template image in the app's Resources
+    /// (`StatusIconTemplate.png` and `@2x`, SPEC 12.9).
+    static let templateImageName = "StatusIconTemplate"
 
-    static func present(_ connection: EngineConnection, now: Date = Date()) -> StatusPresentation {
+    /// Shown when the Core Audio device has not reached the engine's
+    /// settings 15 s after the driver connected (SPEC 3.3, 10).
+    static let notInSyncLine = "Audio device has not picked up the change"
+    static let lockedLine = "Routing is locked"
+    static let nodeConflictLine = "Another Mac uses this Mac's EtherAudio identity. See Settings."
+
+    /// - Parameter deviceNotInSync: true when `DeviceSyncWatch` says the
+    ///   device has been out of step for at least 15 s.
+    static func present(_ connection: EngineConnection, now: Date = Date(),
+                        deviceNotInSync: Bool = false) -> StatusPresentation {
         switch connection {
         case .connecting:
             return StatusPresentation(
@@ -64,11 +80,11 @@ enum StatusPresenter {
                 lines: lines)
 
         case .online(let status, _):
-            return presentOnline(status)
+            return presentOnline(status, deviceNotInSync: deviceNotInSync)
         }
     }
 
-    private static func presentOnline(_ s: EngineStatus) -> StatusPresentation {
+    private static func presentOnline(_ s: EngineStatus, deviceNotInSync: Bool) -> StatusPresentation {
         var lines: [String] = []
 
         // Engine
@@ -88,15 +104,42 @@ enum StatusPresenter {
         // Network
         if !s.interface.isEmpty || !s.ip.isEmpty {
             let parts = [s.interface, s.ip].filter { !$0.isEmpty }
-            lines.append("Network: " + parts.joined(separator: " · "))
+            var line = "Network: " + parts.joined(separator: " · ")
+            if s.interfaceWireless { line += " (Wi-Fi)" }
+            lines.append(line)
         }
         let interfaceProblem = problemText(s.interfaceError)
         if let problem = interfaceProblem {
             lines.append("Network problem: " + problem)
         }
 
-        // Streams
-        lines.append(streamsText(tx: s.tx, rx: s.rx))
+        // Device size and latency (0.0.2 engines)
+        if let device = deviceText(s) {
+            lines.append(device)
+        }
+        if let buffer = receiveBufferText(s) {
+            lines.append(buffer)
+        }
+
+        // Sending and routes
+        lines.append(sendingText(s.tx, bandwidth: s.txBandwidthMbps))
+        if let routes = s.routes {
+            if let text = routesText(routes) { lines.append(text) }
+        } else {
+            // 0.0.1 engine: receive streams instead of routes.
+            lines.append(legacyReceiveText(s.rx))
+        }
+
+        if s.routingLocked {
+            lines.append(lockedLine)
+        }
+        if s.nodeIdConflict != nil {
+            lines.append(nodeConflictLine)
+        }
+        if deviceNotInSync {
+            lines.append(notInSyncLine)
+        }
+
         let errors = streamErrorLines(tx: s.tx, rx: s.rx)
         lines.append(contentsOf: errors)
 
@@ -189,16 +232,100 @@ enum StatusPresenter {
         return Array(all.prefix(shown)) + ["\(all.count - shown) more streams failed to start"]
     }
 
-    static func streamsText(tx: [TxStreamStatus], rx: [RxStreamStatus]) -> String {
-        // A stream with an error is configured but not running.
-        let txSending = tx.filter { $0.enabled && problemText($0.error) == nil }.count
-        let rxEnabled = rx.filter { $0.enabled }.count
-        let rxReceiving = rx.filter { $0.enabled && $0.receiving }.count
-        var text = "Streams: \(txSending) of \(tx.count) sending · \(rxEnabled) of \(rx.count) receiving"
-        if rxEnabled > 0 && rxReceiving < rxEnabled {
-            text += " (\(rxEnabled - rxReceiving) silent)"
+    /// "Device: 64 outputs, 64 inputs", with "(restarting…)" while a
+    /// channel-count change waits for the engine restart. Nil for 0.0.1
+    /// engines, which have no channel setting.
+    static func deviceText(_ s: EngineStatus) -> String? {
+        guard s.channelsConfigured != nil || s.restartPending else { return nil }
+        let counts = s.restartPending ? s.configuredCounts
+            : ChannelCounts(outputs: s.channelsPlay, inputs: s.channelsRec)
+        guard counts.outputs > 0, counts.inputs > 0 else { return nil }
+        var text = "Device: " + countsText(counts)
+        if s.restartPending { text += " (restarting…)" }
+        return text
+    }
+
+    /// "64 outputs, 64 inputs", "1 output, 2 inputs".
+    static func countsText(_ c: ChannelCounts) -> String {
+        plural(c.outputs, "output") + ", " + plural(c.inputs, "input")
+    }
+
+    /// "Receive buffer: 5 ms (apps see 6.0 ms in, 6.0 ms out)"; nil for
+    /// 0.0.1 engines.
+    static func receiveBufferText(_ s: EngineStatus) -> String? {
+        guard let ms = s.rxLatencyMs else { return nil }
+        var text = "Receive buffer: \(formatMs(ms)) ms"
+        if let l = s.latency {
+            text += " (apps see " + formatOneDecimal(l.inputMs) + " ms in, "
+                + formatOneDecimal(l.outputMs) + " ms out)"
         }
         return text
+    }
+
+    /// "Sending: 4 streams, about 38.6 Mbit/s", "Sending: 3 of 4 streams,
+    /// ..." when some are off or failed, "Sending: nothing".
+    static func sendingText(_ tx: [TxStreamStatus], bandwidth: Double?) -> String {
+        if tx.isEmpty { return "Sending: nothing" }
+        // A stream with an error is configured but not running.
+        let sending = tx.filter { $0.enabled && problemText($0.error) == nil }.count
+        var text = "Sending: "
+        if sending == tx.count {
+            text += plural(tx.count, "stream")
+        } else {
+            text += "\(sending) of " + plural(tx.count, "stream")
+        }
+        if let mbps = bandwidth, mbps > 0, sending > 0 {
+            text += ", about " + formatOneDecimal(mbps) + " Mbit/s"
+        }
+        return text
+    }
+
+    /// "Routes: 22 receiving, 2 waiting for source"; nil without routes.
+    /// The other states are listed only when nonzero (SPEC 10).
+    static func routesText(_ r: RouteCounts) -> String? {
+        guard r.total > 0 else { return nil }
+        var parts = ["\(r.receiving) receiving"]
+        if r.connecting > 0 { parts.append("\(r.connecting) connecting") }
+        if r.outOfTime > 0 { parts.append("\(r.outOfTime) out of time") }
+        if r.noAudio > 0 { parts.append("\(r.noAudio) no audio") }
+        if r.waiting > 0 { parts.append("\(r.waiting) waiting for source") }
+        if r.error > 0 { parts.append(plural(r.error, "error")) }
+        return "Routes: " + parts.joined(separator: ", ")
+    }
+
+    /// 0.0.1 engines: "Receiving: 1 of 2 streams (1 silent)".
+    static func legacyReceiveText(_ rx: [RxStreamStatus]) -> String {
+        let enabled = rx.filter { $0.enabled }.count
+        let receiving = rx.filter { $0.enabled && $0.receiving }.count
+        var text = "Receiving: \(receiving) of " + plural(enabled, "stream")
+        if enabled > 0 && receiving < enabled {
+            text += " (\(enabled - receiving) silent)"
+        }
+        return text
+    }
+
+    /// "1 output", "2 outputs".
+    static func plural(_ n: Int, _ word: String) -> String {
+        n == 1 ? "1 \(word)" : "\(n) \(word)s"
+    }
+
+    /// Milliseconds without trailing zeros: 5 -> "5", 7.5 -> "7.5",
+    /// 0.25 -> "0.25" (two decimals at most).
+    static func formatMs(_ ms: Double) -> String {
+        guard ms.isFinite else { return "-" }
+        let hundredths = (ms * 100).rounded()
+        if hundredths.truncatingRemainder(dividingBy: 100) == 0 {
+            return String(Int(hundredths / 100))
+        }
+        var text = String(format: "%.2f", hundredths / 100)
+        while text.hasSuffix("0") { text.removeLast() }
+        return text
+    }
+
+    /// One decimal: 6 -> "6.0".
+    static func formatOneDecimal(_ x: Double) -> String {
+        guard x.isFinite else { return "-" }
+        return String(format: "%.1f", x)
     }
 
     /// "45s", "12m 03s", "3h 07m", "2d 04h".
@@ -217,7 +344,7 @@ enum StatusPresenter {
 
     /// Formats a signed nanosecond offset with a sensible unit.
     static func formatNanoseconds(_ ns: Double) -> String {
-        guard ns.isFinite else { return "–" }
+        guard ns.isFinite else { return "-" }
         let a = abs(ns)
         if a < 1_000 { return String(format: "%.0f ns", ns) }
         if a < 1_000_000 { return String(format: "%.1f µs", ns / 1_000) }

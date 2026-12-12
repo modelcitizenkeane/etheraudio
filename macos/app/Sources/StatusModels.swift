@@ -2,13 +2,16 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-// Codable models for `GET /api/v1/status` (docs/SPEC.md section 7).
+// Codable models for `GET /api/v1/status` (docs/SPEC.md section 7.8).
 //
 // Field names match the engine's JSON exactly (snake_case, mapped through
 // explicit CodingKeys). Decoding is deliberately lenient: a missing or
 // mistyped field falls back to a neutral default instead of failing the whole
 // response, so an engine that is slightly newer or older than this app still
 // produces a useful menu. Numbers are accepted as JSON integers or floats.
+// A 0.0.1 status (no device, latency, routes or lock fields; `first_channel`
+// on streams) still decodes: the new fields are then nil or empty and the
+// menu leaves out the lines that need them.
 
 import Foundation
 
@@ -48,6 +51,13 @@ extension KeyedDecodingContainer {
             return Int(d)
         }
         return fallback
+    }
+
+    /// Decodes a number (integer or float) as a Double; nil when missing,
+    /// null, mistyped or not finite.
+    func number(_ key: Key) -> Double? {
+        guard let d = try? decodeIfPresent(Double.self, forKey: key), d.isFinite else { return nil }
+        return d
     }
 
     /// Decodes an array, returning an empty array on any error.
@@ -119,41 +129,76 @@ enum EngineState: Codable, Equatable {
 
 // MARK: - Status response
 
-/// Root object of `GET /api/v1/status`.
+/// Root object of `GET /api/v1/status` (SPEC 7.8).
 struct EngineStatus: Codable, Equatable {
     var version: String
     var hostname: String
+    /// "Name of this Mac on the network" (0.0.2); empty from 0.0.1 engines.
+    var deviceName: String = ""
+    var nodeId: String = ""
+    /// Set while another Mac announces this Mac's node id (cloned disk).
+    var nodeIdConflict: NodeIdConflict?
     var interface: String
     /// Why the engine is not using the configured interface (loopback
     /// fallback, configured interface missing or not yet in use); nil when
     /// fine or when an older engine does not send it (SPEC section 7).
     var interfaceError: String?
+    var interfaceWireless: Bool = false
     var ip: String
     var engineState: EngineState
     var sampleRate: Int
+    /// Channel counts of the running shared-memory region.
     var channelsPlay: Int
     var channelsRec: Int
+    /// Saved counts; differ from the running ones while a restart is
+    /// pending. Nil from 0.0.1 engines.
+    var channelsConfigured: ChannelCounts?
+    var restartPending: Bool = false
+    /// Receive buffer in ms; nil from 0.0.1 engines.
+    var rxLatencyMs: Double?
+    /// "Delay at the receiving device" in ms; nil from 0.0.1 engines.
+    var playoutLatencyMs: Double?
+    /// Latencies the device reports to Core Audio; nil from 0.0.1 engines.
+    var latency: LatencyFrames?
+    var routingLocked: Bool = false
+    var configRevision: String = ""
     var uptimeS: Double
     var clock: ClockStatus
     var driver: DriverStatus
+    var txBandwidthMbps: Double?
     var tx: [TxStreamStatus]
     var rx: [RxStreamStatus]
+    /// Route counts by state; nil from 0.0.1 engines.
+    var routes: RouteCounts?
 
     enum CodingKeys: String, CodingKey {
         case version
         case hostname
+        case deviceName = "device_name"
+        case nodeId = "node_id"
+        case nodeIdConflict = "node_id_conflict"
         case interface
         case interfaceError = "interface_error"
+        case interfaceWireless = "interface_wireless"
         case ip
         case engineState = "engine_state"
         case sampleRate = "sample_rate"
         case channelsPlay = "channels_play"
         case channelsRec = "channels_rec"
+        case channelsConfigured = "channels_configured"
+        case restartPending = "restart_pending"
+        case rxLatencyMs = "rx_latency_ms"
+        case playoutLatencyMs = "playout_latency_ms"
+        case latency
+        case routingLocked = "routing_locked"
+        case configRevision = "config_revision"
         case uptimeS = "uptime_s"
         case clock
         case driver
+        case txBandwidthMbps = "tx_bandwidth_mbps"
         case tx
         case rx
+        case routes
     }
 
     init(version: String, hostname: String, interface: String, ip: String,
@@ -180,18 +225,155 @@ struct EngineStatus: Codable, Equatable {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         version = c.lenient(String.self, .version, "")
         hostname = c.lenient(String.self, .hostname, "")
+        deviceName = c.lenient(String.self, .deviceName, "")
+        nodeId = c.lenient(String.self, .nodeId, "")
+        nodeIdConflict = c.lenientOptional(NodeIdConflict.self, .nodeIdConflict)
         interface = c.lenient(String.self, .interface, "")
         interfaceError = c.lenientOptional(String.self, .interfaceError)
+        interfaceWireless = c.lenient(Bool.self, .interfaceWireless, false)
         ip = c.lenient(String.self, .ip, "")
         engineState = c.lenient(EngineState.self, .engineState, .other("unknown"))
         sampleRate = c.integer(.sampleRate)
         channelsPlay = c.integer(.channelsPlay)
         channelsRec = c.integer(.channelsRec)
+        channelsConfigured = c.lenientOptional(ChannelCounts.self, .channelsConfigured)
+        restartPending = c.lenient(Bool.self, .restartPending, false)
+        rxLatencyMs = c.number(.rxLatencyMs)
+        playoutLatencyMs = c.number(.playoutLatencyMs)
+        latency = c.lenientOptional(LatencyFrames.self, .latency)
+        routingLocked = c.lenient(Bool.self, .routingLocked, false)
+        configRevision = c.lenient(String.self, .configRevision, "")
         uptimeS = c.lenient(Double.self, .uptimeS, 0)
         clock = c.lenient(ClockStatus.self, .clock, ClockStatus())
         driver = c.lenient(DriverStatus.self, .driver, DriverStatus())
+        txBandwidthMbps = c.number(.txBandwidthMbps)
         tx = c.list(TxStreamStatus.self, .tx)
         rx = c.list(RxStreamStatus.self, .rx)
+        routes = c.lenientOptional(RouteCounts.self, .routes)
+    }
+
+    /// The counts the device has or is about to get: the saved counts while
+    /// a restart is pending (or whenever the engine sends them), else the
+    /// running region's counts (0.0.1 engines).
+    var configuredCounts: ChannelCounts {
+        if let c = channelsConfigured, c.outputs > 0, c.inputs > 0 { return c }
+        return ChannelCounts(outputs: channelsPlay, inputs: channelsRec)
+    }
+}
+
+/// `node_id_conflict`: another Mac announces this Mac's EtherAudio identity.
+struct NodeIdConflict: Codable, Equatable {
+    var otherIp: String = ""
+    var otherName: String = ""
+
+    enum CodingKeys: String, CodingKey {
+        case otherIp = "other_ip"
+        case otherName = "other_name"
+    }
+
+    init() {}
+
+    init(otherIp: String, otherName: String) {
+        self.otherIp = otherIp
+        self.otherName = otherName
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        otherIp = c.lenient(String.self, .otherIp, "")
+        otherName = c.lenient(String.self, .otherName, "")
+    }
+}
+
+/// `{ "outputs": P, "inputs": R }` (`channels_configured`, device JSON).
+struct ChannelCounts: Codable, Equatable {
+    var outputs: Int = 0
+    var inputs: Int = 0
+
+    init(outputs: Int, inputs: Int) {
+        self.outputs = outputs
+        self.inputs = inputs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        outputs = c.integer(.outputs)
+        inputs = c.integer(.inputs)
+    }
+}
+
+/// `latency` object of the status: what the device reports to Core Audio,
+/// in frames at 48 kHz (SPEC 3.4).
+struct LatencyFrames: Codable, Equatable {
+    var inputFrames: Int = 0
+    var outputFrames: Int = 0
+    var safetyOffsetFrames: Int = 0
+
+    enum CodingKeys: String, CodingKey {
+        case inputFrames = "input_frames"
+        case outputFrames = "output_frames"
+        case safetyOffsetFrames = "safety_offset_frames"
+    }
+
+    init(inputFrames: Int, outputFrames: Int, safetyOffsetFrames: Int) {
+        self.inputFrames = inputFrames
+        self.outputFrames = outputFrames
+        self.safetyOffsetFrames = safetyOffsetFrames
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        inputFrames = c.integer(.inputFrames)
+        outputFrames = c.integer(.outputFrames)
+        safetyOffsetFrames = c.integer(.safetyOffsetFrames)
+    }
+
+    /// What apps add before their own buffer, in ms: (latency + safety
+    /// offset) / 48 (SPEC 7.8 `input_ms`/`output_ms`).
+    var inputMs: Double { Double(inputFrames + safetyOffsetFrames) / 48.0 }
+    var outputMs: Double { Double(outputFrames + safetyOffsetFrames) / 48.0 }
+}
+
+/// `routes` object: number of routes per state (SPEC 7.6, 7.8).
+struct RouteCounts: Codable, Equatable {
+    var total: Int = 0
+    var receiving: Int = 0
+    var outOfTime: Int = 0
+    var connecting: Int = 0
+    var noAudio: Int = 0
+    var waiting: Int = 0
+    var error: Int = 0
+
+    enum CodingKeys: String, CodingKey {
+        case total, receiving
+        case outOfTime = "out_of_time"
+        case connecting
+        case noAudio = "no_audio"
+        case waiting, error
+    }
+
+    init() {}
+
+    init(total: Int, receiving: Int, outOfTime: Int = 0, connecting: Int = 0,
+         noAudio: Int = 0, waiting: Int = 0, error: Int = 0) {
+        self.total = total
+        self.receiving = receiving
+        self.outOfTime = outOfTime
+        self.connecting = connecting
+        self.noAudio = noAudio
+        self.waiting = waiting
+        self.error = error
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        total = c.integer(.total)
+        receiving = c.integer(.receiving)
+        outOfTime = c.integer(.outOfTime)
+        connecting = c.integer(.connecting)
+        noAudio = c.integer(.noAudio)
+        waiting = c.integer(.waiting)
+        error = c.integer(.error)
     }
 }
 
@@ -233,50 +415,90 @@ struct ClockStatus: Codable, Equatable {
 }
 
 /// `driver` object: whether the HAL plug-in has mapped shared memory and is
-/// running IO.
+/// running IO, and (0.0.2) what the Core Audio device currently has.
 struct DriverStatus: Codable, Equatable {
     var connected: Bool = false
     var ioRunning: Bool = false
+    /// Counts and latencies the Core Audio device currently has (0 = the
+    /// driver has not reported yet, or a 0.0.1 engine).
+    var channelsPlay: Int = 0
+    var channelsRec: Int = 0
+    var recLatencyFrames: Int = 0
+    var playLatencyFrames: Int = 0
+    /// A configuration change is wanted or in progress.
+    var updating: Bool = false
+    /// The device matches the engine's settings. Nil from 0.0.1 engines
+    /// (treated as in sync: they had nothing to sync).
+    var inSync: Bool?
 
     enum CodingKeys: String, CodingKey {
         case connected
         case ioRunning = "io_running"
+        case channelsPlay = "channels_play"
+        case channelsRec = "channels_rec"
+        case recLatencyFrames = "rec_latency_frames"
+        case playLatencyFrames = "play_latency_frames"
+        case updating
+        case inSync = "in_sync"
     }
 
     init() {}
 
-    init(connected: Bool, ioRunning: Bool) {
+    init(connected: Bool, ioRunning: Bool, inSync: Bool? = nil) {
         self.connected = connected
         self.ioRunning = ioRunning
+        self.inSync = inSync
     }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         connected = c.lenient(Bool.self, .connected, false)
         ioRunning = c.lenient(Bool.self, .ioRunning, false)
+        channelsPlay = c.integer(.channelsPlay)
+        channelsRec = c.integer(.channelsRec)
+        recLatencyFrames = c.integer(.recLatencyFrames)
+        playLatencyFrames = c.integer(.playLatencyFrames)
+        updating = c.lenient(Bool.self, .updating, false)
+        inSync = c.lenientOptional(Bool.self, .inSync)
     }
 }
 
-/// One entry of the `tx` array.
+/// One entry of the `tx` array: one network stream (part) of a send.
 struct TxStreamStatus: Codable, Equatable {
     var id: String = ""
+    /// Id of the send this stream belongs to (0.0.2).
+    var send: String = ""
+    var part: Int = 0
     var name: String = ""
     var enabled: Bool = false
     /// Why the stream is configured but not running (its socket could not
     /// be created, SPEC section 7); nil when fine or from older engines.
     var error: String?
+    var warning: String?
     var dest: String = ""
     var port: Int = 0
     var channels: Int = 0
+    /// 0.0.1 only (contiguous output ranges); 0 when absent.
     var firstChannel: Int = 0
+    /// Device output per stream channel; nil for an empty (silent) place.
+    var outputs: [Int?] = []
+    var bandwidthMbps: Double?
     var packets: UInt64 = 0
     var bytes: UInt64 = 0
     var underruns: UInt64 = 0
+    var startSilence: UInt64 = 0
+    var skipped: UInt64 = 0
+    var sendErrors: UInt64 = 0
 
     enum CodingKeys: String, CodingKey {
-        case id, name, enabled, error, dest, port, channels
+        case id, send, part, name, enabled, error, warning, dest, port, channels
         case firstChannel = "first_channel"
+        case outputs
+        case bandwidthMbps = "bandwidth_mbps"
         case packets, bytes, underruns
+        case startSilence = "start_silence"
+        case skipped
+        case sendErrors = "send_errors"
     }
 
     init() {}
@@ -284,40 +506,67 @@ struct TxStreamStatus: Codable, Equatable {
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         id = c.lenient(String.self, .id, "")
+        send = c.lenient(String.self, .send, "")
+        part = c.integer(.part)
         name = c.lenient(String.self, .name, "")
         enabled = c.lenient(Bool.self, .enabled, false)
         error = c.lenientOptional(String.self, .error)
+        warning = c.lenientOptional(String.self, .warning)
         dest = c.lenient(String.self, .dest, "")
         port = c.integer(.port)
         channels = c.integer(.channels)
         firstChannel = c.integer(.firstChannel)
+        outputs = c.list(Int?.self, .outputs)
+        bandwidthMbps = c.number(.bandwidthMbps)
         packets = c.counter(.packets)
         bytes = c.counter(.bytes)
         underruns = c.counter(.underruns)
+        startSilence = c.counter(.startSilence)
+        skipped = c.counter(.skipped)
+        sendErrors = c.counter(.sendErrors)
     }
 }
 
-/// One entry of the `rx` array.
+/// One entry of the `rx` array: in 0.0.2 one subscription (one network
+/// stream that carries at least one routed channel).
 struct RxStreamStatus: Codable, Equatable {
     var id: String = ""
     var name: String = ""
     var enabled: Bool = false
     /// Why the stream is configured but not running (SPEC section 7).
     var error: String?
+    var warning: String?
+    /// 0.0.1 only; 0 when absent.
     var firstChannel: Int = 0
     var channels: Int = 0
+    /// 0.0.2: the source key; 0.0.1: the "address:port" text.
     var source: String = ""
+    var part: Int = 0
+    /// Made from a stored SDP while the source is not announced.
+    var stale: Bool = false
+    /// Device inputs this stream feeds (1-based).
+    var inputs: [Int] = []
+    var dest: String = ""
+    var port: Int = 0
+    var originIp: String = ""
+    /// Route state of the subscription ("receiving", "out_of_time", ...).
+    var state: String = ""
     var packets: UInt64 = 0
+    var written: UInt64 = 0
     var lost: UInt64 = 0
     var late: UInt64 = 0
     var early: UInt64 = 0
     var malformed: UInt64 = 0
+    var foreign: UInt64 = 0
+    var relocks: UInt64 = 0
     var receiving: Bool = false
 
     enum CodingKeys: String, CodingKey {
-        case id, name, enabled, error
+        case id, name, enabled, error, warning
         case firstChannel = "first_channel"
-        case channels, source, packets, lost, late, early, malformed, receiving
+        case channels, source, part, stale, inputs, dest, port
+        case originIp = "origin_ip"
+        case state, packets, written, lost, late, early, malformed, foreign, relocks, receiving
     }
 
     init() {}
@@ -328,14 +577,25 @@ struct RxStreamStatus: Codable, Equatable {
         name = c.lenient(String.self, .name, "")
         enabled = c.lenient(Bool.self, .enabled, false)
         error = c.lenientOptional(String.self, .error)
+        warning = c.lenientOptional(String.self, .warning)
         firstChannel = c.integer(.firstChannel)
         channels = c.integer(.channels)
         source = c.lenient(String.self, .source, "")
+        part = c.integer(.part)
+        stale = c.lenient(Bool.self, .stale, false)
+        inputs = c.list(Int.self, .inputs)
+        dest = c.lenient(String.self, .dest, "")
+        port = c.integer(.port)
+        originIp = c.lenient(String.self, .originIp, "")
+        state = c.lenient(String.self, .state, "")
         packets = c.counter(.packets)
+        written = c.counter(.written)
         lost = c.counter(.lost)
         late = c.counter(.late)
         early = c.counter(.early)
         malformed = c.counter(.malformed)
+        foreign = c.counter(.foreign)
+        relocks = c.counter(.relocks)
         receiving = c.lenient(Bool.self, .receiving, false)
     }
 }

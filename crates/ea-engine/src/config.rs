@@ -364,7 +364,9 @@ pub fn random_node_id() -> String {
 
 /// True if `s` is a valid node id (16 lowercase hex digits).
 pub fn valid_node_id(s: &str) -> bool {
-    s.len() == 16 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    s.len() == 16
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 /// The current wall clock in ms since the Unix epoch.
@@ -412,13 +414,6 @@ impl Config {
         changed
     }
 
-    /// Parses JSON text; missing fields take defaults, unknown ones are
-    /// ignored (see [`unknown_fields`]).
-    #[cfg(test)]
-    pub fn from_json(text: &str) -> Result<Config, ConfigError> {
-        serde_json::from_str(text).map_err(|e| ConfigError::Parse(e.to_string()))
-    }
-
     /// Pretty JSON text (with trailing newline).
     pub fn to_json_pretty(&self) -> String {
         let mut s = serde_json::to_string_pretty(self).expect("config serializes");
@@ -453,7 +448,9 @@ impl Config {
 
     /// The send whose local source key is `key`, if any.
     pub fn local_send_by_key(&self, key: &str) -> Option<&SendConfig> {
-        let rest = key.strip_prefix("ea-")?.strip_prefix(self.node_id.as_str())?;
+        let rest = key
+            .strip_prefix("ea-")?
+            .strip_prefix(self.node_id.as_str())?;
         let id = rest.strip_prefix('-')?;
         self.sends.iter().find(|s| s.id == id)
     }
@@ -541,14 +538,20 @@ impl Config {
         ] {
             for (k, v) in map {
                 let n = parse_channel_key(k).ok_or_else(|| {
-                    invalid(format!("channel_names.{what}s: {k:?} is not a channel number"))
+                    invalid(format!(
+                        "channel_names.{what}s: {k:?} is not a channel number"
+                    ))
                 })?;
                 if n < 1 || n > count {
                     return Err(invalid(format!(
                         "channel_names.{what}s: {what} {n} does not exist (1..{count})"
                     )));
                 }
-                check_short_text(v, MAX_CHANNEL_NAME_CHARS, &format!("The name of {what} {n}"))?;
+                check_short_text(
+                    v,
+                    MAX_CHANNEL_NAME_CHARS,
+                    &format!("The name of {what} {n}"),
+                )?;
             }
         }
         self.validate_sends()?;
@@ -610,7 +613,8 @@ impl Config {
         for r in &self.retired_streams {
             validate_id(&r.id)?;
         }
-        let retired_ids: HashSet<&str> = self.retired_streams.iter().map(|r| r.id.as_str()).collect();
+        let retired_ids: HashSet<&str> =
+            self.retired_streams.iter().map(|r| r.id.as_str()).collect();
         for s in &self.sends {
             validate_id(&s.id)?;
             if !send_ids.insert(s.id.as_str()) {
@@ -634,7 +638,10 @@ impl Config {
                 return Err(invalid(format!("{}: a send has 1..256 places", s.id)));
             }
             if s.slots.last() == Some(&None) {
-                return Err(invalid(format!("{}: the last place must not be empty", s.id)));
+                return Err(invalid(format!(
+                    "{}: the last place must not be empty",
+                    s.id
+                )));
             }
             let mut outs = HashSet::new();
             for o in s.slots.iter().flatten() {
@@ -686,7 +693,8 @@ impl Config {
                 }
                 check_port(st.port).map_err(|e| invalid(format!("{}: {e}", st.id)))?;
                 if !st.dest.trim().is_empty() {
-                    let ip = parse_dest(&st.dest).map_err(|e| invalid(format!("{}: {e}", st.id)))?;
+                    let ip =
+                        parse_dest(&st.dest).map_err(|e| invalid(format!("{}: {e}", st.id)))?;
                     check_stream_addr(ip).map_err(|e| invalid(format!("{}: {e}", st.id)))?;
                     if !dests.insert((ip, st.port)) {
                         return Err(invalid(format!(
@@ -722,7 +730,11 @@ impl Config {
                 let n = parse_channel_key(k)
                     .filter(|n| (1..=256).contains(n))
                     .ok_or_else(|| invalid(format!("{}: bad channel label key {k:?}", s.key)))?;
-                check_short_text(v, MAX_CHANNEL_NAME_CHARS, &format!("The label of channel {n}"))?;
+                check_short_text(
+                    v,
+                    MAX_CHANNEL_NAME_CHARS,
+                    &format!("The label of channel {n}"),
+                )?;
             }
         }
         Ok(())
@@ -818,7 +830,9 @@ impl Config {
                     .find(|ip| free(ip) && !avoid.contains(ip))
                     .or_else(|| candidates().find(free))
                     .ok_or_else(|| {
-                        invalid("No free automatic multicast address. Set an address for the stream.")
+                        invalid(
+                            "No free automatic multicast address. Set an address for the stream.",
+                        )
                     })?;
                 used.insert(ip);
                 let st = &mut self.sends[si].streams[pi];
@@ -878,8 +892,7 @@ pub fn check_playout_latency(ms: f64) -> Result<(), String> {
 
 /// Parses a channel key: decimal, no leading zeros.
 pub fn parse_channel_key(k: &str) -> Option<u32> {
-    if k.is_empty() || k.len() > 3 || k.starts_with('0') || !k.bytes().all(|b| b.is_ascii_digit())
-    {
+    if k.is_empty() || k.len() > 3 || k.starts_with('0') || !k.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     k.parse().ok()
@@ -970,13 +983,22 @@ pub fn clean_text(s: &str, max: usize) -> String {
         .chars()
         .map(|c| if c.is_control() { ' ' } else { c })
         .collect();
-    clean.trim().chars().take(max).collect::<String>().trim().to_owned()
+    clean
+        .trim()
+        .chars()
+        .take(max)
+        .collect::<String>()
+        .trim()
+        .to_owned()
 }
 
 /// The default `device_name`: the cleaned short hostname, else
 /// `EtherAudio`.
 pub fn default_device_name(hostname: &str) -> String {
-    let n = clean_text(hostname.split('.').next().unwrap_or(""), MAX_SHORT_NAME_CHARS);
+    let n = clean_text(
+        hostname.split('.').next().unwrap_or(""),
+        MAX_SHORT_NAME_CHARS,
+    );
     if n.is_empty() {
         "EtherAudio".into()
     } else {
@@ -1216,7 +1238,11 @@ pub fn load_or_create(path: &Path, hostname: &str) -> Result<(Config, LoadOutcom
         }
     };
     let error = match load_text(&text, hostname) {
-        Ok(Loaded::V2 { cfg, warnings, changed }) => {
+        Ok(Loaded::V2 {
+            cfg,
+            warnings,
+            changed,
+        }) => {
             if changed {
                 save_atomic(path, &cfg)?;
             }
@@ -1365,7 +1391,10 @@ mod tests {
         assert_eq!(v["routing_locked"], false);
         assert_eq!(v["sends"][0]["id"], "send-1");
         assert_eq!(v["sends"][0]["name"], "studio");
-        assert_eq!(v["sends"][0]["slots"], serde_json::json!([1, 2, 3, 4, 5, 6, 7, 8]));
+        assert_eq!(
+            v["sends"][0]["slots"],
+            serde_json::json!([1, 2, 3, 4, 5, 6, 7, 8])
+        );
         assert_eq!(v["sends"][0]["streams"][0]["id"], "send-1.1");
         assert_eq!(v["sends"][0]["streams"][0]["name"], Value::Null);
         assert_eq!(v["api"]["bind"], "127.0.0.1:47800");
@@ -1447,7 +1476,9 @@ mod tests {
         assert!(check(&|c| c.sends[0].port = 319).contains("reserved"));
         assert!(check(&|c| c.sends[0].streams[0].port = 9875).contains("reserved"));
         assert!(check(&|c| c.sends[0].streams[0].part = 2).contains("in order"));
-        assert!(check(&|c| c.sends[0].streams[0].dest = "239.255.255.255".into()).contains("reserved"));
+        assert!(
+            check(&|c| c.sends[0].streams[0].dest = "239.255.255.255".into()).contains("reserved")
+        );
         assert!(check(&|c| c.sends[0].streams[0].dest = "1.2.3".into()).contains("IPv4"));
         assert!(check(&|c| c.sends[0].streams[0].name = Some("".into())).contains("empty"));
         assert!(check(&|c| {
@@ -1615,7 +1646,12 @@ mod tests {
         assert!(valid_node_id(&c3.node_id));
         let (c4, _) = load_or_create(&path, "x").unwrap();
         assert_eq!(c4.node_id, c3.node_id, "generated id was saved");
-        for bad in ["{ broken", "", "{\"version\": 2, \"rx_latency_ms\": 0}", "[1]"] {
+        for bad in [
+            "{ broken",
+            "",
+            "{\"version\": 2, \"rx_latency_ms\": 0}",
+            "[1]",
+        ] {
             fs::write(&path, bad).unwrap();
             let (c5, outcome) = load_or_create(&path, "x").unwrap();
             let LoadOutcome::Replaced { error, moved_to } = outcome else {

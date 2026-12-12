@@ -34,6 +34,26 @@ impl Client {
     /// Performs a request; returns the parsed JSON body (Null for 204) or a
     /// readable error message (the engine's `error` field when present).
     pub fn request(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> {
+        self.call(method, path, body).map_err(|e| e.message)
+    }
+
+    /// Like [`Client::request`] but keeps the HTTP status and error body
+    /// (409 `confirm`/`conflicts`, 423 lock).
+    pub fn call(&self, method: &str, path: &str, body: Option<&Value>) -> Result<Value, CallError> {
+        self.call_inner(method, path, body)
+            .map_err(|(status, body, message)| CallError {
+                status,
+                body,
+                message,
+            })
+    }
+
+    fn call_inner(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&Value>,
+    ) -> Result<Value, (u16, Value, String)> {
         let url = self.url(path);
         let req = self.agent.request(method, &url);
         let res = match body {
@@ -47,19 +67,25 @@ impl Client {
                 }
                 let text = resp
                     .into_string()
-                    .map_err(|e| format!("reading response from {url}: {e}"))?;
+                    .map_err(|e| (0, Value::Null, format!("reading response from {url}: {e}")))?;
                 if text.trim().is_empty() {
                     return Ok(Value::Null);
                 }
-                serde_json::from_str(&text).map_err(|e| format!("bad JSON from {url}: {e}"))
+                serde_json::from_str(&text)
+                    .map_err(|e| (0, Value::Null, format!("bad JSON from {url}: {e}")))
             }
             Err(ureq::Error::Status(code, resp)) => {
                 let text = resp.into_string().unwrap_or_default();
-                Err(error_message(code, &text))
+                let body = serde_json::from_str(&text).unwrap_or(Value::Null);
+                Err((code, body, error_message(code, &text)))
             }
-            Err(ureq::Error::Transport(t)) => Err(format!(
-                "cannot reach the engine at {}: {t} (is etheraudiod running?)",
-                self.base
+            Err(ureq::Error::Transport(t)) => Err((
+                0,
+                Value::Null,
+                format!(
+                    "cannot reach the engine at {}: {t} (is etheraudiod running?)",
+                    self.base
+                ),
             )),
         }
     }
@@ -67,6 +93,14 @@ impl Client {
     pub fn get(&self, path: &str) -> Result<Value, String> {
         self.request("GET", path, None)
     }
+}
+
+/// An API error with its HTTP status (0 = no HTTP response) and body.
+#[derive(Clone, Debug)]
+pub struct CallError {
+    pub status: u16,
+    pub body: Value,
+    pub message: String,
 }
 
 /// `s` safe to print to a terminal: control characters (C0, DEL, C1,

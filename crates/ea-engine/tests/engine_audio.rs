@@ -138,9 +138,14 @@ fn measure(e: &EngineProc, routed: &[(usize, usize)], silent: &[usize]) {
             dropped > 0,
             "{mismatched} samples silent although no packet was dropped"
         );
-        notes.push(format!("attempt {attempt}: {dropped} drops, {mismatched} silent samples"));
+        notes.push(format!(
+            "attempt {attempt}: {dropped} drops, {mismatched} silent samples"
+        ));
     }
-    panic!("no clean window in {MAX_ATTEMPTS} attempts:\n{}", notes.join("\n"));
+    panic!(
+        "no clean window in {MAX_ATTEMPTS} attempts:\n{}",
+        notes.join("\n")
+    );
 }
 
 fn route_state(e: &EngineProc, input: u64) -> Value {
@@ -200,10 +205,18 @@ fn local_loopback_routing_audio() {
     assert_eq!(code, 200, "{v}");
     assert_eq!(v["changed"], 11);
     assert_eq!(v["before"].as_array().unwrap().len(), 11);
-    assert!(v["before"].as_array().unwrap().iter().all(|b| b["source"].is_null()));
+    assert!(v["before"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|b| b["source"].is_null()));
     assert_eq!(v["mapped"][0]["count"], 8);
     let st = e.get("status");
-    assert_eq!(st["rx"].as_array().unwrap().len(), 2, "two subscriptions: {st}");
+    assert_eq!(
+        st["rx"].as_array().unwrap().len(),
+        2,
+        "two subscriptions: {st}"
+    );
 
     for input in [40, 2, 21, 28] {
         wait_state(&e, input, "receiving");
@@ -232,14 +245,21 @@ fn local_loopback_routing_audio() {
         Some(&json!({ "ops": [{ "op": "clear", "input": 40 }] })),
     );
     assert_eq!(code, 200, "{v}");
-    assert_eq!(v["before"], json!([{ "input": 40, "source": key, "channel": 3 }]));
+    assert_eq!(
+        v["before"],
+        json!([{ "input": 40, "source": key, "channel": 3 }])
+    );
     std::thread::sleep(Duration::from_millis(100));
     let mut silent = SILENT.to_vec();
     silent.push(39);
     measure(&e, &ROUTED[1..], &silent);
 
     // A receive buffer below the source's minimum: every packet is late.
-    let (code, d) = e.request("PUT", "device/latency", Some(&json!({ "rx_latency_ms": 1.0 })));
+    let (code, d) = e.request(
+        "PUT",
+        "device/latency",
+        Some(&json!({ "rx_latency_ms": 1.0 })),
+    );
     assert_eq!(code, 200, "{d}");
     assert!(d["warning"].as_str().unwrap().contains("Below 3 ms"));
     assert_eq!(d["latency"]["input_frames"], 48);
@@ -248,7 +268,11 @@ fn local_loopback_routing_audio() {
         r["error"],
         "Receive buffer too small for this source (needs at least 3 ms)."
     );
-    let (code, _) = e.request("PUT", "device/latency", Some(&json!({ "rx_latency_ms": 5.0 })));
+    let (code, _) = e.request(
+        "PUT",
+        "device/latency",
+        Some(&json!({ "rx_latency_ms": 5.0 })),
+    );
     assert_eq!(code, 200);
     wait_state(&e, 2, "receiving");
 }
@@ -283,7 +307,11 @@ fn stale_subscription_rejects_foreign_and_malformed_packets() {
         "v=0\r\no=- 4242 1 IN IP4 127.0.0.9\r\ns=Desk\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n\
          m=audio {port} RTP/AVP 98\r\na=rtpmap:98 L24/48000/8\r\na=ptime:1\r\na=framecount:48\r\n"
     );
-    let (code, s) = e.request("POST", "sources", Some(&json!({ "sdp": sdp, "label": "Old desk" })));
+    let (code, s) = e.request(
+        "POST",
+        "sources",
+        Some(&json!({ "sdp": sdp, "label": "Old desk" })),
+    );
     assert_eq!(code, 201, "{s}");
     assert_eq!(s["manual"], true);
     assert_eq!(s["present"], false);
@@ -327,7 +355,10 @@ fn stale_subscription_rejects_foreign_and_malformed_packets() {
     assert_eq!(r["malformed"], 20, "{r}");
     assert_eq!(r["written"], 0, "{r}");
     let ring = shm.rec_ring();
-    let m = h.read_clock_blocking().unwrap().media_at_u64(hostclock::host_ns());
+    let m = h
+        .read_clock_blocking()
+        .unwrap()
+        .media_at_u64(hostclock::host_ns());
     for t in m - 4000..m + 200 {
         assert_eq!(ring.read_sample(t, 0), 0.0, "input 1 not silent at {t}");
     }
@@ -345,4 +376,90 @@ fn stale_subscription_rejects_foreign_and_malformed_packets() {
     assert_eq!(code, 200, "{v}");
     assert_eq!(v["before"][0]["input"], 1);
     assert_eq!(e.get("routes")["routes"], json!([]));
+}
+
+/// Two Macs: A sends "Band" (16 outputs, two parts, with output names);
+/// B discovers it through SAP as one EtherAudio source with A's channel
+/// names under A's device name, routes it 1:1 and receives audio.
+#[test]
+fn two_engines_etheraudio_source() {
+    let port = common::free_udp_port();
+    let mut cfg_a = base_config("auto");
+    cfg_a["device_name"] = json!("mac-a");
+    cfg_a["channels"] = json!({ "outputs": 16, "inputs": 2 });
+    cfg_a["channel_names"] = json!({ "outputs": { "10": "Snare" }, "inputs": {} });
+    cfg_a["sends"] = json!([common::send_json(
+        "send-1",
+        "Band",
+        &(1..=16).collect::<Vec<_>>(),
+        &[("239.69.78.1", port), ("239.69.78.2", port)]
+    )]);
+    let mut cfg_b = base_config("auto");
+    cfg_b["device_name"] = json!("mac-b");
+    cfg_b["channels"] = json!({ "outputs": 2, "inputs": 32 });
+    // B first, so it hears A's first announcements (the next ones come
+    // 30 s later).
+    let b = EngineProc::start("two-b", cfg_b, &["--no-ptp"]);
+    let a = EngineProc::start("two-a", cfg_a, &["--no-ptp"]);
+    let _driver = FakeDriver::start(&a.shm_name, |t, ch, _| out_signal(t, ch));
+    let node_a = a.get("status")["node_id"].as_str().unwrap().to_owned();
+    let key = format!("ea-{node_a}-send-1");
+    let find = |e: &EngineProc| -> Option<Value> {
+        let srcs = e.get("sources");
+        srcs.as_array()?
+            .iter()
+            .find(|s| s["key"] == key.as_str() && s["channels"] == 16)
+            .cloned()
+    };
+    let src = match b.wait_for(Duration::from_secs(12), find) {
+        Some(s) => s,
+        None => {
+            // No SAP on this loopback: give B A's SDPs by hand.
+            eprintln!("note: SAP not received on loopback; adding A's SDPs to B by hand");
+            for st in a.get("sends/send-1")["streams"].as_array().unwrap() {
+                let (code, v) = b.request("POST", "sources", Some(&json!({ "sdp": st["sdp"] })));
+                assert_eq!(code, 201, "{v}");
+            }
+            find(&b).unwrap_or_else(|| panic!("{}", b.get("sources")))
+        }
+    };
+    assert_eq!(src["kind"], "etheraudio");
+    assert_eq!(src["name"], "Band");
+    assert_eq!(src["host"], "mac-a");
+    assert_eq!(src["host_key"], format!("ea-{node_a}"));
+    assert_eq!(src["channel_info"][9]["label"], "Snare");
+    assert_eq!(src["streams"].as_array().unwrap().len(), 2);
+    let (code, v) = b.request(
+        "POST",
+        "routes/batch",
+        Some(&json!({ "ops": [{ "op": "map", "source": key, "first_input": 1 }] })),
+    );
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["changed"], 16);
+    for input in [1, 16] {
+        wait_state(&b, input, "receiving");
+    }
+    let m = b.get("matrix");
+    let host = m["hosts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["key"] == format!("ea-{node_a}"))
+        .unwrap()
+        .clone();
+    assert_eq!(host["label"], "mac-a");
+    // Audio arrives on the routed inputs, nothing on the others.
+    std::thread::sleep(Duration::from_millis(200));
+    let (_, rec) = snapshot(&b).expect("snapshot");
+    for (ch, r) in rec.iter().enumerate().take(32) {
+        let routed = ch < 16;
+        assert_eq!(
+            r.iter().any(|&v| v != 0.0),
+            routed,
+            "input {}: routed {routed}",
+            ch + 1
+        );
+    }
+    // Remembered by routing.
+    assert_eq!(b.get("config")["sources"][0]["key"], key.as_str());
 }

@@ -11,7 +11,6 @@ use std::net::Ipv4Addr;
 use ea_core::sdp::SdpStream;
 use serde::{Deserialize, Serialize};
 
-
 use crate::config::{check_rx_sdp, Config, Preset, RememberedSource, Route, MAX_RX_STREAMS};
 use crate::sources::{self, Catalog, Source};
 
@@ -75,21 +74,12 @@ impl Resolver<'_> {
     /// Makes `key` usable for a route: an existing remembered or local
     /// source, a present source (remembered now) or a tombstoned one
     /// (restored). Returns (display name, channel count).
-    fn ensure(
-        &self,
-        cfg: &mut Config,
-        key: &str,
-        res: &mut OpsResult,
-    ) -> Option<(String, u32)> {
+    fn ensure(&self, cfg: &mut Config, key: &str, res: &mut OpsResult) -> Option<(String, u32)> {
         if let Some(s) = cfg.local_send_by_key(key) {
             return Some((s.name.clone(), s.slots.len() as u32));
         }
         if let Some(r) = cfg.source(key) {
-            let n = self
-                .cat
-                .get(key)
-                .map(|s| s.channels)
-                .unwrap_or(r.channels);
+            let n = self.cat.get(key).map(|s| s.channels).unwrap_or(r.channels);
             return Some((r.label.clone().unwrap_or(r.name.clone()), n));
         }
         if let Some(s) = self.cat.get(key).filter(|s| s.present && !s.local) {
@@ -118,7 +108,9 @@ fn set_route(cfg: &mut Config, input: u32, source: &str, channel: u32) {
 fn check_input(cfg: &Config, input: u32) -> Result<(), String> {
     let n = cfg.channels.inputs;
     if input < 1 || input > n {
-        return Err(format!("Input {input} does not exist. This Mac has {n} inputs."));
+        return Err(format!(
+            "Input {input} does not exist. This Mac has {n} inputs."
+        ));
     }
     Ok(())
 }
@@ -138,7 +130,12 @@ pub fn apply_ops(cfg: &mut Config, ops: &[Op], rs: &Resolver<'_>) -> Result<OpsR
     Ok(res)
 }
 
-fn apply_op(cfg: &mut Config, op: &Op, rs: &Resolver<'_>, res: &mut OpsResult) -> Result<(), String> {
+fn apply_op(
+    cfg: &mut Config,
+    op: &Op,
+    rs: &Resolver<'_>,
+    res: &mut OpsResult,
+) -> Result<(), String> {
     let inputs = cfg.channels.inputs;
     match op {
         Op::Set {
@@ -175,7 +172,9 @@ fn apply_op(cfg: &mut Config, op: &Op, rs: &Resolver<'_>, res: &mut OpsResult) -
                 .ok_or_else(|| format!("no source \"{source}\""))?;
             let c = first_channel.unwrap_or(1);
             if c < 1 || c > n {
-                return Err(format!("{name} has {n} channels; channel {c} does not exist."));
+                return Err(format!(
+                    "{name} has {n} channels; channel {c} does not exist."
+                ));
             }
             let avail = n - c + 1;
             let asked = count.unwrap_or(avail);
@@ -309,17 +308,32 @@ pub fn inverse_ops(before: &[Before]) -> Vec<Op> {
 
 /// Saves the current routes as preset `name` (SPEC 7.5). Err((status,
 /// message)): 409 when the name exists and `replace` is false.
-pub fn save_preset(cfg: &mut Config, name: &str, replace: bool, now_ms: u64) -> Result<(), (u16, String)> {
+pub fn save_preset(
+    cfg: &mut Config,
+    name: &str,
+    replace: bool,
+    now_ms: u64,
+) -> Result<(), (u16, String)> {
     crate::config::check_preset_name(name).map_err(|e| (400, e))?;
     let name = name.trim();
     let lower = name.to_lowercase();
-    if let Some(i) = cfg.presets.iter().position(|p| p.name.to_lowercase() == lower) {
+    if let Some(i) = cfg
+        .presets
+        .iter()
+        .position(|p| p.name.to_lowercase() == lower)
+    {
         if !replace {
-            return Err((409, format!("There is already a preset called {}.", cfg.presets[i].name)));
+            return Err((
+                409,
+                format!("There is already a preset called {}.", cfg.presets[i].name),
+            ));
         }
         cfg.presets.remove(i);
     } else if cfg.presets.len() >= crate::config::MAX_PRESETS {
-        return Err((400, format!("At most {} presets.", crate::config::MAX_PRESETS)));
+        return Err((
+            400,
+            format!("At most {} presets.", crate::config::MAX_PRESETS),
+        ));
     }
     cfg.presets.push(Preset {
         name: name.to_owned(),
@@ -332,7 +346,9 @@ pub fn save_preset(cfg: &mut Config, name: &str, replace: bool, now_ms: u64) -> 
 /// Index of preset `name` (case-insensitive).
 pub fn find_preset(cfg: &Config, name: &str) -> Option<usize> {
     let lower = name.trim().to_lowercase();
-    cfg.presets.iter().position(|p| p.name.to_lowercase() == lower)
+    cfg.presets
+        .iter()
+        .position(|p| p.name.to_lowercase() == lower)
 }
 
 /// Result counts of a preset apply (SPEC 7.5).
@@ -724,16 +740,24 @@ pub fn feeds(plan: &Plan, active: &HashSet<String>) -> BTreeMap<u32, (String, u3
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use crate::config::Route;
     use crate::sources::tests::{bare_cfg, base_cfg, dante, ea_part, local_parts};
     use crate::sources::{build, to_remembered};
-    use crate::config::Route;
+    use serde_json::json;
 
     const NODE: &str = "9b0e4d2c1a7f3e65";
 
     fn cl5() -> Vec<crate::sap::Discovered> {
         (1..=4u64)
-            .map(|k| dante(&format!("CL5 : {k}"), [10, 0, 0, 40], k, [239, 1, 1, k as u8], 8))
+            .map(|k| {
+                dante(
+                    &format!("CL5 : {k}"),
+                    [10, 0, 0, 40],
+                    k,
+                    [239, 1, 1, k as u8],
+                    8,
+                )
+            })
             .collect()
     }
 
@@ -757,8 +781,11 @@ mod tests {
         ]))
         .unwrap();
         assert_eq!(ops.len(), 6);
-        assert!(serde_json::from_value::<Op>(json!({"op": "set", "input": 1, "source": "k",
-            "channel": 2, "x": 1})).is_err());
+        assert!(
+            serde_json::from_value::<Op>(json!({"op": "set", "input": 1, "source": "k",
+            "channel": 2, "x": 1}))
+            .is_err()
+        );
         assert!(serde_json::from_value::<Op>(json!({"op": "nope"})).is_err());
     }
 
@@ -767,41 +794,126 @@ mod tests {
         let mut c = base_cfg();
         let remote = cl5();
         let cat = build(&c, &local_parts(&c), &remote);
-        let host = cat.sources.iter().find(|s| s.name == "CL5 : 1").unwrap().host_key.clone();
-        let r = apply_ops(&mut c, &[Op::MapHost { host: host.clone(), first_input: 1, sources: None }], &rs(&cat, &[])).unwrap();
+        let host = cat
+            .sources
+            .iter()
+            .find(|s| s.name == "CL5 : 1")
+            .unwrap()
+            .host_key
+            .clone();
+        let r = apply_ops(
+            &mut c,
+            &[Op::MapHost {
+                host: host.clone(),
+                first_input: 1,
+                sources: None,
+            }],
+            &rs(&cat, &[]),
+        )
+        .unwrap();
         assert_eq!(c.routes.len(), 32);
         assert_eq!(r.mapped.len(), 4);
         assert_eq!(r.mapped[1].first_input, 9);
         assert!(r.notes.is_empty());
         assert_eq!(r.remembered.len(), 4, "routing remembers");
         assert_eq!(c.sources.len(), 4);
-        let k2 = cat.sources.iter().find(|s| s.name == "CL5 : 2").unwrap().key.clone();
-        assert_eq!(c.routes[8], Route { input: 9, source: k2.clone(), channel: 1 });
+        let k2 = cat
+            .sources
+            .iter()
+            .find(|s| s.name == "CL5 : 2")
+            .unwrap()
+            .key
+            .clone();
+        assert_eq!(
+            c.routes[8],
+            Route {
+                input: 9,
+                source: k2.clone(),
+                channel: 1
+            }
+        );
         c.validate().unwrap();
         // Subset in the given order, truncated at the last input.
         let mut c = base_cfg();
         c.channels.inputs = 20;
-        let k4 = cat.sources.iter().find(|s| s.name == "CL5 : 4").unwrap().key.clone();
+        let k4 = cat
+            .sources
+            .iter()
+            .find(|s| s.name == "CL5 : 4")
+            .unwrap()
+            .key
+            .clone();
         let r = apply_ops(
             &mut c,
-            &[Op::MapHost { host, first_input: 9, sources: Some(vec![k4.clone(), k2.clone()]) }],
+            &[Op::MapHost {
+                host,
+                first_input: 9,
+                sources: Some(vec![k4.clone(), k2.clone()]),
+            }],
             &rs(&cat, &[]),
         )
         .unwrap();
-        assert_eq!(r.notes, ["Routed 12 of 16 channels: this Mac has only 20 inputs."]);
+        assert_eq!(
+            r.notes,
+            ["Routed 12 of 16 channels: this Mac has only 20 inputs."]
+        );
         assert_eq!(c.routes[0].source, k4);
         assert_eq!(c.routes.len(), 12);
-        assert_eq!(r.mapped[1], Mapped { source: k2, first_channel: 1, first_input: 17, count: 4 });
+        assert_eq!(
+            r.mapped[1],
+            Mapped {
+                source: k2,
+                first_channel: 1,
+                first_input: 17,
+                count: 4
+            }
+        );
     }
 
     #[test]
     fn set_map_clear_and_errors() {
         let mut c = base_cfg();
         let remote = vec![
-            ea_part(NODE, "stage", "send-1", "Band", 1, 8, [10, 0, 0, 31], [239, 69, 31, 1]),
-            ea_part(NODE, "stage", "send-1", "Band", 2, 8, [10, 0, 0, 31], [239, 69, 31, 2]),
-            ea_part(NODE, "stage", "send-1", "Band", 3, 8, [10, 0, 0, 31], [239, 69, 31, 3]),
-            ea_part(NODE, "stage", "send-1", "Band", 4, 8, [10, 0, 0, 31], [239, 69, 31, 4]),
+            ea_part(
+                NODE,
+                "stage",
+                "send-1",
+                "Band",
+                1,
+                8,
+                [10, 0, 0, 31],
+                [239, 69, 31, 1],
+            ),
+            ea_part(
+                NODE,
+                "stage",
+                "send-1",
+                "Band",
+                2,
+                8,
+                [10, 0, 0, 31],
+                [239, 69, 31, 2],
+            ),
+            ea_part(
+                NODE,
+                "stage",
+                "send-1",
+                "Band",
+                3,
+                8,
+                [10, 0, 0, 31],
+                [239, 69, 31, 3],
+            ),
+            ea_part(
+                NODE,
+                "stage",
+                "send-1",
+                "Band",
+                4,
+                8,
+                [10, 0, 0, 31],
+                [239, 69, 31, 4],
+            ),
         ];
         let cat = build(&c, &local_parts(&c), &remote);
         let band = crate::sources::ea_key(NODE, "send-1");
@@ -810,17 +922,37 @@ mod tests {
         let r = apply_ops(
             &mut c,
             &[
-                Op::Set { input: 40, source: local.clone(), channel: 3 },
-                Op::Set { input: 2, source: local.clone(), channel: 1 },
-                Op::Set { input: 3, source: local.clone(), channel: 1 },
-                Op::Map { source: band.clone(), first_channel: Some(1), first_input: 33, count: None },
+                Op::Set {
+                    input: 40,
+                    source: local.clone(),
+                    channel: 3,
+                },
+                Op::Set {
+                    input: 2,
+                    source: local.clone(),
+                    channel: 1,
+                },
+                Op::Set {
+                    input: 3,
+                    source: local.clone(),
+                    channel: 1,
+                },
+                Op::Map {
+                    source: band.clone(),
+                    first_channel: Some(1),
+                    first_input: 33,
+                    count: None,
+                },
             ],
             &rs(&cat, &[]),
         )
         .unwrap();
         assert!(r.notes.is_empty(), "{:?}", r.notes);
         assert_eq!(c.routes.len(), 3 + 32 - 1, "input 40 replaced by the map");
-        assert_eq!(c.routes.iter().find(|r| r.input == 40).unwrap().source, band);
+        assert_eq!(
+            c.routes.iter().find(|r| r.input == 40).unwrap().source,
+            band
+        );
         let b = before(&old, &c.routes);
         assert_eq!(b.len(), c.routes.len());
         assert!(b.iter().all(|x| x.source.is_none()));
@@ -828,29 +960,81 @@ mod tests {
         let mut c2 = c.clone();
         let r = apply_ops(
             &mut c2,
-            &[Op::Map { source: band.clone(), first_channel: None, first_input: 49, count: None }],
+            &[Op::Map {
+                source: band.clone(),
+                first_channel: None,
+                first_input: 49,
+                count: None,
+            }],
             &rs(&cat, &[]),
         )
         .unwrap();
-        assert_eq!(r.notes, ["Routed 16 of 32 channels: this Mac has only 64 inputs."]);
+        assert_eq!(
+            r.notes,
+            ["Routed 16 of 32 channels: this Mac has only 64 inputs."]
+        );
         assert_eq!(r.mapped[0].count, 16);
         // Errors and all-or-nothing.
         let mut c3 = c.clone();
         let e = apply_ops(
             &mut c3,
-            &[Op::ClearAll, Op::Set { input: 1, source: "x".into(), channel: 1 }],
+            &[
+                Op::ClearAll,
+                Op::Set {
+                    input: 1,
+                    source: "x".into(),
+                    channel: 1,
+                },
+            ],
             &rs(&cat, &[]),
         )
         .unwrap_err();
         assert_eq!(e, "ops[1]: no source \"x\"");
-        let e = apply_ops(&mut c.clone(), &[Op::Set { input: 65, source: local.clone(), channel: 1 }], &rs(&cat, &[])).unwrap_err();
-        assert_eq!(e, "ops[0]: Input 65 does not exist. This Mac has 64 inputs.");
-        let e = apply_ops(&mut c.clone(), &[Op::Set { input: 1, source: band.clone(), channel: 40 }], &rs(&cat, &[])).unwrap_err();
-        assert_eq!(e, "ops[0]: Band has 32 channels; channel 40 does not exist.");
+        let e = apply_ops(
+            &mut c.clone(),
+            &[Op::Set {
+                input: 65,
+                source: local.clone(),
+                channel: 1,
+            }],
+            &rs(&cat, &[]),
+        )
+        .unwrap_err();
+        assert_eq!(
+            e,
+            "ops[0]: Input 65 does not exist. This Mac has 64 inputs."
+        );
+        let e = apply_ops(
+            &mut c.clone(),
+            &[Op::Set {
+                input: 1,
+                source: band.clone(),
+                channel: 40,
+            }],
+            &rs(&cat, &[]),
+        )
+        .unwrap_err();
+        assert_eq!(
+            e,
+            "ops[0]: Band has 32 channels; channel 40 does not exist."
+        );
         // Inverse ops restore.
         let saved = c.clone();
         let mut c4 = c.clone();
-        apply_ops(&mut c4, &[Op::Clear { input: 33, count: Some(4) }, Op::ClearSource { source: local.clone() }], &rs(&cat, &[])).unwrap();
+        apply_ops(
+            &mut c4,
+            &[
+                Op::Clear {
+                    input: 33,
+                    count: Some(4),
+                },
+                Op::ClearSource {
+                    source: local.clone(),
+                },
+            ],
+            &rs(&cat, &[]),
+        )
+        .unwrap();
         assert_eq!(c4.routes.len(), c.routes.len() - 4 - 2);
         let b = before(&c.routes, &c4.routes);
         assert_eq!(b.len(), 6);
@@ -865,7 +1049,16 @@ mod tests {
         let cat = build(&c, &[], std::slice::from_ref(&d));
         let t = vec![to_remembered(&cat.sources[0], 1)];
         let empty = build(&c, &[], &[]);
-        let r = apply_ops(&mut c, &[Op::Set { input: 1, source: t[0].key.clone(), channel: 2 }], &rs(&empty, &t)).unwrap();
+        let r = apply_ops(
+            &mut c,
+            &[Op::Set {
+                input: 1,
+                source: t[0].key.clone(),
+                channel: 2,
+            }],
+            &rs(&empty, &t),
+        )
+        .unwrap();
         assert_eq!(r.remembered, [t[0].key.clone()]);
         assert_eq!(c.sources.len(), 1);
     }
@@ -875,18 +1068,42 @@ mod tests {
         let mut c = base_cfg();
         let local = c.local_key("send-1");
         c.routes = vec![
-            Route { input: 1, source: local.clone(), channel: 1 },
-            Route { input: 2, source: local.clone(), channel: 2 },
+            Route {
+                input: 1,
+                source: local.clone(),
+                channel: 1,
+            },
+            Route {
+                input: 2,
+                source: local.clone(),
+                channel: 2,
+            },
         ];
         save_preset(&mut c, "Sunday", false, 9).unwrap();
         assert_eq!(save_preset(&mut c, "sunday", false, 9).unwrap_err().0, 409);
         save_preset(&mut c, "sunday", true, 10).unwrap();
         assert_eq!(c.presets.len(), 1);
-        c.presets[0].routes.push(Route { input: 99, source: local.clone(), channel: 1 });
-        c.presets[0].routes.push(Route { input: 5, source: "aes67-gone".into(), channel: 1 });
+        c.presets[0].routes.push(Route {
+            input: 99,
+            source: local.clone(),
+            channel: 1,
+        });
+        c.presets[0].routes.push(Route {
+            input: 5,
+            source: "aes67-gone".into(),
+            channel: 1,
+        });
         c.routes = vec![
-            Route { input: 2, source: local.clone(), channel: 5 },
-            Route { input: 3, source: local.clone(), channel: 3 },
+            Route {
+                input: 2,
+                source: local.clone(),
+                channel: 5,
+            },
+            Route {
+                input: 3,
+                source: local.clone(),
+                channel: 3,
+            },
         ];
         let cat = build(&c, &local_parts(&c), &[]);
         let mut dry = c.clone();
@@ -902,22 +1119,67 @@ mod tests {
     fn plan_subscriptions_and_maps() {
         let mut c = base_cfg();
         let remote = vec![
-            ea_part(NODE, "stage", "send-1", "Band", 1, 8, [10, 0, 0, 31], [239, 69, 31, 1]),
-            ea_part(NODE, "stage", "send-1", "Band", 2, 8, [10, 0, 0, 31], [239, 69, 31, 2]),
+            ea_part(
+                NODE,
+                "stage",
+                "send-1",
+                "Band",
+                1,
+                8,
+                [10, 0, 0, 31],
+                [239, 69, 31, 1],
+            ),
+            ea_part(
+                NODE,
+                "stage",
+                "send-1",
+                "Band",
+                2,
+                8,
+                [10, 0, 0, 31],
+                [239, 69, 31, 2],
+            ),
             dante("CL5 : 1", [10, 0, 0, 40], 1, [239, 1, 1, 1], 8),
         ];
         let cat = build(&c, &local_parts(&c), &remote);
         let band = crate::sources::ea_key(NODE, "send-1");
-        let cl = cat.sources.iter().find(|s| s.name == "CL5 : 1").unwrap().key.clone();
+        let cl = cat
+            .sources
+            .iter()
+            .find(|s| s.name == "CL5 : 1")
+            .unwrap()
+            .key
+            .clone();
         let local = c.local_key("send-1");
         apply_ops(
             &mut c,
             &[
-                Op::Set { input: 40, source: local.clone(), channel: 3 },
-                Op::Set { input: 2, source: local.clone(), channel: 1 },
-                Op::Set { input: 3, source: local.clone(), channel: 1 },
-                Op::Map { source: band.clone(), first_channel: Some(9), first_input: 21, count: Some(8) },
-                Op::Set { input: 50, source: cl.clone(), channel: 8 },
+                Op::Set {
+                    input: 40,
+                    source: local.clone(),
+                    channel: 3,
+                },
+                Op::Set {
+                    input: 2,
+                    source: local.clone(),
+                    channel: 1,
+                },
+                Op::Set {
+                    input: 3,
+                    source: local.clone(),
+                    channel: 1,
+                },
+                Op::Map {
+                    source: band.clone(),
+                    first_channel: Some(9),
+                    first_input: 21,
+                    count: Some(8),
+                },
+                Op::Set {
+                    input: 50,
+                    source: cl.clone(),
+                    channel: 8,
+                },
             ],
             &rs(&cat, &[]),
         )
@@ -930,10 +1192,20 @@ mod tests {
         assert_eq!(l.map[2], [40]);
         assert!(l.map[1].is_empty());
         let b = p.sub(&format!("{band}#2")).unwrap();
-        assert_eq!(b.map.iter().map(|m| m[0]).collect::<Vec<_>>(), (21..=28).collect::<Vec<_>>());
+        assert_eq!(
+            b.map.iter().map(|m| m[0]).collect::<Vec<_>>(),
+            (21..=28).collect::<Vec<_>>()
+        );
         assert!(!b.stale);
-        assert_eq!(b.origin_filter, Some(Ipv4Addr::new(10, 0, 0, 31)), "source-filter");
-        assert_eq!(p.routes[&50], Placement::Sub(p.subs.iter().position(|s| s.key == cl).unwrap()));
+        assert_eq!(
+            b.origin_filter,
+            Some(Ipv4Addr::new(10, 0, 0, 31)),
+            "source-filter"
+        );
+        assert_eq!(
+            p.routes[&50],
+            Placement::Sub(p.subs.iter().position(|s| s.key == cl).unwrap())
+        );
         // The band goes away: stale subscription with its o= filter.
         let cat = build(&c, &local_parts(&c), &remote[2..]);
         let p = plan(&c, &cat);
@@ -946,11 +1218,17 @@ mod tests {
         let p = plan(&c, &cat);
         assert!(p.sub(&format!("{band}#2")).is_none());
         match &p.routes[&21] {
-            Placement::Waiting { warning: Some(w) } => assert!(w.contains("Another device now uses")),
+            Placement::Waiting { warning: Some(w) } => {
+                assert!(w.contains("Another device now uses"))
+            }
             x => panic!("{x:?}"),
         }
         // Unplaced: a channel beyond the known parts.
-        c.routes.push(Route { input: 60, source: band.clone(), channel: 30 });
+        c.routes.push(Route {
+            input: 60,
+            source: band.clone(),
+            channel: 30,
+        });
         let p = plan(&c, &cat);
         assert_eq!(p.routes[&60], Placement::Waiting { warning: None });
     }
@@ -960,13 +1238,23 @@ mod tests {
         let mut c = bare_cfg();
         c.channels.inputs = 256;
         let remote: Vec<_> = (0..257u64)
-            .map(|k| dante(&format!("S{k}"), [10, 0, 1, (k % 250) as u8], k + 1, [239, 2, (k / 200) as u8, (k % 200) as u8 + 1], 1))
+            .map(|k| {
+                dante(
+                    &format!("S{k}"),
+                    [10, 0, 1, (k % 250) as u8],
+                    k + 1,
+                    [239, 2, (k / 200) as u8, (k % 200) as u8 + 1],
+                    1,
+                )
+            })
             .collect();
         let cat = build(&c, &[], &remote);
-        let mut n = 0;
-        for s in cat.sources.iter().take(256) {
-            n += 1;
-            c.routes.push(Route { input: n, source: s.key.clone(), channel: 1 });
+        for (n, s) in cat.sources.iter().take(256).enumerate() {
+            c.routes.push(Route {
+                input: n as u32 + 1,
+                source: s.key.clone(),
+                channel: 1,
+            });
             c.sources.push(to_remembered(s, 1));
         }
         let p = plan(&c, &cat);
@@ -974,8 +1262,23 @@ mod tests {
         assert!(p.subs.iter().all(|s| s.error.is_none()));
     }
 
-    fn state(st: &SubStatus, p: &Plan, src: &Source, lat: f64, clock: &str, now: u64) -> RouteState {
-        route_state(Some(&Placement::Sub(0)), p, Some(st), Some(src), clock, lat, now)
+    fn state(
+        st: &SubStatus,
+        p: &Plan,
+        src: &Source,
+        lat: f64,
+        clock: &str,
+        now: u64,
+    ) -> RouteState {
+        route_state(
+            Some(&Placement::Sub(0)),
+            p,
+            Some(st),
+            Some(src),
+            clock,
+            lat,
+            now,
+        )
     }
 
     #[test]
@@ -984,19 +1287,29 @@ mod tests {
         let remote = vec![dante("CL5 : 1", [10, 0, 0, 40], 1, [239, 1, 1, 1], 8)];
         let cat = build(&c, &[], &remote);
         c.sources.push(to_remembered(&cat.sources[0], 1));
-        c.routes.push(Route { input: 1, source: cat.sources[0].key.clone(), channel: 1 });
+        c.routes.push(Route {
+            input: 1,
+            source: cat.sources[0].key.clone(),
+            channel: 1,
+        });
         let cat = build(&c, &[], &remote);
         let p = plan(&c, &cat);
         let src = &cat.sources[0];
         let now = 100 * S;
-        let mut st = SubStatus { created_host_ns: now - S, ..SubStatus::default() };
+        let mut st = SubStatus {
+            created_host_ns: now - S,
+            ..SubStatus::default()
+        };
         assert_eq!(state(&st, &p, src, 5.0, "same", now).state, "connecting");
         st.created_host_ns = now - 4 * S;
         assert_eq!(state(&st, &p, src, 5.0, "same", now).state, "no_audio");
         st.last_rx_host_ns = now - S / 2;
         let o = state(&st, &p, src, 1.0, "same", now);
         assert_eq!(o.state, "out_of_time");
-        assert_eq!(o.error.unwrap(), "Receive buffer too small for this source (needs at least 3 ms).");
+        assert_eq!(
+            o.error.unwrap(),
+            "Receive buffer too small for this source (needs at least 3 ms)."
+        );
         let o = state(&st, &p, src, 5.0, "different", now);
         assert!(o.error.unwrap().contains("different clock leader"));
         let o = state(&st, &p, src, 5.0, "same", now);
@@ -1004,14 +1317,40 @@ mod tests {
         st.last_written_host_ns = now - S / 2;
         assert_eq!(state(&st, &p, src, 5.0, "same", now).state, "receiving");
         // More than half of >= 20 packets late: out of time.
-        let a = Sample { packets: 0, late: 0, early: 0, written: 0, foreign: 0 };
-        let b = Sample { packets: 40, late: 30, early: 0, written: 10, foreign: 3 };
+        let a = Sample {
+            packets: 0,
+            late: 0,
+            early: 0,
+            written: 0,
+            foreign: 0,
+        };
+        let b = Sample {
+            packets: 40,
+            late: 30,
+            early: 0,
+            written: 10,
+            foreign: 3,
+        };
         st.window = Some((a, b));
         let o = state(&st, &p, src, 5.0, "same", now);
         assert_eq!(o.state, "out_of_time");
-        assert_eq!(o.warning.as_deref(), Some("Packets from another sender are being ignored."));
-        st.window = Some((a, Sample { packets: 10, late: 9, ..b }));
-        assert_eq!(state(&st, &p, src, 5.0, "same", now).state, "receiving", "fewer than 20");
+        assert_eq!(
+            o.warning.as_deref(),
+            Some("Packets from another sender are being ignored.")
+        );
+        st.window = Some((
+            a,
+            Sample {
+                packets: 10,
+                late: 9,
+                ..b
+            },
+        ));
+        assert_eq!(
+            state(&st, &p, src, 5.0, "same", now).state,
+            "receiving",
+            "fewer than 20"
+        );
         // Error wins.
         st.socket_error = Some("port busy".into());
         let o = state(&st, &p, src, 5.0, "same", now);
@@ -1019,17 +1358,32 @@ mod tests {
         // Waiting: the source is absent and nothing arrives.
         let cat2 = build(&c, &[], &[]);
         let p2 = plan(&c, &cat2);
-        let st2 = SubStatus { created_host_ns: now - 10 * S, ..SubStatus::default() };
-        assert_eq!(state(&st2, &p2, &cat2.sources[0], 5.0, "same", now).state, "waiting");
-        assert_eq!(route_state(None, &p2, None, None, "same", 5.0, now).state, "waiting");
+        let st2 = SubStatus {
+            created_host_ns: now - 10 * S,
+            ..SubStatus::default()
+        };
+        assert_eq!(
+            state(&st2, &p2, &cat2.sources[0], 5.0, "same", now).state,
+            "waiting"
+        );
+        assert_eq!(
+            route_state(None, &p2, None, None, "same", 5.0, now).state,
+            "waiting"
+        );
         assert_eq!(fmt_ms(3.0), "3");
         assert_eq!(fmt_ms(2.125), "2.13");
     }
 
     #[test]
     fn source_state_order() {
-        assert_eq!(source_state(true, ["receiving", "waiting"].into_iter()), "waiting");
-        assert_eq!(source_state(true, ["no_audio", "out_of_time"].into_iter()), "out_of_time");
+        assert_eq!(
+            source_state(true, ["receiving", "waiting"].into_iter()),
+            "waiting"
+        );
+        assert_eq!(
+            source_state(true, ["no_audio", "out_of_time"].into_iter()),
+            "out_of_time"
+        );
         assert_eq!(source_state(true, std::iter::empty()), "available");
         assert_eq!(source_state(false, std::iter::empty()), "waiting");
     }

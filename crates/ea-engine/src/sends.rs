@@ -144,11 +144,7 @@ pub fn send_mbps(send: &SendConfig) -> f64 {
 
 /// Total transmit bandwidth of the enabled sends (unrounded).
 pub fn total_mbps(cfg: &Config) -> f64 {
-    cfg.sends
-        .iter()
-        .filter(|s| s.enabled)
-        .map(send_mbps)
-        .sum()
+    cfg.sends.iter().filter(|s| s.enabled).map(send_mbps).sum()
 }
 
 /// Bandwidth above which a change needs `confirm` (SPEC 7.3).
@@ -215,7 +211,9 @@ fn check_name(cfg: &Config, name: &str, except: Option<&str>) -> Result<String, 
     let name = name.trim();
     check_send_name(name)?;
     if name.chars().count() > MAX_SEND_NAME_CHARS {
-        return Err(format!("The send name must be at most {MAX_SEND_NAME_CHARS} characters."));
+        return Err(format!(
+            "The send name must be at most {MAX_SEND_NAME_CHARS} characters."
+        ));
     }
     if name_taken(cfg, name, except) {
         return Err(format!("There is already a send called {name}."));
@@ -247,7 +245,10 @@ pub fn new_send_id(cfg: &mut Config) -> String {
                 .iter()
                 .flat_map(|s| &s.streams)
                 .any(|st| st.id.starts_with(&format!("{id}.")))
-            || cfg.retired_streams.iter().any(|r| r.id.starts_with(&format!("{id}.")));
+            || cfg
+                .retired_streams
+                .iter()
+                .any(|r| r.id.starts_with(&format!("{id}.")));
         if !taken {
             cfg.next_send_seq = n + 1;
             return id;
@@ -368,7 +369,12 @@ pub fn remove(cfg: &mut Config, i: usize, outputs: &[u32], now_ms: u64) -> Resul
 }
 
 /// `set_slots`: replaces the list (validated by the config rules).
-pub fn set_slots(cfg: &mut Config, i: usize, slots: Vec<Option<u32>>, now_ms: u64) -> Result<(), String> {
+pub fn set_slots(
+    cfg: &mut Config,
+    i: usize,
+    slots: Vec<Option<u32>>,
+    now_ms: u64,
+) -> Result<(), String> {
     check_outputs(cfg, &slots.iter().flatten().copied().collect::<Vec<_>>())?;
     if slots.last() == Some(&None) {
         return Err("The last place must not be empty.".into());
@@ -391,7 +397,12 @@ pub fn set_slots(cfg: &mut Config, i: usize, slots: Vec<Option<u32>>, now_ms: u6
 }
 
 /// `set_channels_per_stream`: places unchanged, part boundaries move.
-pub fn set_channels_per_stream(cfg: &mut Config, i: usize, cps: u32, now_ms: u64) -> Result<(), String> {
+pub fn set_channels_per_stream(
+    cfg: &mut Config,
+    i: usize,
+    cps: u32,
+    now_ms: u64,
+) -> Result<(), String> {
     if !(1..=MAX_TX_CHANNELS).contains(&cps) {
         return Err("Channels per stream must be 1 to 8.".into());
     }
@@ -443,7 +454,10 @@ pub fn reconcile(cfg: &mut Config, i: usize, now_ms: u64) {
         let k = cfg.sends[i].streams.len() + 1;
         let send_id = cfg.sends[i].id.clone();
         let used = |id: &str, own_retired_ok: bool| {
-            cfg.sends.iter().flat_map(|s| &s.streams).any(|s| s.id == id)
+            cfg.sends
+                .iter()
+                .flat_map(|s| &s.streams)
+                .any(|s| s.id == id)
                 || (!own_retired_ok && cfg.retired_streams.iter().any(|r| r.id == id))
         };
         let base = format!("{send_id}.{k}");
@@ -590,15 +604,28 @@ mod tests {
     #[test]
     fn create_32_packs_into_4_parts() {
         let mut c = cfg();
-        let id = create(&mut c, "Stage Mix", &(1..=32).collect::<Vec<_>>(), 8, 5004, true, 1)
-            .unwrap();
+        let id = create(
+            &mut c,
+            "Stage Mix",
+            &(1..=32).collect::<Vec<_>>(),
+            8,
+            5004,
+            true,
+            1,
+        )
+        .unwrap();
         assert_eq!(id, "send-2");
         apply(&mut c);
         let s = &c.sends[1];
         let names: Vec<_> = (1..=4).map(|k| part_name(s, k)).collect();
         assert_eq!(
             names,
-            ["Stage Mix 1-8", "Stage Mix 9-16", "Stage Mix 17-24", "Stage Mix 25-32"]
+            [
+                "Stage Mix 1-8",
+                "Stage Mix 9-16",
+                "Stage Mix 17-24",
+                "Stage Mix 25-32"
+            ]
         );
         let ids: Vec<_> = s.streams.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(ids, ["send-2.1", "send-2.2", "send-2.3", "send-2.4"]);
@@ -669,7 +696,10 @@ mod tests {
         remove(&mut c, i, &[41, 50], 6).unwrap();
         apply(&mut c);
         assert_eq!(c.sends[i].streams.len(), 5);
-        assert!(c.retired_streams.iter().any(|r| r.id == p6.id && r.dest == p6.dest));
+        assert!(c
+            .retired_streams
+            .iter()
+            .any(|r| r.id == p6.id && r.dest == p6.dest));
         // remove everything → error.
         let all: Vec<u32> = (1..=64).collect();
         assert!(remove(&mut c, i, &all, 7)
@@ -729,7 +759,10 @@ mod tests {
         let b = create(&mut c, "B", &[1, 2], 8, 5004, true, 3).unwrap();
         apply(&mut c);
         assert_eq!((a.as_str(), b.as_str()), ("send-2", "send-3"));
-        assert_ne!(c.sends[1].streams[0].dest, a_dest, "retired dest not reused");
+        assert_ne!(
+            c.sends[1].streams[0].dest, a_dest,
+            "retired dest not reused"
+        );
         // A part re-created with its retired id gets its old dest back.
         let i = find(&c, &b).unwrap();
         add(&mut c, i, &(3..=9).collect::<Vec<_>>(), 4).unwrap();
@@ -772,17 +805,58 @@ mod tests {
     fn bandwidth_gates() {
         let old = cfg();
         let mut big = old.clone();
-        create(&mut big, "Big", &(1..=64).collect::<Vec<_>>(), 8, 5004, true, 1).unwrap();
+        create(
+            &mut big,
+            "Big",
+            &(1..=64).collect::<Vec<_>>(),
+            8,
+            5004,
+            true,
+            1,
+        )
+        .unwrap();
         assert_eq!(needs_confirm(&old, &big, "send-2", false, false), None);
         let mut huge = big.clone();
         huge.channels.outputs = 256;
-        create(&mut huge, "Huge", &(65..=160).collect::<Vec<_>>(), 8, 5004, true, 1).unwrap();
-        assert_eq!(needs_confirm(&big, &huge, "send-3", false, false), Some("bandwidth"));
-        assert_eq!(needs_confirm(&big, &huge, "send-3", false, true), None, "loopback");
-        assert_eq!(needs_confirm(&huge, &big, "send-3", false, false), None, "lowers");
-        assert_eq!(needs_confirm(&old, &big, "send-2", true, false), Some("wireless"));
+        create(
+            &mut huge,
+            "Huge",
+            &(65..=160).collect::<Vec<_>>(),
+            8,
+            5004,
+            true,
+            1,
+        )
+        .unwrap();
+        assert_eq!(
+            needs_confirm(&big, &huge, "send-3", false, false),
+            Some("bandwidth")
+        );
+        assert_eq!(
+            needs_confirm(&big, &huge, "send-3", false, true),
+            None,
+            "loopback"
+        );
+        assert_eq!(
+            needs_confirm(&huge, &big, "send-3", false, false),
+            None,
+            "lowers"
+        );
+        assert_eq!(
+            needs_confirm(&old, &big, "send-2", true, false),
+            Some("wireless")
+        );
         let mut small = old.clone();
-        create(&mut small, "S", &(1..=16).collect::<Vec<_>>(), 8, 5004, true, 1).unwrap();
+        create(
+            &mut small,
+            "S",
+            &(1..=16).collect::<Vec<_>>(),
+            8,
+            5004,
+            true,
+            1,
+        )
+        .unwrap();
         assert_eq!(needs_confirm(&old, &small, "send-2", true, false), None);
         assert!(confirm_message("bandwidth", 155.2).contains("about 155 Mbit/s"));
     }
@@ -799,12 +873,27 @@ mod tests {
             parse_channel_list("4-2", 64).unwrap_err(),
             "'4-2' is not a channel number or range"
         );
-        assert_eq!(parse_channel_list("65", 64).unwrap_err(), "channel 65 is outside 1..64");
-        assert_eq!(parse_channel_list("0", 64).unwrap_err(), "channel 0 is outside 1..64");
+        assert_eq!(
+            parse_channel_list("65", 64).unwrap_err(),
+            "channel 65 is outside 1..64"
+        );
+        assert_eq!(
+            parse_channel_list("0", 64).unwrap_err(),
+            "channel 0 is outside 1..64"
+        );
         assert!(parse_channel_list("", 64).is_err());
         assert!(parse_channel_list("1,,2", 64).is_err());
         assert_eq!(parse_channel_list("1-256", 256).unwrap().len(), 256);
-        let slots = vec![Some(1), Some(2), None, Some(4), Some(5), Some(10), Some(12), Some(13)];
+        let slots = vec![
+            Some(1),
+            Some(2),
+            None,
+            Some(4),
+            Some(5),
+            Some(10),
+            Some(12),
+            Some(13),
+        ];
         assert_eq!(format_channel_list(&slots), "1-2, 4-5, 10, 12-13");
         assert_eq!(format_channel_list(&[Some(3), Some(2)]), "3, 2");
     }
@@ -816,7 +905,9 @@ mod tests {
     fn random_edits_keep_places_and_parts() {
         let mut seed: u64 = 0x1234_5678;
         let mut rnd = |n: u32| {
-            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
             ((seed >> 33) % n as u64) as u32
         };
         for _round in 0..30 {

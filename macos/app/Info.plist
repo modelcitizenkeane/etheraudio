@@ -4,6 +4,11 @@
   This Source Code Form is subject to the terms of the Mozilla Public
   License, v. 2.0. If a copy of the MPL was not distributed with this
   file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+  CFBundleShortVersionString is the workspace version (Cargo.toml); a
+  development build says so (0.0.2-alpha.1, SPEC 1.1). CFBundleVersion is
+  its numeric part, as for the driver. macos/packaging/tests/test-versions.sh
+  checks both against Cargo.toml.
 -->
 <plist version="1.0">
 <dict>
@@ -13,6 +18,8 @@
 	<string>EtherAudio</string>
 	<key>CFBundleExecutable</key>
 	<string>EtherAudio</string>
+	<key>CFBundleIconFile</key>
+	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
 	<string>church.thebarn.etheraudio.app</string>
 	<key>CFBundleInfoDictionaryVersion</key>
@@ -22,9 +29,9 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.0.1</string>
+	<string>0.0.2-alpha.1</string>
 	<key>CFBundleVersion</key>
-	<string>0.0.1</string>
+	<string>0.0.2</string>
 	<key>CFBundleSupportedPlatforms</key>
 	<array>
 		<string>MacOSX</string>
@@ -43,7 +50,7 @@
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSHumanReadableCopyright</key>
-	<string>EtherAudio contributors. Licensed under the Mozilla Public License 2.0.</string>
+	<string>EtherAudio contributors, for The Barn Church. Licensed under the Mozilla Public License 2.0.</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>NSSupportsAutomaticTermination</key>

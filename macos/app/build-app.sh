@@ -12,6 +12,16 @@
 #   EtherAudio.app/Contents/PkgInfo
 #   EtherAudio.app/Contents/MacOS/EtherAudio
 #   EtherAudio.app/Contents/Resources/LICENSE.txt
+#   EtherAudio.app/Contents/Resources/AppIcon.icns         (docs/SPEC.md 12.9)
+#   EtherAudio.app/Contents/Resources/StatusIconTemplate.png, @2x.png
+#
+# AppIcon.icns is made with `iconutil -c icns` from the brand kit's
+# EtherAudio-Brand-Kit/AppIcon.appiconset: its PNGs (already named as
+# iconutil expects) are copied into a temporary AppIcon.iconset directory,
+# without Contents.json. The PNGs are never resized or edited. Without the
+# brand kit the app is built without an icon (a warning is printed).
+# The status item template images come from Resources/ (made by
+# Resources/make-icons.py and committed).
 #
 # Requires macOS 15+ with the Xcode command line tools (Swift 5.9+).
 #
@@ -21,6 +31,7 @@
 #   --debug          build without optimisation, with debug info
 #   --sign ID        codesign identity (default "-": ad-hoc)
 #   --no-sign        leave the bundle unsigned (the packaging script signs)
+#   --warnings-as-errors  pass -warnings-as-errors to swiftc
 #   -h, --help       show this help
 #
 # Environment: SWIFTC overrides the compiler (default: xcrun swiftc).
@@ -37,6 +48,7 @@ ARCH_MODE="universal"
 CONFIGURATION="release"
 SIGN_ID="-"
 DO_SIGN=1
+WARN_FLAGS=""
 
 usage() {
     sed -n '/^# Usage:/,/^# Environment:/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
@@ -45,6 +57,26 @@ usage() {
 die() {
     echo "build-app: error: $*" >&2
     exit 1
+}
+
+warn() {
+    echo "build-app: warning: $*" >&2
+}
+
+# stage_iconset SRC DST: copies the PNGs of the asset catalog icon set SRC
+# (AppIcon.appiconset) into a fresh iconutil input directory DST
+# (AppIcon.iconset), leaving out Contents.json and anything else. Prints the
+# number of PNGs copied. Tested by macos/packaging/tests/test-app-build.sh.
+stage_iconset() {
+    local src="$1" dst="$2" f count=0
+    rm -rf "$dst"
+    mkdir -p "$dst" || return 1
+    for f in "$src"/*.png; do
+        [ -f "$f" ] || continue
+        cp "$f" "$dst/" || return 1
+        count=$((count + 1))
+    done
+    echo "$count"
 }
 
 while [ $# -gt 0 ]; do
@@ -71,6 +103,10 @@ while [ $# -gt 0 ]; do
             ;;
         --no-sign)
             DO_SIGN=0
+            shift
+            ;;
+        --warnings-as-errors)
+            WARN_FLAGS="-warnings-as-errors"
             shift
             ;;
         -h|--help)
@@ -128,7 +164,7 @@ for arch in $ARCHS; do
     target="$arch-apple-macos$MIN_MACOS"
     out="$OBJ_DIR/$APP_NAME-$arch"
     echo "--> swiftc -target $target"
-    # OPT_FLAGS is intentionally word-split.
+    # OPT_FLAGS and WARN_FLAGS are intentionally word-split.
     # shellcheck disable=SC2086
     "$SWIFTC_CMD" \
         -module-name "$APP_NAME" \
@@ -137,6 +173,7 @@ for arch in $ARCHS; do
         -target "$target" \
         -sdk "$SDK_PATH" \
         $OPT_FLAGS \
+        $WARN_FLAGS \
         -framework AppKit \
         -framework WebKit \
         -framework ServiceManagement \
@@ -162,6 +199,30 @@ printf 'APPL????' > "$APP_BUNDLE/Contents/PkgInfo"
 if [ -f "$REPO_ROOT/LICENSE" ]; then
     cp "$REPO_ROOT/LICENSE" "$APP_BUNDLE/Contents/Resources/LICENSE.txt"
 fi
+
+# App icon from the brand kit (SPEC 11, 12.9).
+ICONSET_SRC="$REPO_ROOT/EtherAudio-Brand-Kit/AppIcon.appiconset"
+if [ -d "$ICONSET_SRC" ]; then
+    command -v iconutil >/dev/null 2>&1 || die "iconutil not found (it ships with macOS)"
+    ICONSET_TMP="$OBJ_DIR/AppIcon.iconset"
+    n_icons="$(stage_iconset "$ICONSET_SRC" "$ICONSET_TMP")" \
+        || die "could not copy the icon set into $ICONSET_TMP"
+    [ "$n_icons" -eq 10 ] || warn "$ICONSET_SRC has $n_icons PNGs, expected 10"
+    iconutil -c icns -o "$APP_BUNDLE/Contents/Resources/AppIcon.icns" "$ICONSET_TMP" \
+        || die "iconutil could not build AppIcon.icns from $ICONSET_SRC"
+    echo "--> AppIcon.icns from $n_icons PNGs"
+else
+    warn "$ICONSET_SRC not found; building without an app icon"
+fi
+
+# Menu bar template images (Resources/make-icons.py).
+for icon in StatusIconTemplate.png StatusIconTemplate@2x.png; do
+    if [ -f "$APP_DIR/Resources/$icon" ]; then
+        cp "$APP_DIR/Resources/$icon" "$APP_BUNDLE/Contents/Resources/$icon"
+    else
+        warn "Resources/$icon missing; the menu bar shows the SF Symbol 'infinity' instead"
+    fi
+done
 
 echo "--> architectures: $(lipo -archs "$APP_BUNDLE/Contents/MacOS/$APP_NAME")"
 

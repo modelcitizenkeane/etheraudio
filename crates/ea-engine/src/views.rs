@@ -180,7 +180,12 @@ pub fn send_json(snap: &Snapshot, send: &SendConfig) -> Value {
 
 /// `GET /api/v1/sends`.
 pub fn sends_json(snap: &Snapshot) -> Value {
-    let list: Vec<Value> = snap.config.sends.iter().map(|s| send_json(snap, s)).collect();
+    let list: Vec<Value> = snap
+        .config
+        .sends
+        .iter()
+        .map(|s| send_json(snap, s))
+        .collect();
     json!({
         "sends": list,
         "total_bandwidth_mbps": r1(sends::total_mbps(&snap.config)),
@@ -451,8 +456,8 @@ pub fn status_json(engine: &Engine, snap: &Snapshot) -> Value {
             .filter_map(|i| snap.states.get(i).map(|s| s.state))
             .collect();
         let src = snap.catalog.get(&sub.key);
-        let receiving =
-            st.last_written_host_ns != 0 && now.saturating_sub(st.last_written_host_ns) < 1_000_000_000;
+        let receiving = st.last_written_host_ns != 0
+            && now.saturating_sub(st.last_written_host_ns) < 1_000_000_000;
         rx.push(json!({
             "id": sub.id,
             "source": sub.key,
@@ -501,9 +506,10 @@ pub fn status_json(engine: &Engine, snap: &Snapshot) -> Value {
         &wanted,
         list.as_deref(),
     );
-    let conflict = engine.discovery.node_conflict(now).map(|n| {
-        json!({ "other_ip": n.other_ip.to_string(), "other_name": n.other_name })
-    });
+    let conflict = engine
+        .discovery
+        .node_conflict(now)
+        .map(|n| json!({ "other_ip": n.other_ip.to_string(), "other_name": n.other_name }));
     let _ = Placement::Waiting { warning: None };
     json!({
         "version": ea_core::VERSION,

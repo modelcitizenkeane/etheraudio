@@ -42,7 +42,13 @@ impl EngineShm {
     /// (device input) channels and the initial latencies (SPEC 3.3).
     /// `posix_name` selects POSIX shm; `None` means the platform default
     /// (POSIX `/etheraudio-v2` on Linux, Mach on macOS).
-    pub fn create(posix_name: Option<&str>, p: u32, r: u32, rec_latency: u32, play_latency: u32) -> Result<EngineShm, String> {
+    pub fn create(
+        posix_name: Option<&str>,
+        p: u32,
+        r: u32,
+        rec_latency: u32,
+        play_latency: u32,
+    ) -> Result<EngineShm, String> {
         let instance = random_engine_instance();
         #[cfg(target_os = "macos")]
         if posix_name.is_none() {
@@ -59,11 +65,17 @@ impl EngineShm {
     }
 
     #[cfg(target_os = "macos")]
-    fn create_mach(instance: u64, p: u32, r: u32, rec_latency: u32, play_latency: u32) -> Result<EngineShm, String> {
+    fn create_mach(
+        instance: u64,
+        p: u32,
+        r: u32,
+        rec_latency: u32,
+        play_latency: u32,
+    ) -> Result<EngineShm, String> {
         use ea_core::mach_ipc::{spawn_shm_server, MachShm, EA_MACH_SERVICE};
         let size = ea_core::shm::total_size(p, r);
-        let shm = MachShm::allocate(size)
-            .map_err(|e| format!("allocating Mach shared memory: {e}"))?;
+        let shm =
+            MachShm::allocate(size).map_err(|e| format!("allocating Mach shared memory: {e}"))?;
         // SAFETY: the allocation is page aligned, at least `size` bytes,
         // and lives as long as `_shm` (kept alongside the view).
         let mut view = unsafe { ShmView::from_raw(shm.as_ptr(), shm.len()) }

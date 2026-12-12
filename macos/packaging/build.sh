@@ -3,12 +3,16 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
-# Builds everything and produces the installer dist/EtherAudio-0.0.1.pkg
-# (docs/SPEC.md section 11):
+# Builds everything and produces the installer dist/EtherAudio-<version>.pkg
+# (docs/SPEC.md section 11). The version is the workspace version in
+# Cargo.toml ([workspace.package] version, e.g. 0.0.2-alpha.1); the app and
+# the driver must carry the same CFBundleShortVersionString.
 #
 #   1. engine   cargo build --release (aarch64 + x86_64 apple-darwin), lipo
 #   2. driver   cmake configure/build of macos/driver into macos/driver/build
-#   3. app      macos/app/build-app.sh (swiftc, arm64 + x86_64, lipo)
+#               (also builds DeviceIcon.icns from the brand kit)
+#   3. app      macos/app/build-app.sh (swiftc, arm64 + x86_64, lipo;
+#               AppIcon.icns from the brand kit, menu bar template images)
 #   4. stage    dist/root.noindex/{Applications,Library/...} = the installed layout
 #   5. sign     SIGN_ID (Developer ID Application) or ad-hoc "-"
 #   6. package  pkgbuild (scripts, non-relocatable bundles) + productbuild
@@ -30,11 +34,13 @@
 #                      store-credentials); requires SIGN_ID and INSTALLER_SIGN_ID.
 #   DIST_DIR           output directory (default: <repo>/dist).
 #   DRIVER_BUILD_DIR   driver CMake build directory (default: macos/driver/build).
+#   EA_WARNINGS_AS_ERRORS  ON: the driver's own sources (CMake option of the
+#                      same name) and the app's Swift sources are built with
+#                      warnings as errors. Default OFF.
 #   CARGO_TARGET_DIR   honoured when locating the engine binaries.
 
 set -euo pipefail
 
-VERSION="0.0.1"
 PKG_ID="church.thebarn.etheraudio.pkg"
 LABEL="church.thebarn.etheraudio.engine"
 MIN_MACOS="15.0"

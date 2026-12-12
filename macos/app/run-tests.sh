@@ -4,8 +4,15 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
 # Builds and runs the app's unit tests (Foundation-only code: status models,
-# poll result handling, menu text). Works on macOS (Xcode command line tools)
-# and on Linux (swift.org toolchain). Set SWIFTC to use a specific compiler.
+# poll result handling, menu text, control menu logic, API requests). Works
+# on macOS (Xcode command line tools) and on Linux (swift.org toolchain).
+# Set SWIFTC to use a specific compiler.
+#
+# Also checks (docs/SPEC.md 13.8, 13.9):
+#   - no em dash (U+2014) in the app's sources, Info.plist and README;
+#   - the menu bar template images are black with alpha only, and the brand
+#     kit's AppIcon.appiconset has all 10 sizes with alpha
+#     (Tests/test_icons.py; skipped when Python 3 with Pillow is missing).
 #
 # Usage: macos/app/run-tests.sh
 
@@ -29,7 +36,25 @@ echo "==> Compiling app unit tests"
     "$APP_DIR/Sources/StatusPresenter.swift" \
     "$APP_DIR/Sources/StatusClient.swift" \
     "$APP_DIR/Sources/LoginItemPolicy.swift" \
+    "$APP_DIR/Sources/MenuModel.swift" \
+    "$APP_DIR/Sources/APIClient.swift" \
     "$APP_DIR/Tests/main.swift"
 
 echo "==> Running app unit tests"
 "$WORK_DIR/status-tests"
+
+echo "==> Checking for em dashes (U+2014)"
+EM_DASH="$(printf '\342\200\224')"
+if grep -rn -- "$EM_DASH" "$APP_DIR/Sources" "$APP_DIR/Info.plist" "$APP_DIR/README.md" \
+        "$APP_DIR/Resources/make-icons.py"; then
+    echo "FAIL: em dash found (use a hyphen, a colon or a new sentence)" >&2
+    exit 1
+fi
+echo "no em dashes"
+
+echo "==> Checking icons"
+if command -v python3 >/dev/null 2>&1 && python3 -c 'import PIL' >/dev/null 2>&1; then
+    python3 "$APP_DIR/Tests/test_icons.py"
+else
+    echo "skipped: Python 3 with Pillow not available"
+fi

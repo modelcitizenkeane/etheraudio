@@ -145,7 +145,11 @@ impl Source {
 
     /// The reference clock of the first known part: (grandmaster, domain).
     pub fn refclk(&self) -> Option<([u8; 8], Option<u8>)> {
-        let p = self.parts.iter().find(|p| p.present).or(self.parts.first())?;
+        let p = self
+            .parts
+            .iter()
+            .find(|p| p.present)
+            .or(self.parts.first())?;
         p.sdp.ts_refclk_gm.map(|g| (g, p.sdp.ts_refclk_domain))
     }
 }
@@ -463,15 +467,18 @@ pub fn reconcile(
         };
         let ip = d.stream.origin_ip.to_string();
         if moved {
-            res.logs
-                .push(format!("source {} moved to {ip}", r.name));
+            res.logs.push(format!("source {} moved to {ip}", r.name));
             r.origin_ip = ip.clone();
             r.session = Some(session_text(&d.stream));
             res.data = true;
         }
         let name = name_from_sdp(&d.stream.name);
         let ch = d.stream.channels as u32;
-        let stored_sig = r.streams.first().and_then(parse_stored).map(|s| signature(&s));
+        let stored_sig = r
+            .streams
+            .first()
+            .and_then(parse_stored)
+            .map(|s| signature(&s));
         if stored_sig.as_deref() != Some(&signature(&d.stream))
             || r.name != name
             || r.channels != ch
@@ -730,7 +737,11 @@ pub fn build(cfg: &Config, local: &[LocalPart], remote: &[Discovered]) -> Catalo
             }
         }
         parts.sort_by_key(|p| p.part);
-        let channels = parts.iter().map(|p| p.first + p.channels - 1).max().unwrap_or(0);
+        let channels = parts
+            .iter()
+            .map(|p| p.first + p.channels - 1)
+            .max()
+            .unwrap_or(0);
         let mut sender_labels: Vec<String> = rem.map(|r| r.labels.clone()).unwrap_or_default();
         sender_labels.resize(channels as usize, String::new());
         let mut unused: Vec<u32> = rem.map(|r| r.unused.clone()).unwrap_or_default();
@@ -836,8 +847,20 @@ pub fn build(cfg: &Config, local: &[LocalPart], remote: &[Discovered]) -> Catalo
             (SourceKind::Etheraudio, Some(n)) => format!("ea-{n}"),
             _ => format!("ip-{}", r.origin_ip),
         };
-        let mut sender_labels = r.labels.clone();
-        sender_labels.resize(r.channels as usize, String::new());
+        // EtherAudio: labels and empty places from the stored parts (they
+        // may have been added one by one); AES67: as remembered.
+        let (channels, mut sender_labels, unused) = match r.kind {
+            SourceKind::Etheraudio => {
+                let (ch, labels, unused) = ea_derived(&r.streams);
+                if ch > 0 {
+                    (ch, labels, unused)
+                } else {
+                    (r.channels, r.labels.clone(), r.unused.clone())
+                }
+            }
+            SourceKind::Aes67 => (r.channels, r.labels.clone(), r.unused.clone()),
+        };
+        sender_labels.resize(channels as usize, String::new());
         sources.push(Source {
             key: r.key.clone(),
             kind: r.kind,
@@ -854,10 +877,10 @@ pub fn build(cfg: &Config, local: &[LocalPart], remote: &[Discovered]) -> Catalo
             origin_ip: origin,
             session: r.session.clone(),
             last_seen_unix_ms: r.last_seen_unix_ms,
-            channels: r.channels,
+            channels,
             sender_labels,
             user_labels: user_labels(r),
-            unused: r.unused.clone(),
+            unused,
             parts,
             warning: None,
         });
@@ -1105,9 +1128,11 @@ pub(crate) mod tests {
         let labels: Vec<String> = (0..ch).map(|i| format!("{name} ch{}", i + 1)).collect();
         s.info = Some(format!("{ch} channels: {}", labels.join(", ")));
         s.raw = s.generate();
-        s.raw = s
-            .raw
-            .replacen("t=0 0\r\n", &format!("i={}\r\nt=0 0\r\n", s.info.clone().unwrap()), 1);
+        s.raw = s.raw.replacen(
+            "t=0 0\r\n",
+            &format!("i={}\r\nt=0 0\r\n", s.info.clone().unwrap()),
+            1,
+        );
         let s = SdpStream::parse(&s.raw).unwrap();
         disc(s)
     }
@@ -1182,9 +1207,7 @@ pub(crate) mod tests {
         let dests = c.resolved_dests(ip);
         c.sends
             .iter()
-            .flat_map(|s| {
-                (1..=s.streams.len()).map(move |k| (s, k))
-            })
+            .flat_map(|s| (1..=s.streams.len()).map(move |k| (s, k)))
             .map(|(s, k)| LocalPart {
                 send_id: s.id.clone(),
                 part: k as u32,
@@ -1209,8 +1232,26 @@ pub(crate) mod tests {
         let mut c = base_cfg();
         c.channel_names.outputs.insert("2".into(), "Snare".into());
         let remote = vec![
-            ea_part(NODE, "stage-mac", "send-1", "Band", 1, 8, [10, 0, 0, 31], [239, 69, 31, 1]),
-            ea_part(NODE, "stage-mac", "send-1", "Band", 2, 8, [10, 0, 0, 31], [239, 69, 31, 2]),
+            ea_part(
+                NODE,
+                "stage-mac",
+                "send-1",
+                "Band",
+                1,
+                8,
+                [10, 0, 0, 31],
+                [239, 69, 31, 1],
+            ),
+            ea_part(
+                NODE,
+                "stage-mac",
+                "send-1",
+                "Band",
+                2,
+                8,
+                [10, 0, 0, 31],
+                [239, 69, 31, 2],
+            ),
             dante("CL5 : 10", [10, 0, 0, 40], 10, [239, 1, 1, 10], 8),
             dante("CL5 : 2", [10, 0, 0, 40], 2, [239, 1, 1, 2], 8),
             dante("CL5 : 1", [10, 0, 0, 40], 1, [239, 1, 1, 1], 2),
@@ -1229,11 +1270,16 @@ pub(crate) mod tests {
         assert_eq!(band.part_for(10).map(|(p, j)| (p.part, j)), Some((2, 2)));
         let cl1 = &cat.sources[1];
         assert_eq!(cl1.channels, 2);
-        assert_eq!(cl1.channel_label(2), ("CL5 : 1 ch2", Some("sender")), "Dante i= labels");
+        assert_eq!(
+            cl1.channel_label(2),
+            ("CL5 : 1 ch2", Some("sender")),
+            "Dante i= labels"
+        );
         assert!(!cl1.remembered);
         // Host labels and user channel labels.
         let mut c2 = c.clone();
-        c2.host_labels.insert("ip-10.0.0.40".into(), "Yamaha CL5 (FOH)".into());
+        c2.host_labels
+            .insert("ip-10.0.0.40".into(), "Yamaha CL5 (FOH)".into());
         let mut r = to_remembered(cl1, 5);
         r.channel_labels.insert("2".into(), "Pastor".into());
         c2.sources.push(r);
@@ -1257,9 +1303,14 @@ pub(crate) mod tests {
         for s in &cat.sources {
             c.sources.push(to_remembered(s, 1));
         }
-        let order = |cat: &Catalog| cat.sources.iter().map(|s| s.key.clone()).collect::<Vec<_>>();
+        let order = |cat: &Catalog| {
+            cat.sources
+                .iter()
+                .map(|s| s.key.clone())
+                .collect::<Vec<_>>()
+        };
         let before = order(&build(&c, &[], &[a.clone(), b.clone()]));
-        let absent = build(&c, &[], &[b.clone()]);
+        let absent = build(&c, &[], std::slice::from_ref(&b));
         assert_eq!(order(&absent), before);
         assert!(!absent.get(&cat.sources[1].key).unwrap().present);
     }
@@ -1277,10 +1328,16 @@ pub(crate) mod tests {
         let moved = dante("Pulpit", [10, 0, 0, 41], 1, [239, 1, 1, 1], 2);
         let mut present = HashSet::new();
         let r = reconcile(&mut c, &[], std::slice::from_ref(&moved), 10, &mut present);
-        assert!(r.logs.iter().any(|l| l.contains("moved to 10.0.0.41")), "{r:?}");
+        assert!(
+            r.logs.iter().any(|l| l.contains("moved to 10.0.0.41")),
+            "{r:?}"
+        );
         assert!(!r.revision);
         assert_eq!(c.sources[0].origin_ip, "10.0.0.41");
-        assert_eq!(build(&c, &[], std::slice::from_ref(&moved)).sources[0].key, key);
+        assert_eq!(
+            build(&c, &[], std::slice::from_ref(&moved)).sources[0].key,
+            key
+        );
         // Ambiguous names do not match.
         let mut c2 = bare_cfg();
         let x = dante("Mic", [10, 0, 0, 50], 1, [239, 1, 1, 5], 2);
@@ -1311,7 +1368,16 @@ pub(crate) mod tests {
         // A 0.0.1 sender's stream remembered as aes67 (part 2 of its send
         // after the upgrade, first 9), routes and presets to it.
         let mut c = bare_cfg();
-        let up = ea_part(NODE, "stage-mac", "tx-2", "Band", 2, 8, [10, 0, 0, 31], [239, 69, 31, 2]);
+        let up = ea_part(
+            NODE,
+            "stage-mac",
+            "tx-2",
+            "Band",
+            2,
+            8,
+            [10, 0, 0, 31],
+            [239, 69, 31, 2],
+        );
         let mut old = up.stream.clone();
         old.ea = None;
         old.raw = old.generate();
@@ -1322,11 +1388,19 @@ pub(crate) mod tests {
         r.channel_labels.insert("2".into(), "Snare".into());
         let akey = r.key.clone();
         c.sources.push(r);
-        c.routes.push(Route { input: 1, source: akey.clone(), channel: 2 });
+        c.routes.push(Route {
+            input: 1,
+            source: akey.clone(),
+            channel: 2,
+        });
         c.presets.push(Preset {
             name: "Sunday".into(),
             saved_unix_ms: 1,
-            routes: vec![Route { input: 3, source: akey.clone(), channel: 1 }],
+            routes: vec![Route {
+                input: 3,
+                source: akey.clone(),
+                channel: 1,
+            }],
         });
         let mut present = HashSet::new();
         let res = reconcile(&mut c, &[], std::slice::from_ref(&up), 5, &mut present);
@@ -1334,11 +1408,21 @@ pub(crate) mod tests {
         assert_eq!(res.logs.len(), 1, "{res:?}");
         assert!(res.logs[0].contains("upgraded to EtherAudio; 1 routes kept"));
         let k = ea_key(NODE, "tx-2");
-        assert_eq!(c.routes[0], Route { input: 1, source: k.clone(), channel: 10 });
+        assert_eq!(
+            c.routes[0],
+            Route {
+                input: 1,
+                source: k.clone(),
+                channel: 10
+            }
+        );
         assert_eq!(c.presets[0].routes[0].channel, 9);
         let e = c.source(&k).unwrap();
         assert_eq!(e.label.as_deref(), Some("Band (old)"));
-        assert_eq!(e.channel_labels.get("10").map(String::as_str), Some("Snare"));
+        assert_eq!(
+            e.channel_labels.get("10").map(String::as_str),
+            Some("Snare")
+        );
         assert!(c.source(&akey).is_none());
         c.validate().unwrap();
         // The same for a local part: routes follow our own send.
@@ -1352,7 +1436,11 @@ pub(crate) mod tests {
         let r = to_remembered(cat.sources.iter().find(|s| !s.local).unwrap(), 1);
         let akey = r.key.clone();
         c.sources.push(r);
-        c.routes.push(Route { input: 9, source: akey, channel: 3 });
+        c.routes.push(Route {
+            input: 9,
+            source: akey,
+            channel: 3,
+        });
         let res = reconcile(&mut c, &lp, &[], 5, &mut HashSet::new());
         assert!(res.revision);
         assert_eq!(c.routes[0].source, c.local_key("send-1"));
@@ -1362,18 +1450,48 @@ pub(crate) mod tests {
     #[test]
     fn node_conflict_warning() {
         let mut c = bare_cfg();
-        let a = ea_part(NODE, "stage-mac", "send-1", "Band", 1, 8, [10, 0, 0, 31], [239, 69, 31, 1]);
-        let b = ea_part(NODE, "stage-mac", "send-1", "Band", 1, 8, [10, 0, 0, 32], [239, 69, 32, 1]);
+        let a = ea_part(
+            NODE,
+            "stage-mac",
+            "send-1",
+            "Band",
+            1,
+            8,
+            [10, 0, 0, 31],
+            [239, 69, 31, 1],
+        );
+        let b = ea_part(
+            NODE,
+            "stage-mac",
+            "send-1",
+            "Band",
+            1,
+            8,
+            [10, 0, 0, 32],
+            [239, 69, 32, 1],
+        );
         let cat = build(&c, &[], &[a.clone(), b.clone()]);
         let s = &cat.sources[0];
-        assert_eq!(s.origin_ip, Some(Ipv4Addr::new(10, 0, 0, 31)), "lowest address");
-        assert!(s.warning.as_deref().unwrap().contains("10.0.0.31 and 10.0.0.32"));
+        assert_eq!(
+            s.origin_ip,
+            Some(Ipv4Addr::new(10, 0, 0, 31)),
+            "lowest address"
+        );
+        assert!(s
+            .warning
+            .as_deref()
+            .unwrap()
+            .contains("10.0.0.31 and 10.0.0.32"));
         assert!(cat.hosts[0].warning.is_some());
         let mut r = to_remembered(s, 1);
         r.origin_ip = "10.0.0.32".into();
         c.sources.push(r);
         let cat = build(&c, &[], &[a, b]);
-        assert_eq!(cat.sources[0].origin_ip, Some(Ipv4Addr::new(10, 0, 0, 32)), "remembered");
+        assert_eq!(
+            cat.sources[0].origin_ip,
+            Some(Ipv4Addr::new(10, 0, 0, 32)),
+            "remembered"
+        );
     }
 
     #[test]
@@ -1382,25 +1500,51 @@ pub(crate) mod tests {
         let a = dante("Pulpit", [10, 0, 0, 40], 1, [239, 1, 1, 1], 2);
         let r = to_remembered(&build(&c, &[], std::slice::from_ref(&a)).sources[0], 0);
         c.sources.push(r.clone());
-        c.routes.push(Route { input: 1, source: r.key.clone(), channel: 1 });
+        c.routes.push(Route {
+            input: 1,
+            source: r.key.clone(),
+            channel: 1,
+        });
         let none = HashSet::new();
-        assert!(prune(&mut c, &none, PRUNE_AFTER_MS * 2).is_empty(), "routed");
+        assert!(
+            prune(&mut c, &none, PRUNE_AFTER_MS * 2).is_empty(),
+            "routed"
+        );
         c.routes.clear();
-        assert!(prune(&mut c, &none, PRUNE_AFTER_MS / 2).is_empty(), "seen recently");
+        assert!(
+            prune(&mut c, &none, PRUNE_AFTER_MS / 2).is_empty(),
+            "seen recently"
+        );
         let present: HashSet<String> = [r.key.clone()].into();
-        assert!(prune(&mut c, &present, PRUNE_AFTER_MS * 2).is_empty(), "present");
+        assert!(
+            prune(&mut c, &present, PRUNE_AFTER_MS * 2).is_empty(),
+            "present"
+        );
         c.sources[0].label = Some("x".into());
-        assert!(prune(&mut c, &none, PRUNE_AFTER_MS * 2).is_empty(), "labelled");
+        assert!(
+            prune(&mut c, &none, PRUNE_AFTER_MS * 2).is_empty(),
+            "labelled"
+        );
         c.sources[0].label = None;
         c.sources[0].manual = true;
-        assert!(prune(&mut c, &none, PRUNE_AFTER_MS * 2).is_empty(), "manual");
+        assert!(
+            prune(&mut c, &none, PRUNE_AFTER_MS * 2).is_empty(),
+            "manual"
+        );
         c.sources[0].manual = false;
         c.presets.push(Preset {
             name: "p".into(),
             saved_unix_ms: 0,
-            routes: vec![Route { input: 1, source: r.key.clone(), channel: 1 }],
+            routes: vec![Route {
+                input: 1,
+                source: r.key.clone(),
+                channel: 1,
+            }],
         });
-        assert!(prune(&mut c, &none, PRUNE_AFTER_MS * 2).is_empty(), "preset");
+        assert!(
+            prune(&mut c, &none, PRUNE_AFTER_MS * 2).is_empty(),
+            "preset"
+        );
         c.presets.clear();
         assert_eq!(prune(&mut c, &none, PRUNE_AFTER_MS * 2).len(), 1);
     }
@@ -1429,13 +1573,38 @@ pub(crate) mod tests {
     #[test]
     fn deletion_of_unrouted_part_removes_it() {
         let mut c = bare_cfg();
-        let p1 = ea_part(NODE, "m", "s", "Band", 1, 8, [10, 0, 0, 31], [239, 69, 31, 1]);
-        let p2 = ea_part(NODE, "m", "s", "Band", 2, 4, [10, 0, 0, 31], [239, 69, 31, 2]);
+        let p1 = ea_part(
+            NODE,
+            "m",
+            "s",
+            "Band",
+            1,
+            8,
+            [10, 0, 0, 31],
+            [239, 69, 31, 1],
+        );
+        let p2 = ea_part(
+            NODE,
+            "m",
+            "s",
+            "Band",
+            2,
+            4,
+            [10, 0, 0, 31],
+            [239, 69, 31, 2],
+        );
         let cat = build(&c, &[], &[p1.clone(), p2.clone()]);
         c.sources.push(to_remembered(&cat.sources[0], 1));
         assert_eq!(c.sources[0].channels, 12);
-        c.routes.push(Route { input: 1, source: cat.sources[0].key.clone(), channel: 1 });
-        assert!(!apply_deletions(&mut c, std::slice::from_ref(&p1.stream)), "routed");
+        c.routes.push(Route {
+            input: 1,
+            source: cat.sources[0].key.clone(),
+            channel: 1,
+        });
+        assert!(
+            !apply_deletions(&mut c, std::slice::from_ref(&p1.stream)),
+            "routed"
+        );
         assert!(apply_deletions(&mut c, std::slice::from_ref(&p2.stream)));
         assert_eq!(c.sources[0].channels, 8);
     }

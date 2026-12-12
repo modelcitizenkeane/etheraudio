@@ -3,7 +3,9 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // The "Routing" window: a WKWebView showing the engine's web UI at
-// http://127.0.0.1:47800/ (SPEC sections 7 and 10).
+// http://127.0.0.1:47800/ (SPEC sections 7.8, 10 and 12). The menu opens it
+// on a tab: #receive (Open Routing), #send (Send from this Mac) or
+// #settings (the Custom… items).
 //
 // Only the local engine origin is displayed inside the window. Links to any
 // other host open in the user's default browser. When the engine is not
@@ -20,6 +22,8 @@ final class RoutingWindowController: NSWindowController, NSWindowDelegate, WKNav
     private let webView: WKWebView
     /// True once the web UI (not the error page) has been loaded at least once.
     private var hasLoadedHome = false
+    /// The tab the window was last asked to show.
+    private var currentTab: MenuModel.Tab = .receive
 
     init(homeURL: URL) {
         self.homeURL = homeURL
@@ -59,10 +63,13 @@ final class RoutingWindowController: NSWindowController, NSWindowDelegate, WKNav
         fatalError("init(coder:) is not used")
     }
 
-    /// Shows the window, loading the web UI if it is not loaded yet, and
-    /// brings the (accessory) app to the front.
-    func present() {
-        if !hasLoadedHome {
+    /// Shows the window on `tab`, loading the web UI if it is not loaded
+    /// yet, and brings the (accessory) app to the front. When the UI is
+    /// already loaded, only the fragment changes (a same-document
+    /// navigation: the page keeps its state and the UI switches tabs).
+    func present(tab: MenuModel.Tab = .receive) {
+        currentTab = tab
+        if !hasLoadedHome || webView.url?.fragment != tab.rawValue {
             loadHome()
         }
         showWindow(nil)
@@ -72,11 +79,15 @@ final class RoutingWindowController: NSWindowController, NSWindowDelegate, WKNav
 
     /// Menu / keyboard action (Cmd-R): reload the web UI.
     @objc func reloadRouting(_ sender: Any?) {
-        loadHome()
+        if hasLoadedHome {
+            webView.reloadFromOrigin()
+        } else {
+            loadHome()
+        }
     }
 
     private func loadHome() {
-        var request = URLRequest(url: homeURL)
+        var request = URLRequest(url: MenuModel.routingURL(base: homeURL, tab: currentTab))
         request.cachePolicy = .reloadIgnoringLocalCacheData
         request.timeoutInterval = 5
         webView.load(request)
@@ -212,7 +223,7 @@ final class RoutingWindowController: NSWindowController, NSWindowDelegate, WKNav
 
     private func showUnreachablePage(_ error: Error) {
         hasLoadedHome = false
-        let target = Self.htmlEscape(homeURL.absoluteString)
+        let target = Self.htmlEscape(MenuModel.routingURL(base: homeURL, tab: currentTab).absoluteString)
         let detail = Self.htmlEscape(error.localizedDescription)
         let html = """
         <!DOCTYPE html>
@@ -226,7 +237,11 @@ final class RoutingWindowController: NSWindowController, NSWindowDelegate, WKNav
           p { opacity: 0.8; line-height: 1.4; }
           code { font: 12px ui-monospace, Menlo, monospace; }
           a.button { display: inline-block; margin-top: 12px; padding: 6px 18px; border-radius: 6px;
-                     background: #0a84ff; color: white; text-decoration: none; }
+                     background: #0A62D0; color: #FFFFFF; text-decoration: none; }
+          @media (prefers-color-scheme: dark) {
+            body { background: #080B1D; color: #F5F7FF; }
+            a.button { background: #36D8D2; color: #080B1D; }
+          }
         </style></head>
         <body><main>
           <h1>The EtherAudio engine is not reachable</h1>

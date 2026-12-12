@@ -132,7 +132,8 @@ fn parse_body<T: for<'de> Deserialize<'de>>(body: &[u8]) -> Result<T, ApiError> 
     } else {
         body
     };
-    serde_json::from_slice(body).map_err(|e| ApiError::bad_request(format!("invalid JSON body: {e}")))
+    serde_json::from_slice(body)
+        .map_err(|e| ApiError::bad_request(format!("invalid JSON body: {e}")))
 }
 
 /// Outputs given as a list of numbers or as channel list text.
@@ -348,7 +349,11 @@ fn route(engine: &Engine, req: &ApiRequest, port: u16) -> Result<ApiResponse, Ap
             }
         }
     }
-    let path = if req.path == "/" { "/index.html" } else { req.path.as_str() };
+    let path = if req.path == "/" {
+        "/index.html"
+    } else {
+        req.path.as_str()
+    };
     if let Some((_, ct, bytes, _)) = UI_FILES.iter().find(|(p, ..)| *p == path) {
         if m != "GET" {
             return Err(ApiError::new(405, "Method not allowed."));
@@ -398,28 +403,47 @@ fn find_send(cfg: &Config, id: &str) -> Result<usize, ApiError> {
 }
 
 /// The confirmation gate of SPEC 7.3.
-fn gate(old: &Config, new: &Config, id: &str, ctx: &MutCtx<'_>, confirm: Option<bool>) -> Result<(), ApiError> {
+fn gate(
+    old: &Config,
+    new: &Config,
+    id: &str,
+    ctx: &MutCtx<'_>,
+    confirm: Option<bool>,
+) -> Result<(), ApiError> {
     if confirm == Some(true) {
         return Ok(());
     }
     if let Some(kind) = sends::needs_confirm(old, new, id, ctx.wireless, ctx.loopback) {
         let total = sends::total_mbps(new);
-        return Err(ApiError::new(409, sends::confirm_message(kind, total)).with(json!({
-            "confirm": kind,
-            "bandwidth_mbps": sends::round1(total),
-        })));
+        return Err(
+            ApiError::new(409, sends::confirm_message(kind, total)).with(json!({
+                "confirm": kind,
+                "bandwidth_mbps": sends::round1(total),
+            })),
+        );
     }
     Ok(())
 }
 
 /// Conflicts of a channel count change (SPEC 7.8).
 fn channel_conflicts(c: &Config, p: u32, r: u32) -> Option<Value> {
-    let routes: Vec<u32> = c.routes.iter().filter(|x| x.input > r).map(|x| x.input).collect();
+    let routes: Vec<u32> = c
+        .routes
+        .iter()
+        .filter(|x| x.input > r)
+        .map(|x| x.input)
+        .collect();
     let send_outputs: Vec<Value> = c
         .sends
         .iter()
         .filter_map(|s| {
-            let o: Vec<u32> = s.slots.iter().flatten().copied().filter(|o| *o > p).collect();
+            let o: Vec<u32> = s
+                .slots
+                .iter()
+                .flatten()
+                .copied()
+                .filter(|o| *o > p)
+                .collect();
             (!o.is_empty()).then(|| json!({ "send": s.id, "outputs": o }))
         })
         .collect();
@@ -446,7 +470,13 @@ fn prune_channels(c: &mut Config, p: u32, r: u32, now_ms: u64) -> Result<(), Api
     let ids: Vec<String> = c.sends.iter().map(|s| s.id.clone()).collect();
     for id in ids {
         let i = sends::find(c, &id).expect("exists");
-        let over: Vec<u32> = c.sends[i].slots.iter().flatten().copied().filter(|o| *o > p).collect();
+        let over: Vec<u32> = c.sends[i]
+            .slots
+            .iter()
+            .flatten()
+            .copied()
+            .filter(|o| *o > p)
+            .collect();
         if over.is_empty() {
             continue;
         }
@@ -465,10 +495,15 @@ fn prune_channels(c: &mut Config, p: u32, r: u32, now_ms: u64) -> Result<(), Api
     Ok(())
 }
 
-fn merge_names(dst: &mut BTreeMap<String, String>, src: BTreeMap<String, String>, count: u32, what: &str) -> Result<(), ApiError> {
+fn merge_names(
+    dst: &mut BTreeMap<String, String>,
+    src: BTreeMap<String, String>,
+    count: u32,
+    what: &str,
+) -> Result<(), ApiError> {
     for (k, v) in src {
-        let n = parse_channel_key(&k)
-            .ok_or_else(|| bad(format!("{k:?} is not a channel number.")))?;
+        let n =
+            parse_channel_key(&k).ok_or_else(|| bad(format!("{k:?} is not a channel number.")))?;
         if n < 1 || n > count {
             return Err(bad(format!(
                 "{} {n} does not exist. This Mac has {count} {what}s.",
@@ -494,7 +529,11 @@ fn capitalize(s: &str) -> String {
 }
 
 /// A remembered source made from a pasted SDP (`POST /api/v1/sources`).
-fn source_from_sdp(cfg: &Config, text: &str, label: Option<String>) -> Result<RememberedSource, ApiError> {
+fn source_from_sdp(
+    cfg: &Config,
+    text: &str,
+    label: Option<String>,
+) -> Result<RememberedSource, ApiError> {
     let sdp = config::parse_rx_sdp(text).map_err(bad)?;
     let now = config::unix_ms();
     let r = match &sdp.ea {
@@ -533,10 +572,9 @@ fn source_from_sdp(cfg: &Config, text: &str, label: Option<String>) -> Result<Re
             let sess = format!("{u} {s}");
             let mut key = base.clone();
             let mut n = 2;
-            while cfg
-                .source(&key)
-                .is_some_and(|r| r.session.as_deref() != Some(&sess) || r.origin_ip != ip.to_string())
-            {
+            while cfg.source(&key).is_some_and(|r| {
+                r.session.as_deref() != Some(&sess) || r.origin_ip != ip.to_string()
+            }) {
                 key = format!("{base}-{n}");
                 n += 1;
             }
@@ -567,7 +605,12 @@ fn source_from_sdp(cfg: &Config, text: &str, label: Option<String>) -> Result<Re
     Ok(r)
 }
 
-fn api_v1(engine: &Engine, req: &ApiRequest, m: &str, rest: &[&str]) -> Result<ApiResponse, ApiError> {
+fn api_v1(
+    engine: &Engine,
+    req: &ApiRequest,
+    m: &str,
+    rest: &[&str],
+) -> Result<ApiResponse, ApiError> {
     if matches!(rest.first(), Some(&"tx") | Some(&"rx")) {
         return Err(ApiError::new(
             410,
@@ -576,25 +619,43 @@ fn api_v1(engine: &Engine, req: &ApiRequest, m: &str, rest: &[&str]) -> Result<A
     }
     let body = &req.body;
     match (m, rest) {
-        ("GET", ["status"]) => Ok(ApiResponse::ok(&views::status_json(engine, &engine.snapshot()))),
+        ("GET", ["status"]) => Ok(ApiResponse::ok(&views::status_json(
+            engine,
+            &engine.snapshot(),
+        ))),
         ("GET", ["meters"]) => Ok(ApiResponse::ok(&engine.meters_json())),
-        ("GET", ["config"]) => Ok(ApiResponse::ok(&serde_json::to_value(engine.config()).expect("json"))),
+        ("GET", ["config"]) => Ok(ApiResponse::ok(
+            &serde_json::to_value(engine.config()).expect("json"),
+        )),
         ("PUT", ["config"]) => {
-            let mut v: Value = serde_json::from_slice(body)
-                .map_err(|e| bad(format!("invalid JSON body: {e}")))?;
+            let mut v: Value =
+                serde_json::from_slice(body).map_err(|e| bad(format!("invalid JSON body: {e}")))?;
             let if_revision = v
                 .as_object_mut()
                 .and_then(|o| o.remove("if_revision"))
                 .and_then(|r| r.as_str().map(str::to_owned));
             let cfg = if config::is_v1(&v) {
-                crate::migrate::v1_to_v2(&v, &engine.info.hostname)
+                let mut c = crate::migrate::v1_to_v2(&v, &engine.info.hostname)
                     .map_err(|e| bad(e.to_string()))?
-                    .0
+                    .0;
+                // The migration made up a node id; this Mac keeps its own,
+                // and routes from its own sends follow it.
+                let current = engine.config().node_id;
+                let (from, to) = (format!("ea-{}-", c.node_id), format!("ea-{current}-"));
+                for r in c.routes.iter_mut() {
+                    if let Some(rest) = r.source.strip_prefix(&from) {
+                        r.source = format!("{to}{rest}");
+                    }
+                }
+                c.node_id = current;
+                c
             } else {
                 config::parse_strict(&v).map_err(|e| bad(e.to_string()))?
             };
             let (applied, _) = engine.apply_config(cfg, if_revision)?;
-            Ok(ApiResponse::ok(&serde_json::to_value(applied).expect("json")))
+            Ok(ApiResponse::ok(
+                &serde_json::to_value(applied).expect("json"),
+            ))
         }
         ("GET", ["interfaces"]) => {
             let list = crate::netif::list()
@@ -604,16 +665,24 @@ fn api_v1(engine: &Engine, req: &ApiRequest, m: &str, rest: &[&str]) -> Result<A
                 &engine.info.iface.name,
             )))
         }
-        ("GET", ["discovered"]) => Ok(ApiResponse::ok(&views::discovered_json(engine, &engine.snapshot()))),
-        ("GET", ["device"]) => Ok(ApiResponse::ok(&views::device_json(engine, &engine.snapshot()))),
+        ("GET", ["discovered"]) => Ok(ApiResponse::ok(&views::discovered_json(
+            engine,
+            &engine.snapshot(),
+        ))),
+        ("GET", ["device"]) => Ok(ApiResponse::ok(&views::device_json(
+            engine,
+            &engine.snapshot(),
+        ))),
         ("PUT", ["device", "channels"]) => {
             let b: ChannelsPut = parse_body(body)?;
             for (what, n) in [("outputs", b.outputs), ("inputs", b.inputs)] {
                 if !(config::MIN_CHANNELS..=config::MAX_CHANNELS).contains(&n) {
-                    return Err(bad(format!("The number of {what} must be between 1 and 256.")));
+                    return Err(bad(format!(
+                        "The number of {what} must be between 1 and 256."
+                    )));
                 }
             }
-            engine.mutate(&opts(b.if_revision, true), |c, ctx| {
+            let (_, applied) = engine.mutate(&opts(b.if_revision, true), |c, ctx| {
                 if let Some(conf) = channel_conflicts(c, b.outputs, b.inputs) {
                     if b.prune != Some(true) {
                         return Err(ApiError::new(
@@ -628,7 +697,10 @@ fn api_v1(engine: &Engine, req: &ApiRequest, m: &str, rest: &[&str]) -> Result<A
                 c.channels.inputs = b.inputs;
                 Ok(())
             })?;
-            Ok(ApiResponse::ok(&views::device_json(engine, &engine.snapshot())))
+            // A prune is a route mutation: it reports `before` (SPEC 7.5).
+            let mut v = views::device_json(engine, &engine.snapshot());
+            v["before"] = json!(applied.before);
+            Ok(ApiResponse::ok(&v))
         }
         ("PUT", ["device", "latency"]) => {
             let b: LatencyPut = parse_body(body)?;
@@ -650,7 +722,10 @@ fn api_v1(engine: &Engine, req: &ApiRequest, m: &str, rest: &[&str]) -> Result<A
                 }
                 Ok(())
             })?;
-            Ok(ApiResponse::ok(&views::device_json(engine, &engine.snapshot())))
+            Ok(ApiResponse::ok(&views::device_json(
+                engine,
+                &engine.snapshot(),
+            )))
         }
         ("GET", ["channel-names"]) => {
             let c = engine.config();
@@ -699,7 +774,9 @@ fn api_v1(engine: &Engine, req: &ApiRequest, m: &str, rest: &[&str]) -> Result<A
             if b.slots.is_some()
                 && (b.add_outputs.is_some() || b.remove_outputs.is_some() || b.place.is_some())
             {
-                return Err(bad("slots cannot be combined with add_outputs, remove_outputs or place."));
+                return Err(bad(
+                    "slots cannot be combined with add_outputs, remove_outputs or place.",
+                ));
             }
             engine.mutate(&opts(b.if_revision.clone(), true), |c, ctx| {
                 let old = c.clone();
@@ -777,7 +854,9 @@ fn api_v1(engine: &Engine, req: &ApiRequest, m: &str, rest: &[&str]) -> Result<A
                 let (_, n) = sends::delete(c, id, ctx.now_ms).map_err(ApiError::not_found)?;
                 Ok(n)
             })?;
-            Ok(ApiResponse::ok(&json!({ "removed_routes": n, "before": applied.before })))
+            Ok(ApiResponse::ok(
+                &json!({ "removed_routes": n, "before": applied.before }),
+            ))
         }
         ("GET", ["sources"]) => Ok(ApiResponse::ok(&views::sources_json(&engine.snapshot()))),
         ("POST", ["sources"]) => {
@@ -821,9 +900,16 @@ fn api_v1(engine: &Engine, req: &ApiRequest, m: &str, rest: &[&str]) -> Result<A
                 if c.source(key).is_none() && !sources::remember(c, ctx.catalog, key, ctx.now_ms) {
                     return Err(ApiError::not_found(format!("There is no source {key}.")));
                 }
-                let r = c.sources.iter_mut().find(|s| s.key == *key).expect("remembered");
+                let r = c
+                    .sources
+                    .iter_mut()
+                    .find(|s| s.key == *key)
+                    .expect("remembered");
                 if let Some(l) = &b.label {
-                    r.label = l.as_ref().map(|s| s.trim().to_owned()).filter(|s| !s.is_empty());
+                    r.label = l
+                        .as_ref()
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty());
                 }
                 if let Some(m) = b.manual {
                     r.manual = m;
@@ -845,13 +931,17 @@ fn api_v1(engine: &Engine, req: &ApiRequest, m: &str, rest: &[&str]) -> Result<A
             let b: OnlyRevision = parse_body(body)?;
             let (_, applied) = engine.mutate(&opts(b.if_revision, true), |c, _| {
                 if c.local_send_by_key(key).is_some() {
-                    return Err(bad("This Mac's own sends cannot be forgotten. Delete the send instead."));
+                    return Err(bad(
+                        "This Mac's own sends cannot be forgotten. Delete the send instead.",
+                    ));
                 }
                 let i = c
                     .sources
                     .iter()
                     .position(|s| s.key == *key)
-                    .ok_or_else(|| ApiError::not_found(format!("There is no remembered source {key}.")))?;
+                    .ok_or_else(|| {
+                        ApiError::not_found(format!("There is no remembered source {key}."))
+                    })?;
                 c.sources.remove(i);
                 c.routes.retain(|r| r.source != *key);
                 Ok(())
@@ -869,7 +959,8 @@ fn api_v1(engine: &Engine, req: &ApiRequest, m: &str, rest: &[&str]) -> Result<A
                 }
                 match b.label.as_deref().map(str::trim) {
                     Some(l) if !l.is_empty() => {
-                        config::check_short_text(l, 64, "A device name").map_err(|e| bad(e.to_string()))?;
+                        config::check_short_text(l, 64, "A device name")
+                            .map_err(|e| bad(e.to_string()))?;
                         c.host_labels.insert(hkey.to_string(), l.to_owned());
                     }
                     _ => {
@@ -904,7 +995,8 @@ fn api_v1(engine: &Engine, req: &ApiRequest, m: &str, rest: &[&str]) -> Result<A
                         return Err(bad(format!("Input {} has two routes.", r.input)));
                     }
                 }
-                routing::apply_ops(c, &ops, &rs).map_err(|e| bad(e.replacen("ops[", "routes[", 1)))?;
+                routing::apply_ops(c, &ops, &rs)
+                    .map_err(|e| bad(e.replacen("ops[", "routes[", 1)))?;
                 Ok(())
             })?;
             Ok(ApiResponse::ok(&routes_result(engine, &applied)))
@@ -969,14 +1061,18 @@ fn api_v1(engine: &Engine, req: &ApiRequest, m: &str, rest: &[&str]) -> Result<A
             })?;
             Ok(ApiResponse::no_content())
         }
-        ("GET", ["lock"]) => Ok(ApiResponse::ok(&json!({ "locked": engine.config().routing_locked }))),
+        ("GET", ["lock"]) => Ok(ApiResponse::ok(
+            &json!({ "locked": engine.config().routing_locked }),
+        )),
         ("PUT", ["lock"]) => {
             let b: LockPut = parse_body(body)?;
             engine.mutate(&opts(b.if_revision, false), |c, _| {
                 c.routing_locked = b.locked;
                 Ok(())
             })?;
-            Ok(ApiResponse::ok(&json!({ "locked": engine.config().routing_locked })))
+            Ok(ApiResponse::ok(
+                &json!({ "locked": engine.config().routing_locked }),
+            ))
         }
         ("POST", ["node-id", "regenerate"]) => {
             let b: Regenerate = parse_body(body)?;
@@ -1002,14 +1098,16 @@ fn api_v1(engine: &Engine, req: &ApiRequest, m: &str, rest: &[&str]) -> Result<A
                 c.node_id = id.clone();
                 Ok(id)
             })?;
-            log::warn!("new EtherAudio identity {id}: other Macs see this Mac's sends as new sources");
+            log::warn!(
+                "new EtherAudio identity {id}: other Macs see this Mac's sends as new sources"
+            );
             Ok(ApiResponse::ok(&json!({ "node_id": id })))
         }
         ("GET", ["matrix"]) => Ok(ApiResponse::ok(&views::matrix_json(&engine.snapshot()))),
         (
             _,
-            ["status" | "meters" | "discovered" | "interfaces" | "config" | "device" | "channel-names"
-            | "sends" | "sources" | "routes" | "presets" | "lock" | "matrix"],
+            ["status" | "meters" | "discovered" | "interfaces" | "config" | "device"
+            | "channel-names" | "sends" | "sources" | "routes" | "presets" | "lock" | "matrix"],
         )
         | (_, ["device", "channels" | "latency"])
         | (_, ["sends" | "sources" | "hosts" | "presets", _])
@@ -1182,11 +1280,29 @@ mod tests {
     #[test]
     fn conflicts_and_prune() {
         let mut c = Config::initial("h");
-        c.assign_auto_dests(std::net::Ipv4Addr::new(10, 0, 0, 1)).unwrap();
-        sends::create(&mut c, "Big", &(1..=12).collect::<Vec<_>>(), 8, 5004, true, 1).unwrap();
+        c.assign_auto_dests(std::net::Ipv4Addr::new(10, 0, 0, 1))
+            .unwrap();
+        sends::create(
+            &mut c,
+            "Big",
+            &(1..=12).collect::<Vec<_>>(),
+            8,
+            5004,
+            true,
+            1,
+        )
+        .unwrap();
         let key = c.local_key("send-1");
-        c.routes.push(config::Route { input: 40, source: key.clone(), channel: 1 });
-        c.routes.push(config::Route { input: 2, source: key, channel: 1 });
+        c.routes.push(config::Route {
+            input: 40,
+            source: key.clone(),
+            channel: 1,
+        });
+        c.routes.push(config::Route {
+            input: 2,
+            source: key,
+            channel: 1,
+        });
         c.channel_names.outputs.insert("10".into(), "x".into());
         assert!(channel_conflicts(&c, 64, 64).is_none());
         let conf = channel_conflicts(&c, 4, 32).unwrap();

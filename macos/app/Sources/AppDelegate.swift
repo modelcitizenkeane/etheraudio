@@ -3,39 +3,52 @@
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
 // Application delegate: owns the menu bar status item, its menu, the status
-// poller and the routing window (SPEC section 10).
+// poller and the routing window (docs/SPEC.md section 10).
 //
 // Menu layout:
-//   EtherAudio 0.0.1                (disabled header)
-//   Engine: running · v0.0.1 · …    (disabled status lines, updated live)
-//   Clock: …
-//   Driver: …
-//   Network: …
-//   Streams: …
+//   EtherAudio 0.0.2-alpha.1              (disabled header)
+//   Engine: running · v0.0.2 · …          (disabled status lines, updated live:
+//   Clock: …                               engine, clock, driver, network,
+//   Driver: …                              device size, receive buffer,
+//   Device: 64 outputs, 64 inputs          sending, routes, lock, warnings)
+//   Receive buffer: 5 ms (apps see …)
+//   Routes: 22 receiving, …
 //   ---
-//   Open Routing…                   Cmd-R
+//   Open Routing…                         Cmd-R (#receive)
+//   Send from this Mac…                   (#send)
+//   ---
+//   Lock Routing                          (check mark when locked)
+//   Presets                             > presets, Save Current Routing as Preset…
+//   Device Channels                     > 2 x 2 … 256 x 256, Custom…
+//   Receive Buffer                      > 3, 5, 10, 20, 50 ms, note, Custom…
+//   Restart Core Audio…
+//   ---
 //   Open in Browser
 //   Open Audio MIDI Setup
 //   View Log
 //   ---
-//   Open at Login                   (check mark; LoginItemController)
+//   Open at Login                         (check mark; LoginItemController)
 //   ---
-//   Quit EtherAudio                 Cmd-Q
+//   About EtherAudio
+//   Quit EtherAudio                       Cmd-Q
 //
-// All UI work happens on the main thread. The poller performs its network
-// request off the main thread and calls back on main with a finished result,
-// so updating the menu is just a few string assignments.
+// All UI work happens on the main thread. The poller and the API client
+// perform their network requests off the main thread and call back on main
+// with a finished result, so updating the menu is just a few string
+// assignments.
 
 import AppKit
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
-    /// App version from Info.plist (CFBundleShortVersionString), "0.0.1".
+    /// App version from Info.plist (CFBundleShortVersionString), e.g.
+    /// "0.0.2-alpha.1".
     static var appVersion: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.1"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.2"
     }
 
     private let client = StatusClient()
+    private let api = APIClient()
     private var statusItem: NSStatusItem?
     private let menu = NSMenu(title: "EtherAudio")
     /// Disabled menu items that show the status lines. Reused across updates
@@ -49,6 +62,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var loginItemMenuItem: NSMenuItem?
     /// Last presentation applied, to skip redundant UI updates.
     private var lastPresentation: StatusPresentation?
+    /// Latest poll result; drives the control menus.
+    private var connection: EngineConnection = .connecting
+    /// Tracks how long the audio device has been out of step (SPEC 10).
+    private var syncWatch = DeviceSyncWatch()
+
+    // Control menus (SPEC 10).
+    private var lockItem: NSMenuItem?
+    private var presetsItem: NSMenuItem?
+    private let presetsMenu = NSMenu(title: "Presets")
+    private var channelsItem: NSMenuItem?
+    private let channelsMenu = NSMenu(title: "Device Channels")
+    private var bufferItem: NSMenuItem?
+    private let bufferMenu = NSMenu(title: "Receive Buffer")
+    /// Last preset list fetched (nil until the first answer).
+    private var presetList: [PresetSummary]?
+    private var presetsError: String?
+
+    /// The brand template image (StatusIconTemplate.png and @2x) from the
+    /// app's Resources, if present.
+    private lazy var brandStatusImage: NSImage? = {
+        guard let image = NSImage(named: StatusPresenter.templateImageName) else { return nil }
+        image.isTemplate = true
+        image.size = NSSize(width: 18, height: 18)
+        return image
+    }()
+
+    /// The current status, when the engine answered.
+    private var status: EngineStatus? {
+        if case .online(let s, _) = connection { return s }
+        return nil
+    }
 
     // MARK: - NSApplicationDelegate
 
@@ -60,9 +104,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         buildStatusItem()
 
         client.onUpdate = { [weak self] connection in
-            self?.apply(StatusPresenter.present(connection))
+            self?.handle(connection)
         }
-        apply(StatusPresenter.present(.connecting))
+        handle(.connecting)
         client.start()
     }
 
@@ -102,6 +146,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(statusSeparator)
 
         menu.addItem(actionItem("Open Routing…", #selector(openRouting(_:)), key: "r"))
+        menu.addItem(actionItem("Send from this Mac…", #selector(openSend(_:))))
+        menu.addItem(NSMenuItem.separator())
+
+        let lock = actionItem("Lock Routing", #selector(toggleLock(_:)))
+        menu.addItem(lock)
+        lockItem = lock
+
+        presetsMenu.autoenablesItems = false
+        presetsMenu.delegate = self
+        let presets = NSMenuItem(title: "Presets", action: nil, keyEquivalent: "")
+        presets.submenu = presetsMenu
+        menu.addItem(presets)
+        presetsItem = presets
+        rebuildPresetsMenu()
+
+        channelsMenu.autoenablesItems = false
+        for (index, preset) in MenuModel.channelPresets.enumerated() {
+            let item = actionItem(preset.title, #selector(channelPresetChosen(_:)))
+            item.tag = index
+            channelsMenu.addItem(item)
+        }
+        channelsMenu.addItem(NSMenuItem.separator())
+        channelsMenu.addItem(actionItem("Custom…", #selector(openSettings(_:))))
+        let channels = NSMenuItem(title: "Device Channels", action: nil, keyEquivalent: "")
+        channels.submenu = channelsMenu
+        menu.addItem(channels)
+        channelsItem = channels
+
+        bufferMenu.autoenablesItems = false
+        for (index, ms) in MenuModel.bufferPresets.enumerated() {
+            let item = actionItem(MenuModel.bufferTitle(ms), #selector(bufferPresetChosen(_:)))
+            item.tag = index
+            bufferMenu.addItem(item)
+        }
+        let note = NSMenuItem(title: MenuModel.bufferNote, action: nil, keyEquivalent: "")
+        note.isEnabled = false
+        bufferMenu.addItem(note)
+        bufferMenu.addItem(NSMenuItem.separator())
+        bufferMenu.addItem(actionItem("Custom…", #selector(openSettings(_:))))
+        let buffer = NSMenuItem(title: "Receive Buffer", action: nil, keyEquivalent: "")
+        buffer.submenu = bufferMenu
+        menu.addItem(buffer)
+        bufferItem = buffer
+
+        menu.addItem(actionItem("Restart Core Audio…", #selector(restartCoreAudio(_:))))
+        menu.addItem(NSMenuItem.separator())
+
         menu.addItem(actionItem("Open in Browser", #selector(openInBrowser(_:))))
         menu.addItem(actionItem("Open Audio MIDI Setup", #selector(openAudioMIDISetup(_:))))
         menu.addItem(actionItem("View Log", #selector(viewLog(_:))))
@@ -111,6 +202,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         menu.addItem(loginItem)
         loginItemMenuItem = loginItem
         menu.addItem(NSMenuItem.separator())
+        menu.addItem(actionItem("About EtherAudio", #selector(showAbout(_:))))
         menu.addItem(actionItem("Quit EtherAudio", #selector(quit(_:)), key: "q"))
     }
 
@@ -121,6 +213,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return item
     }
 
+    /// Main thread: a new poll result.
+    private func handle(_ newConnection: EngineConnection) {
+        connection = newConnection
+        let notInSync = syncWatch.update(newConnection, now: Date())
+        apply(StatusPresenter.present(newConnection, deviceNotInSync: notInSync))
+        updateControls()
+    }
+
     /// Applies a presentation to the status item and menu. Main thread only;
     /// cheap (no IO).
     private func apply(_ presentation: StatusPresentation) {
@@ -128,11 +228,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         lastPresentation = presentation
 
         if let button = statusItem?.button {
-            if let image = NSImage(systemSymbolName: presentation.symbolName,
-                                   accessibilityDescription: presentation.tooltip) {
+            var image: NSImage?
+            if presentation.symbolName == StatusPresenter.okSymbol, let brand = brandStatusImage {
+                image = brand
+            } else if let symbol = NSImage(systemSymbolName: presentation.symbolName,
+                                           accessibilityDescription: presentation.tooltip) {
                 // Template rendering: the menu bar tints it for light/dark
                 // mode and the highlighted state.
-                image.isTemplate = true
+                symbol.isTemplate = true
+                image = symbol
+            }
+            if let image = image {
                 button.image = image
                 button.title = ""
             } else {
@@ -166,9 +272,37 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    /// Check marks, titles and enabled state of the control menus.
+    private func updateControls() {
+        let s = status
+        let online = s != nil
+
+        lockItem?.isEnabled = online
+        lockItem?.state = (s?.routingLocked ?? false) ? .on : .off
+
+        presetsItem?.isEnabled = online
+
+        let counts = s.map { $0.configuredCounts }
+        channelsItem?.isEnabled = online
+        channelsItem?.title = MenuModel.channelsMenuTitle(counts)
+        let checkedChannels = MenuModel.checkedChannelPreset(counts)
+        for item in channelsMenu.items where item.action == #selector(channelPresetChosen(_:)) {
+            item.state = item.tag == checkedChannels ? .on : .off
+        }
+
+        let ms = s?.rxLatencyMs
+        bufferItem?.isEnabled = online && ms != nil
+        bufferItem?.title = MenuModel.bufferMenuTitle(ms)
+        let checkedBuffer = MenuModel.checkedBufferPreset(ms)
+        for item in bufferMenu.items where item.action == #selector(bufferPresetChosen(_:)) {
+            item.state = item.tag == checkedBuffer ? .on : .off
+        }
+    }
+
     // MARK: - NSMenuDelegate
 
     func menuWillOpen(_ menu: NSMenu) {
+        guard menu === self.menu else { return }
         // Fresh data while the user looks at the menu; the result arrives
         // asynchronously and updates the open menu.
         client.refreshNow()
@@ -178,13 +312,72 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
-    // MARK: - Actions
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        guard menu === presetsMenu else { return }
+        // Show what we have, then refresh from the engine (the answer
+        // updates the open submenu).
+        rebuildPresetsMenu()
+        fetchPresets()
+    }
+
+    // MARK: - Presets submenu
+
+    private func fetchPresets() {
+        api.send(.get, ["presets"]) { [weak self] response in
+            guard let self = self else { return }
+            if response.isSuccess, let list = response.decode(PresetList.self) {
+                self.presetList = list.presets
+                self.presetsError = nil
+            } else {
+                self.presetsError = response.errorMessage ?? "Could not read the presets."
+            }
+            self.rebuildPresetsMenu()
+        }
+    }
+
+    private func rebuildPresetsMenu() {
+        presetsMenu.removeAllItems()
+        if let list = presetList {
+            if list.isEmpty {
+                let none = NSMenuItem(title: "No presets saved", action: nil, keyEquivalent: "")
+                none.isEnabled = false
+                presetsMenu.addItem(none)
+            }
+            for preset in list {
+                let item = actionItem(preset.name, #selector(presetChosen(_:)))
+                item.representedObject = preset.name
+                item.toolTip = StatusPresenter.plural(preset.routes, "route")
+                presetsMenu.addItem(item)
+            }
+        } else {
+            let title = presetsError == nil ? "Loading presets…" : "Presets are not available"
+            let loading = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            loading.isEnabled = false
+            presetsMenu.addItem(loading)
+        }
+        presetsMenu.addItem(NSMenuItem.separator())
+        presetsMenu.addItem(actionItem("Save Current Routing as Preset…", #selector(savePreset(_:))))
+    }
+
+    // MARK: - Actions: routing window and system
 
     @objc func openRouting(_ sender: Any?) {
+        showRouting(.receive)
+    }
+
+    @objc func openSend(_ sender: Any?) {
+        showRouting(.send)
+    }
+
+    @objc func openSettings(_ sender: Any?) {
+        showRouting(.settings)
+    }
+
+    private func showRouting(_ tab: MenuModel.Tab) {
         if routingWindow == nil {
             routingWindow = RoutingWindowController(homeURL: client.baseURL)
         }
-        routingWindow?.present()
+        routingWindow?.present(tab: tab)
     }
 
     @objc func openInBrowser(_ sender: Any?) {
@@ -199,6 +392,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         SystemActions.openLogFile()
     }
 
+    @objc func restartCoreAudio(_ sender: Any?) {
+        guard Alerts.confirm(MenuModel.restartCoreAudioQuestion,
+                             MenuModel.restartCoreAudioExplanation,
+                             button: "Restart Core Audio") else { return }
+        SystemActions.restartCoreAudio()
+        client.refreshNow()
+    }
+
     @objc func toggleOpenAtLogin(_ sender: Any?) {
         LoginItemController.toggle()
         if let item = loginItemMenuItem {
@@ -206,8 +407,131 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
     }
 
+    @objc func showAbout(_ sender: Any?) {
+        SystemActions.showAbout(version: Self.appVersion)
+    }
+
     @objc func quit(_ sender: Any?) {
         NSApp.terminate(nil)
+    }
+
+    // MARK: - Actions: lock
+
+    @objc func toggleLock(_ sender: Any?) {
+        guard let s = status else { return }
+        let body = LockBody(locked: !s.routingLocked)
+        api.send(.put, ["lock"], body: body) { [weak self] response in
+            if !response.isSuccess {
+                Alerts.error("Could not change the routing lock", response.errorMessage)
+            }
+            self?.client.refreshNow()
+        }
+    }
+
+    // MARK: - Actions: device channels
+
+    @objc func channelPresetChosen(_ sender: NSMenuItem) {
+        guard MenuModel.channelPresets.indices.contains(sender.tag) else { return }
+        let preset = MenuModel.channelPresets[sender.tag]
+        if let current = status?.configuredCounts,
+           current.outputs == preset.outputs, current.inputs == preset.inputs {
+            return
+        }
+        let (message, info) = MenuModel.channelChangeQuestion(outputs: preset.outputs, inputs: preset.inputs)
+        guard Alerts.confirm(message, info, button: "Change") else { return }
+        changeChannels(outputs: preset.outputs, inputs: preset.inputs, prune: false)
+    }
+
+    private func changeChannels(outputs: Int, inputs: Int, prune: Bool) {
+        let body = ChannelsBody(outputs: outputs, inputs: inputs, prune: prune ? true : nil)
+        api.send(.put, ["device", "channels"], body: body) { [weak self] response in
+            guard let self = self else { return }
+            if response.isSuccess {
+                self.client.refreshNow()
+                return
+            }
+            if response.status == 409, !prune,
+               let conflict = response.decode(ChannelConflictResponse.self),
+               let conflicts = conflict.conflicts {
+                let title = conflict.error.isEmpty
+                    ? "Some routes and sends use channels that would no longer exist." : conflict.error
+                if Alerts.confirm(title, MenuModel.conflictText(conflicts),
+                                  button: "Remove Them and Change") {
+                    self.changeChannels(outputs: outputs, inputs: inputs, prune: true)
+                }
+                return
+            }
+            Alerts.error("Could not change the device channels", response.errorMessage)
+        }
+    }
+
+    // MARK: - Actions: receive buffer
+
+    @objc func bufferPresetChosen(_ sender: NSMenuItem) {
+        guard MenuModel.bufferPresets.indices.contains(sender.tag) else { return }
+        let ms = MenuModel.bufferPresets[sender.tag]
+        // No confirmation: the dropout is short (SPEC 10).
+        api.send(.put, ["device", "latency"], body: LatencyBody(rxLatencyMs: ms, playoutLatencyMs: nil)) {
+            [weak self] response in
+            if !response.isSuccess {
+                Alerts.error("Could not change the receive buffer", response.errorMessage)
+            }
+            self?.client.refreshNow()
+        }
+    }
+
+    // MARK: - Actions: presets
+
+    @objc func presetChosen(_ sender: NSMenuItem) {
+        guard let name = sender.representedObject as? String else { return }
+        let path = ["presets", name, "apply"]
+        api.send(.post, path, body: PresetApplyBody(dryRun: true)) { [weak self] preview in
+            guard let self = self else { return }
+            guard preview.isSuccess else {
+                Alerts.error("Could not load preset \(name)", preview.errorMessage)
+                return
+            }
+            let result = preview.decode(PresetApplyResult.self)
+                ?? PresetApplyResult(added: 0, removed: 0, replaced: 0, unchanged: 0, missing: [])
+            let question = MenuModel.presetLoadQuestion(name: name, result: result)
+            guard Alerts.confirm(question, "", button: "Load") else { return }
+            self.api.send(.post, path, body: PresetApplyBody(dryRun: nil)) { [weak self] response in
+                if !response.isSuccess {
+                    Alerts.error("Could not load preset \(name)", response.errorMessage)
+                }
+                self?.client.refreshNow()
+            }
+        }
+    }
+
+    @objc func savePreset(_ sender: Any?) {
+        guard let raw = Alerts.askText("Save Current Routing as Preset",
+                                       "Name of the preset, for example Sunday.",
+                                       button: "Save") else { return }
+        guard let name = MenuModel.cleanPresetName(raw) else {
+            Alerts.error("Could not save the preset", "Give the preset a name without a slash (/).")
+            return
+        }
+        savePreset(name: name, replace: false)
+    }
+
+    private func savePreset(name: String, replace: Bool) {
+        let body = PresetSaveBody(name: name, replace: replace ? true : nil)
+        api.send(.post, ["presets"], body: body) { [weak self] response in
+            guard let self = self else { return }
+            if response.isSuccess {
+                self.presetList = nil
+                self.fetchPresets()
+                return
+            }
+            if response.status == 409, !replace {
+                if Alerts.confirm(MenuModel.presetReplaceQuestion(name: name), "", button: "Replace") {
+                    self.savePreset(name: name, replace: true)
+                }
+                return
+            }
+            Alerts.error("Could not save the preset", response.errorMessage)
+        }
     }
 
     // MARK: - Main menu
@@ -221,6 +545,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         let appMenuItem = NSMenuItem()
         let appMenu = NSMenu(title: "EtherAudio")
+        let about = appMenu.addItem(withTitle: "About EtherAudio",
+                                    action: #selector(showAbout(_:)), keyEquivalent: "")
+        about.target = self
+        appMenu.addItem(NSMenuItem.separator())
         appMenu.addItem(withTitle: "Quit EtherAudio",
                         action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appMenuItem.submenu = appMenu

@@ -84,7 +84,8 @@ impl std::fmt::Display for ApiError {
 }
 
 /// The 423 message (SPEC 7.5).
-pub const LOCKED_MESSAGE: &str = "Routing is locked. Unlock it in Settings or from the EtherAudio menu.";
+pub const LOCKED_MESSAGE: &str =
+    "Routing is locked. Unlock it in Settings or from the EtherAudio menu.";
 /// The `if_revision` 409 message (SPEC 7.5).
 pub const REVISION_MESSAGE: &str = "Routing was changed somewhere else (another window, the menu \
      bar or the command line). The screen has been refreshed; please check and try again.";
@@ -219,6 +220,8 @@ struct Control {
     data_dirty: bool,
     last_data_save_ns: u64,
     last_prune_ns: u64,
+    /// Prune at the next refresh (set by every applied change, SPEC 7.4).
+    prune_now: bool,
 }
 
 /// Static facts fixed at engine start.
@@ -393,6 +396,7 @@ impl Engine {
                 data_dirty: false,
                 last_data_save_ns: 0,
                 last_prune_ns: 0,
+                prune_now: false,
             }),
         }
     }
@@ -441,7 +445,10 @@ impl Engine {
 
     /// Records why the engine is about to exit for a restart.
     pub fn set_restart_reason(&self, reason: String) {
-        *self.restart_reason.lock().unwrap_or_else(|e| e.into_inner()) = Some(reason);
+        *self
+            .restart_reason
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(reason);
     }
 
     /// The recorded restart reason, if any.
@@ -482,7 +489,7 @@ impl Engine {
     }
 
     /// The current `config_revision`.
-    #[cfg(test)]
+    #[cfg(all(test, target_os = "linux"))]
     pub fn config_revision(&self) -> String {
         self.revision_string(&self.lock())
     }
@@ -555,7 +562,11 @@ impl Engine {
 
     /// Validates, applies and saves a complete new configuration (PUT
     /// /api/v1/config); `node_id` may not change.
-    pub fn apply_config(&self, new: Config, if_revision: Option<String>) -> Result<(Config, Applied), ApiError> {
+    pub fn apply_config(
+        &self,
+        new: Config,
+        if_revision: Option<String>,
+    ) -> Result<(Config, Applied), ApiError> {
         let opts = MutOpts {
             if_revision,
             lockable: true,
@@ -583,7 +594,12 @@ impl Engine {
     /// and a socket error for a send part it added or changed fails the
     /// request. Otherwise (start-up, retries) socket errors are only
     /// recorded.
-    fn apply_locked(&self, ctl: &mut Control, mut new: Config, from_api: bool) -> Result<(), ApiError> {
+    fn apply_locked(
+        &self,
+        ctl: &mut Control,
+        mut new: Config,
+        from_api: bool,
+    ) -> Result<(), ApiError> {
         let ip = self.info.ip;
         let mut filled = false;
         if self.info.persist_auto_dests(&new) {
@@ -661,7 +677,9 @@ impl Engine {
         }
         for (id, msg) in &errors {
             if ctl.stream_errors.get(id) != Some(msg) {
-                log::error!("{msg}; the stream stays off until this is fixed (retried every few seconds)");
+                log::error!(
+                    "{msg}; the stream stays off until this is fixed (retried every few seconds)"
+                );
             }
         }
         let old = std::mem::replace(&mut ctl.config, new);
@@ -693,6 +711,7 @@ impl Engine {
         self.discovery.set_own_node_id(&cfg.node_id);
         let rl = cfg.rec_latency_frames();
         let pl = cfg.play_latency_frames();
+        ctl.prune_now = true;
         self.refresh_locked(ctl);
         // After the table with the new latency is published (SPEC 3).
         let h = self.shm.header();
@@ -825,7 +844,8 @@ impl Engine {
             log::info!("{l}");
         }
         let mut pruned = Vec::new();
-        if now.saturating_sub(ctl.last_prune_ns) >= PRUNE_NS {
+        if ctl.prune_now || now.saturating_sub(ctl.last_prune_ns) >= PRUNE_NS {
+            ctl.prune_now = false;
             ctl.last_prune_ns = now;
             pruned = sources::prune(&mut cfg, &ctl.was_present, now_ms);
             for r in &pruned {
@@ -836,11 +856,12 @@ impl Engine {
             if res.revision || !pruned.is_empty() || deletions {
                 ctl.revision += 1;
             }
+            let pruned_any = !pruned.is_empty();
             for r in pruned {
                 ctl.tombstones.push((r, now));
             }
             ctl.config = cfg;
-            if res.revision {
+            if res.revision || pruned_any {
                 self.save_now(ctl);
             } else {
                 ctl.data_dirty = true;
@@ -862,10 +883,8 @@ impl Engine {
                         rt
                     }
                     Err(e) => {
-                        let msg = format!(
-                            "Cannot receive {}:{}: {e}",
-                            sub.sdp.dest_ip, sub.sdp.port
-                        );
+                        let msg =
+                            format!("Cannot receive {}:{}: {e}", sub.sdp.dest_ip, sub.sdp.port);
                         if ctl.rx_errors.get(&sub.id) != Some(&msg) {
                             log::error!("{}: {msg} (retried every few seconds)", sub.id);
                         }
@@ -905,8 +924,12 @@ impl Engine {
         let mut tx = Vec::new();
         for send in ctl.config.sends.iter().filter(|s| s.enabled) {
             for (k, st) in send.streams.iter().enumerate() {
-                let Some(rt) = ctl.tx.get(&st.id) else { continue };
-                let Some(dest) = dests.get(&st.id) else { continue };
+                let Some(rt) = ctl.tx.get(&st.id) else {
+                    continue;
+                };
+                let Some(dest) = dests.get(&st.id) else {
+                    continue;
+                };
                 tx.push(TxEntry {
                     rt: Arc::clone(rt),
                     dest: tx_dest(*dest, st.port),
@@ -918,7 +941,9 @@ impl Engine {
         let mut rx = Vec::new();
         let mut active = HashSet::new();
         for sub in &ctl.plan.subs {
-            let Some(rt) = ctl.rx.get(&sub.id) else { continue };
+            let Some(rt) = ctl.rx.get(&sub.id) else {
+                continue;
+            };
             if rx.len() >= config::MAX_RX_STREAMS {
                 break;
             }
@@ -1128,7 +1153,6 @@ impl Engine {
             "rec": Meters::load(&self.meters.rec),
         })
     }
-
 }
 
 /// True if send part `id` is new in `new` or differs from `old` (or its
@@ -1248,14 +1272,27 @@ pub(crate) mod tests {
         let mut a = AnnouncedGm::default();
         assert_eq!(a.update(&status(PtpRole::Listening, true, 1), own, 0), None);
         let gm = ClockIdentity([9; 8]);
-        assert_eq!(a.update(&status(PtpRole::Follower, true, 9), own, 2), Some(gm));
         assert_eq!(
-            a.update(&status(PtpRole::Listening, true, 1), own, SAP_GM_GRACE_NS * 9),
+            a.update(&status(PtpRole::Follower, true, 9), own, 2),
             Some(gm)
         );
-        assert_eq!(a.update(&status(PtpRole::Leader, true, 1), own, 3), Some(own));
+        assert_eq!(
+            a.update(
+                &status(PtpRole::Listening, true, 1),
+                own,
+                SAP_GM_GRACE_NS * 9
+            ),
+            Some(gm)
+        );
+        assert_eq!(
+            a.update(&status(PtpRole::Leader, true, 1), own, 3),
+            Some(own)
+        );
         let mut b = AnnouncedGm::default();
-        assert_eq!(b.update(&status(PtpRole::Listening, false, 1), own, 0), Some(own));
+        assert_eq!(
+            b.update(&status(PtpRole::Listening, false, 1), own, 0),
+            Some(own)
+        );
         let mut c = AnnouncedGm::default();
         assert_eq!(
             c.update(&status(PtpRole::Listening, true, 1), own, SAP_GM_GRACE_NS),
@@ -1354,14 +1391,22 @@ pub(crate) mod tests {
         })
         .unwrap();
         let saved = config::load_or_create(&path, "h").unwrap().0;
-        assert!(saved.sends.iter().flat_map(|s| &s.streams).all(|s| s.dest.is_empty()));
+        assert!(saved
+            .sends
+            .iter()
+            .flat_map(|s| &s.streams)
+            .all(|s| s.dest.is_empty()));
         e.mutate(&o, |c, _| {
             c.interface = "lo".into();
             Ok(())
         })
         .unwrap();
         let saved = config::load_or_create(&path, "h").unwrap().0;
-        let d: Vec<_> = saved.sends.iter().map(|s| s.streams[0].dest.clone()).collect();
+        let d: Vec<_> = saved
+            .sends
+            .iter()
+            .map(|s| s.streams[0].dest.clone())
+            .collect();
         assert_eq!(d, ["239.69.1.1", "239.69.1.2"]);
         e.mutate(&o, |c, _| {
             sends::delete(c, "send-1", 5).map_err(ApiError::bad_request)?;
@@ -1418,6 +1463,57 @@ pub(crate) mod tests {
             .take_restart_reason()
             .unwrap()
             .contains("restarts with 64 outputs and 32 inputs"));
+        e.shm.unlink();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// SPEC 7.6: a route change on a subscribed stream reuses the same
+    /// runtime (no new socket, counters keep counting); released inputs
+    /// are listed in the new table.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn route_changes_reuse_the_runtime() {
+        let (e, dir) = lo_engine("reuse", false, 16, 16);
+        let mut c = Config::initial("h");
+        c.channels = Channels {
+            outputs: 16,
+            inputs: 16,
+        };
+        e.apply_initial(c).unwrap();
+        let key = e.config().local_key("send-1");
+        let set = |input: u32, ch: u32| {
+            let key = key.clone();
+            e.mutate(&MutOpts::default(), move |c, ctx| {
+                routing::apply_ops(
+                    c,
+                    &[routing::Op::Set {
+                        input,
+                        source: key,
+                        channel: ch,
+                    }],
+                    &ctx.resolver(),
+                )
+                .map_err(ApiError::bad_request)?;
+                Ok(())
+            })
+            .unwrap()
+        };
+        set(1, 1);
+        let id = format!("{key}#1");
+        let rt1 = Arc::clone(&e.lock().rx[&id]);
+        let (_, a) = set(2, 3);
+        assert_eq!(a.before.len(), 1);
+        let rt2 = Arc::clone(&e.lock().rx[&id]);
+        assert!(Arc::ptr_eq(&rt1, &rt2), "same runtime");
+        // Moving input 1 to another channel releases it.
+        set(1, 2);
+        {
+            let ctl = e.lock();
+            assert_eq!(ctl.feeds[&1], (id.clone(), 2));
+        }
+        let mut reader = e.table.reader(READER_RX).unwrap();
+        assert_eq!(&*reader.read().released_inputs, &[0u16]);
+        drop(reader);
         e.shm.unlink();
         let _ = std::fs::remove_dir_all(dir);
     }

@@ -34,7 +34,6 @@ pub const LOOPBACK: &str = if cfg!(target_os = "linux") {
 };
 
 /// A free TCP port on loopback.
-
 pub fn free_tcp_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -494,14 +493,23 @@ pub fn send_json(id: &str, name: &str, slots: &[u32], dests: &[(&str, u16)]) -> 
 
 /// Writes the driver's report into the header like the real driver's
 /// connector tick (SPEC 3, 9.3): values first, then `driver_flags`.
-pub fn driver_report(shm: &PosixShm, play: u32, rec: u32, rec_lat: u32, play_lat: u32, pending: bool) {
+pub fn driver_report(
+    shm: &PosixShm,
+    play: u32,
+    rec: u32,
+    rec_lat: u32,
+    play_lat: u32,
+    pending: bool,
+) {
     let h = shm.header();
     h.driver_heartbeat_ns
         .store(hostclock::host_ns(), Ordering::Release);
     h.driver_channels_play.store(play, Ordering::Release);
     h.driver_channels_rec.store(rec, Ordering::Release);
-    h.driver_rec_latency_frames.store(rec_lat, Ordering::Release);
-    h.driver_play_latency_frames.store(play_lat, Ordering::Release);
+    h.driver_rec_latency_frames
+        .store(rec_lat, Ordering::Release);
+    h.driver_play_latency_frames
+        .store(play_lat, Ordering::Release);
     h.driver_flags
         .store(2 | u32::from(pending), Ordering::Release);
 }
