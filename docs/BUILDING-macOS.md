@@ -100,7 +100,7 @@ because it receives the shared memory through the launchd Mach service
 install is:
 
 ```sh
-macos/packaging/build.sh --no-pkg     # builds engine, driver and app into dist/root
+macos/packaging/build.sh --no-pkg     # builds engine, driver and app into dist/root.noindex
 macos/packaging/install-dev.sh        # sudo: installs files, loads the daemon, restarts coreaudiod
 ```
 

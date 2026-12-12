@@ -4,7 +4,7 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
 # Developer install without a .pkg (docs/SPEC.md section 11). Copies the
-# staged, signed build products from dist/root into place and runs the same
+# staged, signed build products from dist/root.noindex into place and runs the same
 # preinstall/postinstall steps as the installer package: stop the old
 # engine, install files, (re)load the launchd daemon, restart coreaudiod,
 # relaunch the menu bar app. Files are copied without extended attributes,
@@ -15,7 +15,7 @@
 #
 # Usage: macos/packaging/install-dev.sh [options]
 #   --build        run build.sh --no-pkg first (as the invoking user)
-#   --dist DIR     dist directory holding root/ (default: <repo>/dist)
+#   --dist DIR     dist directory holding root.noindex/ (default: <repo>/dist)
 #   -h, --help     show this help
 #
 # Asks for your password via sudo when not run as root.
@@ -71,7 +71,7 @@ fi
 
 [ -d "$DIST_DIR" ] || die "dist directory $DIST_DIR does not exist; run macos/packaging/build.sh --no-pkg first"
 DIST_DIR="$(cd "$DIST_DIR" && pwd)"
-ROOT_DIR="$DIST_DIR/root"
+ROOT_DIR="$DIST_DIR/root.noindex"
 
 for rel in "$REL_DRIVER" "$REL_APP" "$REL_ENGINE" "$REL_PLIST"; do
     [ -e "$ROOT_DIR/$rel" ] || die "$ROOT_DIR/$rel is missing; run macos/packaging/build.sh --no-pkg first"

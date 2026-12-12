@@ -41,7 +41,7 @@ macos/packaging/build.sh
 
 Steps: `cargo build --release` for both Apple targets + `lipo`; CMake
 configure/build of `macos/driver` into `macos/driver/build` (universal,
-deployment target 15.0); `macos/app/build-app.sh`; staging into `dist/root`;
+deployment target 15.0); `macos/app/build-app.sh`; staging into `dist/root.noindex`;
 `codesign`; `pkgbuild` (scripts, every bundle non-relocatable) and
 `productbuild`. Output: `dist/EtherAudio-0.0.1.pkg`.
 
@@ -121,7 +121,7 @@ of this.
 ## Developer install (no pkg)
 
 ```sh
-macos/packaging/build.sh --no-pkg      # build, stage and sign dist/root
+macos/packaging/build.sh --no-pkg      # build, stage and sign dist/root.noindex
 macos/packaging/install-dev.sh         # asks for sudo
 # or both at once:
 macos/packaging/install-dev.sh --build

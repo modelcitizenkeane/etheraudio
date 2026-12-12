@@ -32,7 +32,7 @@ MIN_MACOS="15.0"
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$APP_DIR/../.." && pwd)"
 
-OUTPUT_DIR="$APP_DIR/build"
+OUTPUT_DIR="$APP_DIR/build.noindex"
 ARCH_MODE="universal"
 CONFIGURATION="release"
 SIGN_ID="-"

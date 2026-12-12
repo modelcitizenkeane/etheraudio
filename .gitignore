@@ -2,6 +2,7 @@
 /build
 /macos/driver/build
 /macos/app/build
+/macos/app/build.noindex
 /dist
 *.pkg
 .DS_Store

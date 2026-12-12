@@ -9,16 +9,16 @@
 #   1. engine   cargo build --release (aarch64 + x86_64 apple-darwin), lipo
 #   2. driver   cmake configure/build of macos/driver into macos/driver/build
 #   3. app      macos/app/build-app.sh (swiftc, arm64 + x86_64, lipo)
-#   4. stage    dist/root/{Applications,Library/...} = the installed layout
+#   4. stage    dist/root.noindex/{Applications,Library/...} = the installed layout
 #   5. sign     SIGN_ID (Developer ID Application) or ad-hoc "-"
 #   6. package  pkgbuild (scripts, non-relocatable bundles) + productbuild
 #   7. notarize optional: xcrun notarytool submit --wait, xcrun stapler staple
 #
 # Usage: macos/packaging/build.sh [options]
-#   --no-pkg        stop after staging and signing dist/root (for install-dev.sh)
-#   --skip-engine   reuse dist/build/etheraudiod from a previous run
+#   --no-pkg        stop after staging and signing dist/root.noindex (for install-dev.sh)
+#   --skip-engine   reuse dist/build.noindex/etheraudiod from a previous run
 #   --skip-driver   reuse the driver bundle already in macos/driver/build
-#   --skip-app      reuse dist/build/EtherAudio.app from a previous run
+#   --skip-app      reuse dist/build.noindex/EtherAudio.app from a previous run
 #   -h, --help      show this help
 #
 # Environment:
@@ -43,8 +43,12 @@ RUST_TARGETS="aarch64-apple-darwin x86_64-apple-darwin"
 PACKAGING_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$PACKAGING_DIR/../.." && pwd)"
 DIST_DIR="${DIST_DIR:-$REPO_ROOT/dist}"
-BUILD_DIR="$DIST_DIR/build"
-ROOT_DIR="$DIST_DIR/root"
+# Intermediate products live in *.noindex folders: Spotlight skips them, so
+# the build and staging copies of EtherAudio.app do not show up in Launchpad
+# or Spotlight next to the installed /Applications/EtherAudio.app.
+BUILD_DIR="$DIST_DIR/build.noindex"
+ROOT_DIR="$DIST_DIR/root.noindex"
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 DRIVER_SRC="$REPO_ROOT/macos/driver"
 DRIVER_BUILD="${DRIVER_BUILD_DIR:-$DRIVER_SRC/build}"
 CARGO_TARGET="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
@@ -212,6 +216,15 @@ echo "    sign id:   $SIGN_ID"
 echo "    installer: ${INSTALLER_SIGN_ID:-(unsigned)}"
 echo "    notarize:  ${NOTARY_PROFILE:-(no)}"
 
+# Builds before 0.0.1-fix used dist/build and dist/root, which Spotlight and
+# Launch Services picked up as extra copies of EtherAudio.app. Forget and
+# remove them.
+for legacy in "$DIST_DIR/build" "$DIST_DIR/root"; do
+    if [ -d "$legacy" ]; then
+        find "$legacy" -name '*.app' -type d -prune -exec "$LSREGISTER" -u {} \; 2>/dev/null || true
+        rm -rf "$legacy"
+    fi
+done
 mkdir -p "$BUILD_DIR"
 
 # --- 1. Engine -----------------------------------------------------------------
@@ -312,6 +325,12 @@ step "Signing (identity: $SIGN_ID)"
 sign "$ROOT_DIR/$REL_ENGINE" --identifier "$LABEL"
 sign "$ROOT_DIR/$REL_DRIVER"
 sign "$ROOT_DIR/$REL_APP"
+
+# Keep Launch Services from treating the build and staging copies as apps
+# (the installed copy in /Applications is the only one users should see).
+for copy in "$APP_OUT" "$ROOT_DIR/$REL_APP"; do
+    [ -x "$LSREGISTER" ] && "$LSREGISTER" -u "$copy" 2>/dev/null || true
+done
 
 if [ "$MAKE_PKG" -eq 0 ]; then
     step "Done (no pkg). Staged and signed tree: $ROOT_DIR"

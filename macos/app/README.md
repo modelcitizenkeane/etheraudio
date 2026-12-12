@@ -76,7 +76,7 @@ macos/app/build-app.sh --output /tmp/x  # put EtherAudio.app elsewhere
 macos/app/build-app.sh --no-sign        # used by macos/packaging/build.sh
 ```
 
-The result is `macos/app/build/EtherAudio.app`. Each slice is compiled with
+The result is `macos/app/build.noindex/EtherAudio.app`. Each slice is compiled with
 `swiftc -parse-as-library -target <arch>-apple-macos15.0`, then merged with
 `lipo`.
 
@@ -86,7 +86,7 @@ and signs it together with the engine and driver.
 ## Run
 
 ```sh
-open macos/app/build/EtherAudio.app
+open macos/app/build.noindex/EtherAudio.app
 # or, to see stdout/stderr:
 macos/app/build/EtherAudio.app/Contents/MacOS/EtherAudio
 ```
