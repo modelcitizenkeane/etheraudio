@@ -67,17 +67,61 @@ impl PlaySource<'_> {
         self.header
             .is_none_or(|h| h.play_window_intact(&self.window, copied_lo))
     }
+
+    /// After a failed [`Self::intact`]: true if the driver began another
+    /// play timeline (or closed the window) since the window was read.
+    #[inline]
+    fn timeline_changed(&self) -> bool {
+        self.header.is_some_and(|h| {
+            h.play_valid_from.load(std::sync::atomic::Ordering::Acquire) != self.window.valid_from
+                || h.play_epoch.load(std::sync::atomic::Ordering::Acquire) != self.window.epoch
+        })
+    }
+}
+
+/// How a built packet was filled (SPEC 7.7).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PacketFill {
+    /// Every frame came from the play window, or the driver is idle
+    /// (counted in neither counter).
+    Full,
+    /// Silent frames only because a play timeline had not started yet.
+    StartSilence,
+    /// A real gap while playing.
+    Underrun,
+}
+
+/// Classifies a packet `[s, s+n)` of which `[lo, hi)` was copied from
+/// `window` (SPEC 7.7). Pure.
+pub fn classify(window: &PlayWindow, s: u64, n: u64, lo: u64, hi: u64) -> PacketFill {
+    if !window.driver_running {
+        return PacketFill::Full;
+    }
+    if window.is_empty() {
+        return PacketFill::StartSilence;
+    }
+    let copied = hi > lo;
+    if copied && lo == s && hi == s + n {
+        return PacketFill::Full;
+    }
+    // Missing frames: [s, lo) and [hi, s+n) (all of them if none copied).
+    let last_missing = if !copied || hi < s + n { s + n - 1 } else { lo - 1 };
+    if last_missing >= window.valid_from {
+        PacketFill::Underrun
+    } else {
+        PacketFill::StartSilence
+    }
 }
 
 /// Builds the RTP packet for media samples `[s, s+48)` of stream `e` into
-/// `buf` and returns `(length, underrun)`. RT-safe (no allocation).
+/// `buf` and returns `(length, fill)`. RT-safe (no allocation).
 pub fn build_tx_packet(
     e: &TxEntry,
     play: &PlaySource<'_>,
     s: u64,
     seq: u16,
     buf: &mut [u8],
-) -> (usize, bool) {
+) -> (usize, PacketFill) {
     let n = TX_FRAMES_PER_PACKET;
     let ch = e.channels;
     let payload_len = n as usize * ch * 3;
@@ -89,18 +133,17 @@ pub fn build_tx_packet(
         ssrc: e.rt.ssrc,
     };
     let (lo, hi) = play.window.clip(s, s + n);
-    let mut copied = hi - lo;
+    let mut fill = classify(&play.window, s, n, lo, hi);
     let len = rtp::build_packet(&header, payload_len, buf, |payload| {
         payload.fill(0);
-        if copied > 0 {
+        if hi > lo {
             let off = (lo - s) as usize * ch * 3;
             // Cannot fail: the payload is sized for exactly these frames.
-            let _ = l24::encode_l24_from_ring(
+            let _ = l24::encode_l24_from_ring_slots(
                 play.ring,
                 lo,
-                copied as usize,
-                e.first_ch,
-                ch,
+                (hi - lo) as usize,
+                e.active_slots(),
                 &mut payload[off..],
             );
             if !play.intact(lo) {
@@ -108,12 +151,16 @@ pub fn build_tx_packet(
                 // current one lapped the copied slots: the frames may be
                 // audio for other media times.
                 payload.fill(0);
-                copied = 0;
+                fill = if play.timeline_changed() {
+                    PacketFill::StartSilence
+                } else {
+                    PacketFill::Underrun
+                };
             }
         }
     })
     .unwrap_or(0);
-    (len, play.window.driver_running && copied < n)
+    (len, fill)
 }
 
 /// Sends every due packet of one stream. RT-safe.
@@ -139,7 +186,7 @@ pub fn service_stream(e: &TxEntry, play: &PlaySource<'_>, m_now: u64, epoch: u32
     let mut sent = 0;
     while next + n <= m_now && sent < MAX_PACKETS_PER_WAKE {
         let seq = rt.seq.load(Relaxed) as u16;
-        let (len, underrun) = build_tx_packet(e, play, next, seq, buf);
+        let (len, fill) = build_tx_packet(e, play, next, seq, buf);
         if len > 0 {
             match rt.socket.send_to(&buf[..len], &e.dest) {
                 Ok(_) => {
@@ -150,8 +197,14 @@ pub fn service_stream(e: &TxEntry, play: &PlaySource<'_>, m_now: u64, epoch: u32
                     c.send_errors.fetch_add(1, Relaxed);
                 }
             }
-            if underrun {
-                c.underruns.fetch_add(1, Relaxed);
+            match fill {
+                PacketFill::Full => {}
+                PacketFill::StartSilence => {
+                    c.start_silence.fetch_add(1, Relaxed);
+                }
+                PacketFill::Underrun => {
+                    c.underruns.fetch_add(1, Relaxed);
+                }
             }
         }
         rt.seq.store(seq.wrapping_add(1) as u32, Relaxed);
@@ -219,18 +272,22 @@ mod tests {
     use ea_core::ring::OwnedRing;
     use ea_core::shm::{
         DRIVER_STATE_IDLE, DRIVER_STATE_IO_RUNNING, EA_MAX_IO_FRAMES, EA_PLAY_VALID_FRAMES,
-        EA_RING_FRAMES,
+        EA_PLAY_WINDOW_CLOSED, EA_RING_FRAMES,
     };
     use std::net::{Ipv4Addr, UdpSocket};
     use std::sync::atomic::Ordering::Release;
     use std::sync::Arc;
 
     fn entry(first_ch: usize, channels: usize, port: u16) -> TxEntry {
+        let mut slots = [-1i16; 8];
+        for (j, s) in slots.iter_mut().enumerate().take(channels) {
+            *s = (first_ch + j) as i16;
+        }
         TxEntry {
             rt: Arc::new(TxRuntime::new(Ipv4Addr::LOCALHOST).unwrap()),
             dest: tx_dest(Ipv4Addr::LOCALHOST, port),
-            first_ch,
             channels,
+            slots,
         }
     }
 
@@ -335,7 +392,7 @@ mod tests {
         // RT-1: session 1 left program audio in every ring slot. Minutes
         // later a new IO session writes from T0 = M_now + 512 only. The
         // frames [M_now - 960, T0) must be silence, not the old audio.
-        let shm = TestShm::new();
+        let shm = TestShm::new(64, 64);
         let h = shm.view.header();
         let s1 = 48_000 * 3_600 * 24 * 365 * 50u64;
         h.driver_state.store(DRIVER_STATE_IO_RUNNING, Release);
@@ -371,7 +428,7 @@ mod tests {
         // size): session 1 already wrote audio up to M_now + 1024, session
         // 2's first write lands at M_now + 512. The tail of session 1 for
         // [M_now, M_now + 512) was not written by session 2.
-        let shm = TestShm::new();
+        let shm = TestShm::new(64, 64);
         let h = shm.view.header();
         let m = 5_000_000u64;
         h.driver_state.store(DRIVER_STATE_IO_RUNNING, Release);
@@ -398,7 +455,7 @@ mod tests {
         // a later media time, which (gap larger than its write) starts a
         // new play timeline. The gap was never written: its slots still
         // hold audio from one ring lap earlier.
-        let shm = TestShm::new();
+        let shm = TestShm::new(64, 64);
         let h = shm.view.header();
         h.driver_state.store(DRIVER_STATE_IO_RUNNING, Release);
         let base = 10_000_000u64;
@@ -429,7 +486,7 @@ mod tests {
         // cycles (write, publish, write, publish) on the same timeline:
         // the slot of S now holds media S + 16384. The packet must be sent
         // silent, not with audio from ~340 ms later.
-        let shm = TestShm::new();
+        let shm = TestShm::new(64, 64);
         let h = shm.view.header();
         h.driver_state.store(DRIVER_STATE_IO_RUNNING, Release);
         let n = 4096u64;
@@ -450,9 +507,9 @@ mod tests {
         let mut buf = [0u8; TX_BUF_LEN];
         let s = m - 48;
         // Without a stall the packet carries the audio.
-        let (len, underrun) = build_tx_packet(&e, &src, s, 1, &mut buf);
+        let (len, fill) = build_tx_packet(&e, &src, s, 1, &mut buf);
         assert!((peak_of_packet(&buf, len, 8) - 0.5).abs() < 1e-6);
-        assert!(!underrun);
+        assert_eq!(fill, PacketFill::Full);
         // The tx thread stalls with this window while the driver completes
         // two more cycles.
         for _ in 0..2 {
@@ -460,9 +517,9 @@ mod tests {
             p += n;
         }
         assert_eq!(ring.read_sample(s, 0), 0.25, "slot of S was lapped");
-        let (len, underrun) = build_tx_packet(&e, &src, s, 1, &mut buf);
+        let (len, fill) = build_tx_packet(&e, &src, s, 1, &mut buf);
         assert_eq!(peak_of_packet(&buf, len, 8), 0.0, "later lap sent as audio");
-        assert!(underrun);
+        assert_eq!(fill, PacketFill::Underrun, "lapped copy");
     }
 
     #[test]
@@ -475,7 +532,7 @@ mod tests {
             (7_777, false),
             (7_777, true),
         ] {
-            let shm = TestShm::new();
+            let shm = TestShm::new(64, 64);
             let h = shm.view.header();
             h.driver_state.store(DRIVER_STATE_IO_RUNNING, Release);
             let m = 20_000_000u64;
@@ -516,7 +573,7 @@ mod tests {
         // A new engine instance creates a fresh region: even with
         // driver_state = 1 nothing is valid until the driver begins a play
         // timeline in it.
-        let shm = TestShm::new();
+        let shm = TestShm::new(64, 64);
         let h = shm.view.header();
         h.driver_state.store(DRIVER_STATE_IO_RUNNING, Release);
         shm.view.play_ring().fill_with(0, 16_384, 0, 64, |_, _| 0.5);
@@ -530,7 +587,7 @@ mod tests {
         // first write lands on the same ring slots before the packet is
         // built: the copied frames are the new timeline's audio for other
         // media times and must not be sent.
-        let shm = TestShm::new();
+        let shm = TestShm::new(64, 64);
         let h = shm.view.header();
         h.driver_state.store(DRIVER_STATE_IO_RUNNING, Release);
         let m = 3_000_000u64;
@@ -545,15 +602,15 @@ mod tests {
         let e = entry(0, 8, 9);
         let mut buf = [0u8; TX_BUF_LEN];
         let s = m - 480;
-        let (len, underrun) = build_tx_packet(&e, &src, s, 1, &mut buf);
+        let (len, fill) = build_tx_packet(&e, &src, s, 1, &mut buf);
         assert_eq!(peak_of_packet(&buf, len, 8), 0.5);
-        assert!(!underrun);
+        assert_eq!(fill, PacketFill::Full);
         let t = s + 16_384 * 3;
         h.begin_play_timeline(t, 4);
         drv_write(&shm, t, 48, 0.75);
-        let (len, underrun) = build_tx_packet(&e, &src, s, 2, &mut buf);
+        let (len, fill) = build_tx_packet(&e, &src, s, 2, &mut buf);
         assert_eq!(peak_of_packet(&buf, len, 8), 0.0);
-        assert!(underrun);
+        assert_eq!(fill, PacketFill::StartSilence, "new timeline during the copy");
     }
 
     #[test]
@@ -566,9 +623,9 @@ mod tests {
         let e = entry(2, 2, 9);
         let mut buf = [0u8; TX_BUF_LEN];
         let st = bare(&ring, win(true, 0, 520));
-        let (len, underrun) = build_tx_packet(&e, &st, 480, 7, &mut buf);
+        let (len, fill) = build_tx_packet(&e, &st, 480, 7, &mut buf);
         assert_eq!(len, 12 + 48 * 2 * 3);
-        assert!(underrun);
+        assert_eq!(fill, PacketFill::Underrun);
         let p = rtp::parse(&buf[..len]).unwrap();
         assert_eq!(p.header.sequence, 7);
         assert_eq!(p.header.timestamp, 480);
@@ -588,8 +645,8 @@ mod tests {
             }
         }
         let idle = bare(&ring, win(false, 0, 10_000));
-        let (len, underrun) = build_tx_packet(&e, &idle, 480, 8, &mut buf);
-        assert!(!underrun);
+        let (len, fill) = build_tx_packet(&e, &idle, 480, 8, &mut buf);
+        assert_eq!(fill, PacketFill::Full, "driver idle counts in neither");
         assert!(buf[12..len].iter().all(|&b| b == 0));
     }
 
@@ -630,5 +687,50 @@ mod tests {
         assert_eq!(ts[0] as u64, (base / 48) * 48);
         assert_eq!(ts[1], ts[0] + 48);
         assert_eq!(e.rt.counters.underruns.load(Relaxed), 0);
+    }
+
+    #[test]
+    fn counter_classification() {
+        let w = |vf: u64, p: u64| PlayWindow::from_fields(true, vf, 1, p, 1);
+        // Timeline beginning mid-packet: start silence.
+        let a = w(1000, 2000);
+        let (lo, hi) = a.clip(984, 1032);
+        assert_eq!(classify(&a, 984, 48, lo, hi), PacketFill::StartSilence);
+        // Timeline entirely after the packet: start silence.
+        let (lo, hi) = a.clip(480, 528);
+        assert_eq!(classify(&a, 480, 48, lo, hi), PacketFill::StartSilence);
+        // A gap during steady play (driver behind): underrun.
+        let (lo, hi) = a.clip(1980, 2028);
+        assert_eq!(classify(&a, 1980, 48, lo, hi), PacketFill::Underrun);
+        let (lo, hi) = a.clip(2400, 2448);
+        assert_eq!(classify(&a, 2400, 48, lo, hi), PacketFill::Underrun);
+        // Full packet.
+        let (lo, hi) = a.clip(1200, 1248);
+        assert_eq!(classify(&a, 1200, 48, lo, hi), PacketFill::Full);
+        // Closed window while running: start silence.
+        let closed = PlayWindow::from_fields(true, EA_PLAY_WINDOW_CLOSED, 1, 2000, 1);
+        assert_eq!(classify(&closed, 1200, 48, 1200, 1200), PacketFill::StartSilence);
+        // Driver idle: neither.
+        let idle = PlayWindow::from_fields(false, 1000, 1, 2000, 1);
+        assert_eq!(classify(&idle, 1200, 48, 1200, 1200), PacketFill::Full);
+    }
+
+    #[test]
+    fn empty_places_are_silent() {
+        let owned = OwnedRing::new(1024, 4);
+        let ring = owned.ring();
+        ring.fill_with(0, 1024, 0, 4, |_, ch| 0.1 * (ch + 1) as f32);
+        let mut e = entry(0, 3, 9);
+        e.slots[1] = -1;
+        e.slots[2] = 3;
+        let st = bare(&ring, win(true, 0, 1000));
+        let mut buf = [0u8; TX_BUF_LEN];
+        let (len, _) = build_tx_packet(&e, &st, 96, 1, &mut buf);
+        let p = rtp::parse(&buf[..len]).unwrap();
+        let mut out = [0f32; 144];
+        l24::decode(p.payload, l24::Encoding::L24, &mut out).unwrap();
+        assert!((out[0] - 0.1).abs() < 1e-6);
+        assert_eq!(out[1], 0.0);
+        assert!((out[2] - 0.4).abs() < 1e-6);
     }
 }

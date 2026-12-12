@@ -40,7 +40,7 @@
 		<string>MacOSX</string>
 	</array>
 	<key>CFBundleVersion</key>
-	<string>@EA_VERSION@</string>
+	<string>@EA_BUNDLE_VERSION@</string>
 	<key>CFPlugInDynamicRegistration</key>
 	<string>NO</string>
 	<key>CFPlugInFactories</key>

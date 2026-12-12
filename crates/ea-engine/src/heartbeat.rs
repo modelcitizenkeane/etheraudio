@@ -9,7 +9,7 @@ use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use ea_core::hostclock;
-use ea_core::shm::{ShmView, EA_MAX_CHANNELS};
+use ea_core::shm::ShmView;
 
 use crate::engine::{Engine, Meters};
 
@@ -65,8 +65,9 @@ fn play_peaks(
 pub fn run(engine: &Engine) {
     let view = engine.shm.view();
     let h = view.header();
-    let mut play = vec![0f32; EA_MAX_CHANNELS as usize];
-    let mut rec = vec![0f32; EA_MAX_CHANNELS as usize];
+    let (p, r) = view.geometry();
+    let mut play = vec![0f32; p as usize];
+    let mut rec = vec![0f32; r as usize];
     let mut meter_tick = false;
     while !engine.shutdown.load(Ordering::Relaxed) {
         let now = hostclock::host_ns();
@@ -92,7 +93,7 @@ mod tests {
 
     #[test]
     fn peaks_use_the_play_window() {
-        let shm = TestShm::new();
+        let shm = TestShm::new(64, 64);
         let v = &shm.view;
         let h = v.header();
         let m = 1_000_000u64;
@@ -152,7 +153,7 @@ mod tests {
                     // publication: silence is right.
                     continue;
                 }
-                let shm = TestShm::new();
+                let shm = TestShm::new(64, 64);
                 let v = &shm.view;
                 let h = v.header();
                 h.driver_state
@@ -176,7 +177,7 @@ mod tests {
             }
         }
         // A new play timeline during every attempt: silence.
-        let shm = TestShm::new();
+        let shm = TestShm::new(64, 64);
         let v = &shm.view;
         let h = v.header();
         h.driver_state

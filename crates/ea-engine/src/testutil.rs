@@ -6,9 +6,9 @@
 
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 
-use ea_core::shm::{ShmView, EA_SHM_TOTAL_SIZE};
+use ea_core::shm::{total_size, ShmView};
 
-/// A heap-allocated, 64-byte aligned region laid out like the real shm.
+/// A heap-allocated, page aligned region laid out like the real shm.
 pub struct TestShm {
     ptr: *mut u8,
     layout: Layout,
@@ -16,14 +16,16 @@ pub struct TestShm {
 }
 
 impl TestShm {
-    pub fn new() -> TestShm {
-        let layout = Layout::from_size_align(EA_SHM_TOTAL_SIZE, 4096).unwrap();
+    /// A region with `p` play and `r` rec channels.
+    pub fn new(p: u32, r: u32) -> TestShm {
+        let size = total_size(p, r);
+        let layout = Layout::from_size_align(size, 4096).unwrap();
         // SAFETY: nonzero size.
         let ptr = unsafe { alloc_zeroed(layout) };
         assert!(!ptr.is_null());
-        // SAFETY: ptr is valid for EA_SHM_TOTAL_SIZE bytes until Drop.
-        let mut view = unsafe { ShmView::from_raw(ptr, EA_SHM_TOTAL_SIZE) }.unwrap();
-        view.init_header(0x1234_5678_9abc_def0);
+        // SAFETY: ptr is valid for `size` bytes until Drop.
+        let mut view = unsafe { ShmView::from_raw(ptr, size) }.unwrap();
+        view.init_header(0x1234_5678_9abc_def0, p, r, 240, 240);
         TestShm { ptr, layout, view }
     }
 }

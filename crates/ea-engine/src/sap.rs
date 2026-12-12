@@ -52,6 +52,8 @@ pub struct Discovered {
     pub sap_origin: Ipv4Addr,
     pub local: bool,
     pub last_seen_host_ns: u64,
+    /// Wall clock of the last announcement (ms since the Unix epoch).
+    pub last_announce_unix_ms: u64,
 }
 
 /// JSON shape of a discovered stream (SPEC 7).
@@ -69,6 +71,31 @@ pub struct DiscoveredJson {
     pub local: bool,
     pub last_seen_s: f64,
     pub sdp: String,
+    /// EtherAudio metadata (SPEC 5.1) or null.
+    pub ea: serde_json::Value,
+    /// The source key this stream belongs to (filled in by the engine).
+    pub source_key: Option<String>,
+    /// `a=ts-refclk` grandmaster, formatted, or null.
+    pub refclk_gm: Option<String>,
+    /// Dante-style `i=` channel labels.
+    pub channel_labels: Vec<String>,
+}
+
+/// EtherAudio metadata as JSON.
+pub fn ea_json(ea: &Option<sdp::EaMeta>) -> serde_json::Value {
+    match ea {
+        None => serde_json::Value::Null,
+        Some(e) => serde_json::json!({
+            "node_id": e.node_id,
+            "host": crate::config::clean_text(&e.host, 64),
+            "send_id": e.send_id,
+            "part": e.part,
+            "first": e.first,
+            "send_name": crate::config::clean_text(&e.send_name, 100),
+            "labels": e.labels.iter().map(|l| crate::config::clean_text(l, 32)).collect::<Vec<_>>(),
+            "unused": e.unused,
+        }),
+    }
 }
 
 impl Discovered {
@@ -90,6 +117,10 @@ impl Discovered {
             last_seen_s: (now_host_ns.saturating_sub(self.last_seen_host_ns) / 100_000_000) as f64
                 / 10.0,
             sdp: s.raw.clone(),
+            ea: ea_json(&s.ea),
+            source_key: None,
+            refclk_gm: s.ts_refclk_gm.as_ref().map(sdp::format_gm_identity),
+            channel_labels: s.channel_labels.clone(),
         }
     }
 }
@@ -127,7 +158,33 @@ struct DiscoveryInner {
     local_keys: HashSet<SessionKey>,
     /// New remote sessions dropped because the table was full.
     dropped: u64,
+    /// The table changed since [`Discovery::take_dirty`] (SPEC 5.2).
+    dirty: bool,
+    /// Our node id, to detect copies of this Mac (SPEC 5.2).
+    own_node_id: String,
+    /// Last announcement carrying our node id from another address.
+    conflict: Option<NodeConflict>,
+    /// When the conflict was last logged (host ns).
+    conflict_logged_ns: Option<u64>,
+    /// Remote EtherAudio streams removed by SAP deletions, for the
+    /// remembered sources (SPEC 7.4).
+    deleted: Vec<SdpStream>,
 }
+
+/// Another Mac announcing our node id (a cloned disk, SPEC 5.2).
+#[derive(Clone, Debug, PartialEq)]
+pub struct NodeConflict {
+    pub other_ip: Ipv4Addr,
+    pub other_name: String,
+    pub last_host_ns: u64,
+}
+
+/// A node id conflict is reported this long after the last announcement.
+pub const NODE_CONFLICT_HOLD_NS: u64 = 120 * NS;
+/// A node id conflict is logged at most this often.
+const NODE_CONFLICT_LOG_NS: u64 = 3600 * NS;
+/// Most remembered deletions between two routing refreshes.
+const MAX_DELETED: usize = 256;
 
 impl Discovery {
     fn lock(&self) -> std::sync::MutexGuard<'_, DiscoveryInner> {
@@ -156,6 +213,8 @@ impl Discovery {
             // never for hash 0. Our own entries are managed by the
             // Announcer only.
             let named = sdp::origin_identity(text);
+            let before = inner.entries.len();
+            let mut removed_ea = Vec::new();
             inner.entries.retain(|_, e| {
                 if e.local {
                     return true;
@@ -170,8 +229,19 @@ impl Discovery {
                             && e.msg_id_hash == pkt.msg_id_hash
                     }
                 };
+                if deleted && e.stream.ea.is_some() {
+                    removed_ea.push(e.stream.clone());
+                }
                 !deleted
             });
+            if inner.entries.len() != before {
+                inner.dirty = true;
+            }
+            for s in removed_ea {
+                if inner.deleted.len() < MAX_DELETED {
+                    inner.deleted.push(s);
+                }
+            }
             return true;
         }
         let Ok(mut stream) = SdpStream::parse(text) else {
@@ -186,12 +256,43 @@ impl Discovery {
             // our identity): the Announcer already keeps that entry.
             return true;
         }
+        if let Some(ea) = &stream.ea {
+            if !inner.own_node_id.is_empty() && ea.node_id == inner.own_node_id {
+                let other_name = crate::config::clean_text(&ea.host, 64);
+                let log_due = inner
+                    .conflict_logged_ns
+                    .is_none_or(|t| now_host_ns.saturating_sub(t) >= NODE_CONFLICT_LOG_NS);
+                if log_due {
+                    log::warn!(
+                        "another Mac ({other_name}, {}) announces this Mac's EtherAudio identity \
+                         {}; it was probably copied from this one. Run 'etheraudio node-id reset' \
+                         on one of them.",
+                        stream.origin_ip,
+                        ea.node_id
+                    );
+                    inner.conflict_logged_ns = Some(now_host_ns);
+                }
+                inner.conflict = Some(NodeConflict {
+                    other_ip: stream.origin_ip,
+                    other_name,
+                    last_host_ns: now_host_ns,
+                });
+            }
+        }
         let id = discovered_id(&key);
-        if !inner.entries.contains_key(&id) {
-            let remote = inner.entries.values().filter(|e| !e.local).count();
-            if remote >= MAX_DISCOVERED {
-                inner.dropped += 1;
-                return false;
+        match inner.entries.get(&id) {
+            None => {
+                let remote = inner.entries.values().filter(|e| !e.local).count();
+                if remote >= MAX_DISCOVERED {
+                    inner.dropped += 1;
+                    return false;
+                }
+                inner.dirty = true;
+            }
+            Some(old) => {
+                if old.stream.raw != stream.raw {
+                    inner.dirty = true;
+                }
             }
         }
         inner.entries.insert(
@@ -203,9 +304,39 @@ impl Discovery {
                 sap_origin: pkt.origin,
                 local: false,
                 last_seen_host_ns: now_host_ns,
+                last_announce_unix_ms: crate::config::unix_ms(),
             },
         );
         true
+    }
+
+    /// True (once) if the table changed since the last call.
+    pub fn take_dirty(&self) -> bool {
+        std::mem::take(&mut self.lock().dirty)
+    }
+
+    /// Sets our node id (conflict detection).
+    pub fn set_own_node_id(&self, id: &str) {
+        let mut inner = self.lock();
+        if inner.own_node_id != id {
+            inner.own_node_id = id.to_owned();
+            inner.conflict = None;
+        }
+    }
+
+    /// The current node id conflict, if one was seen in the last 120 s.
+    pub fn node_conflict(&self, now_host_ns: u64) -> Option<NodeConflict> {
+        let inner = self.lock();
+        inner
+            .conflict
+            .clone()
+            .filter(|c| now_host_ns.saturating_sub(c.last_host_ns) <= NODE_CONFLICT_HOLD_NS)
+    }
+
+    /// Remote EtherAudio streams removed by SAP deletions since the last
+    /// call.
+    pub fn take_deleted(&self) -> Vec<SdpStream> {
+        std::mem::take(&mut self.lock().deleted)
     }
 
     /// New remote sessions dropped so far because the table was full.
@@ -235,6 +366,7 @@ impl Discovery {
                 sap_origin,
                 local: true,
                 last_seen_host_ns: now_host_ns,
+                last_announce_unix_ms: crate::config::unix_ms(),
             },
         );
     }
@@ -248,9 +380,14 @@ impl Discovery {
 
     /// Drops entries not refreshed for 120 s.
     pub fn expire(&self, now_host_ns: u64) {
-        self.lock()
+        let mut inner = self.lock();
+        let before = inner.entries.len();
+        inner
             .entries
             .retain(|_, e| now_host_ns.saturating_sub(e.last_seen_host_ns) <= SAP_EXPIRY_S * NS);
+        if inner.entries.len() != before {
+            inner.dirty = true;
+        }
     }
 
     /// A snapshot of all entries.

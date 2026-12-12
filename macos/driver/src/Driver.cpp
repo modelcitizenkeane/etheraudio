@@ -14,11 +14,14 @@
 
 #include <aspl/Driver.hpp>
 #include <aspl/DriverRequestHandler.hpp>
+#include <aspl/Plugin.hpp>
+#include <aspl/Storage.hpp>
 
 #include <CoreAudio/AudioServerPlugIn.h>
 #include <CoreFoundation/CoreFoundation.h>
 
 #include <memory>
+#include <string>
 
 #ifndef EA_DRIVER_TRACE
 #define EA_DRIVER_TRACE 0
@@ -27,26 +30,59 @@
 namespace etheraudio {
 namespace {
 
-/// Starts the engine connector when the HAL initialises the driver
+/// Creates the device when the HAL initialises the driver
 /// (AudioServerPlugInDriverInterface::Initialize), i.e. once coreaudiod (or
-/// the Core Audio driver service) has actually adopted the plug-in.
+/// the Core Audio driver service) has actually adopted the plug-in. libASPL
+/// sets Context::Host before calling OnInitialize, so the plug-in storage is
+/// readable here (SPEC 9.1, 9.4).
 class InitHandler final : public aspl::DriverRequestHandler
 {
 public:
-    explicit InitHandler(std::shared_ptr<EngineLink> link)
-        : link_(std::move(link))
+    InitHandler(std::shared_ptr<aspl::Context> context,
+        std::shared_ptr<aspl::Plugin> plugin,
+        std::shared_ptr<aspl::Storage> storage,
+        std::shared_ptr<EngineLink> link,
+        const HostClock& clock)
+        : context_(std::move(context))
+        , plugin_(std::move(plugin))
+        , storage_(std::move(storage))
+        , link_(std::move(link))
+        , clock_(clock)
     {
     }
 
     OSStatus OnInitialize() override
     {
-        EA_LOG("driver: EtherAudio %{public}s initialised", device_config::kVersion);
+        // The last applied counts and latencies, so the device appears with
+        // the right size at boot, before the engine runs, and no format
+        // change happens at start-up unless the engine's settings differ.
+        const DeviceSettings stored = ReadStoredSettings(*storage_);
+        const std::string icon = DeviceIconURL();
+        EA_LOG("driver: EtherAudio %{public}s initialised: %u outputs x %u inputs, input latency "
+               "%u, output latency %u frames, icon %{public}s",
+            device_config::kVersion,
+            (unsigned)stored.play,
+            (unsigned)stored.rec,
+            (unsigned)stored.recLatency,
+            (unsigned)stored.playLatency,
+            icon.empty() ? "none" : "found");
+
+        device_ = EtherAudioDevice::Create(context_, stored, icon, link_, storage_, clock_);
+        // void Plugin::AddDevice(std::shared_ptr<Device> device): libASPL
+        // notifies the HAL of the new device list.
+        plugin_->AddDevice(device_);
+        link_->SetListener(device_);
         link_->Start();
         return kAudioHardwareNoError;
     }
 
 private:
-    std::shared_ptr<EngineLink> link_;
+    const std::shared_ptr<aspl::Context> context_;
+    const std::shared_ptr<aspl::Plugin> plugin_;
+    const std::shared_ptr<aspl::Storage> storage_;
+    const std::shared_ptr<EngineLink> link_;
+    const HostClock& clock_;
+    std::shared_ptr<EtherAudioDevice> device_;
 };
 
 std::shared_ptr<aspl::Driver> CreateDriver()
@@ -60,20 +96,20 @@ std::shared_ptr<aspl::Driver> CreateDriver()
     // Host clock (mach_timebase_info) is captured once here, off the IO path.
     static const HostClock hostClock;
 
+    // explicit Storage(std::shared_ptr<Context> context);
+    auto storage = std::make_shared<aspl::Storage>(context);
     auto link = std::make_shared<EngineLink>(hostClock);
-
-    auto device = std::make_shared<EtherAudioDevice>(context, MakeDeviceParameters(), link, hostClock);
-    // Plain streams, no volume/mute controls in 0.0.1 (SPEC 9).
-    device->AddStreamAsync(MakeStreamParameters(aspl::Direction::Output));
-    device->AddStreamAsync(MakeStreamParameters(aspl::Direction::Input));
 
     aspl::PluginParameters pluginParams;
     pluginParams.Manufacturer = device_config::kManufacturer;
     auto plugin = std::make_shared<aspl::Plugin>(context, pluginParams);
-    plugin->AddDevice(device);
 
-    auto driver = std::make_shared<aspl::Driver>(context, plugin);
-    driver->SetDriverHandler(std::make_shared<InitHandler>(link));
+    // explicit Driver(std::shared_ptr<Context> context, std::shared_ptr<Plugin> plugin,
+    //     std::shared_ptr<Storage> storage);
+    // The device is created in InitHandler::OnInitialize (SPEC 9.1).
+    auto driver = std::make_shared<aspl::Driver>(context, plugin, storage);
+    driver->SetDriverHandler(
+        std::make_shared<InitHandler>(context, plugin, storage, link, hostClock));
     return driver;
 }
 

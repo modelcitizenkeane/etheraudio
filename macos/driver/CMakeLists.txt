@@ -23,9 +23,20 @@ cmake_minimum_required(VERSION 3.20)
 set(CMAKE_OSX_DEPLOYMENT_TARGET "15.0" CACHE STRING "Minimum macOS version")
 set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "Target architectures (universal by default)")
 
-project(EtherAudioDriver VERSION 0.0.1 LANGUAGES C CXX)
+# The workspace version (Cargo.toml [workspace.package] version) is the
+# single source of the version string; project() only takes the numeric part.
+file(STRINGS "${CMAKE_CURRENT_LIST_DIR}/../../Cargo.toml" _ea_cargo_version
+     REGEX "^version = \"[^\"]+\"$" LIMIT_COUNT 1)
+string(REGEX REPLACE "^version = \"([^\"]+)\"$" "\\1" EA_VERSION_STRING "${_ea_cargo_version}")
+if(NOT EA_VERSION_STRING MATCHES "^[0-9]+\\.[0-9]+\\.[0-9]+")
+  message(FATAL_ERROR "could not read the workspace version from Cargo.toml")
+endif()
+string(REGEX MATCH "^[0-9]+\\.[0-9]+\\.[0-9]+" EA_VERSION_NUMERIC "${EA_VERSION_STRING}")
+
+project(EtherAudioDriver VERSION ${EA_VERSION_NUMERIC} LANGUAGES C CXX)
 
 option(EA_DRIVER_BUILD_TESTS "Build the platform-independent unit tests" ON)
+option(EA_WARNINGS_AS_ERRORS "Treat warnings in EtherAudio's own sources as errors" OFF)
 option(EA_DRIVER_TRACE "Build with libASPL syslog tracing of every HAL call (very verbose)" OFF)
 set(EA_CODESIGN_ID "" CACHE STRING
     "codesign identity for the bundle (empty: do not sign, '-': ad-hoc)")
@@ -47,10 +58,17 @@ set(CMAKE_C_FLAGS_RELEASE "-O2 -DNDEBUG")
 set(CMAKE_CXX_FLAGS_RELEASE "-O2 -DNDEBUG")
 set(CMAKE_CXX_FLAGS_RELWITHDEBINFO "-O2 -g -DNDEBUG")
 
+# Warnings for EtherAudio's own targets only (libASPL gets its own below).
 set(EA_WARNINGS -Wall -Wextra -Wshadow -Wno-unused-parameter)
+if(EA_WARNINGS_AS_ERRORS)
+  list(APPEND EA_WARNINGS -Werror)
+endif()
 
-# Identifiers (docs/SPEC.md §2, §4).
-set(EA_VERSION "${PROJECT_VERSION}")
+# Identifiers (docs/SPEC.md §2, §4). EA_VERSION is the full version string
+# (e.g. 0.0.2-alpha.1: CFBundleShortVersionString, kVersion); CFBundleVersion
+# takes the numeric part.
+set(EA_VERSION "${EA_VERSION_STRING}")
+set(EA_BUNDLE_VERSION "${PROJECT_VERSION}")
 set(EA_DRIVER_NAME "EtherAudio")
 set(EA_DRIVER_EXECUTABLE "EtherAudio")
 set(EA_DRIVER_BUNDLE_ID "church.thebarn.etheraudio.driver")
@@ -105,7 +123,12 @@ FetchContent_Declare(libASPL
   GIT_REPOSITORY https://github.com/gavv/libASPL.git
   GIT_TAG ${EA_LIBASPL_TAG}
 )
+# SPEC 9.6: silence third-party warnings for libASPL only.
+if(POLICY CMP0175)
+  set(CMAKE_POLICY_DEFAULT_CMP0175 OLD)   # libASPL's add_custom_command calls predate CMP0175; OLD keeps their behaviour
+endif()
 FetchContent_MakeAvailable(libASPL)
+target_compile_options(libASPL PRIVATE -Wno-reorder-init-list)
 
 # Treat libASPL headers as system headers (no warnings from them).
 get_target_property(_ea_aspl_inc libASPL INTERFACE_INCLUDE_DIRECTORIES)
@@ -132,7 +155,9 @@ add_library(EtherAudio MODULE
   include/etheraudio_ipc.h
 )
 target_include_directories(EtherAudio PRIVATE include src)
-target_compile_definitions(EtherAudio PRIVATE EA_DRIVER_TRACE=$<IF:$<BOOL:${EA_DRIVER_TRACE}>,1,0>)
+target_compile_definitions(EtherAudio PRIVATE
+  EA_DRIVER_TRACE=$<IF:$<BOOL:${EA_DRIVER_TRACE}>,1,0>
+  EA_DRIVER_VERSION="${EA_VERSION}")
 target_compile_options(EtherAudio PRIVATE ${EA_WARNINGS})
 target_link_libraries(EtherAudio PRIVATE libASPL ${EA_COREFOUNDATION})
 # Export only the CFPlugIn factory; strip dead code.
@@ -151,6 +176,35 @@ set_target_properties(EtherAudio PROPERTIES
   VISIBILITY_INLINES_HIDDEN ON
 )
 
+# Device icon (SPEC 9.1, 12.9): DeviceIcon.icns from the brand kit's
+# AppIcon.appiconset (finished PNGs, iconutil names; Contents.json left out),
+# copied into EtherAudio.driver/Contents/Resources/. Without the kit the
+# bundle has no icon and the build still succeeds.
+set(EA_APPICONSET "${CMAKE_CURRENT_LIST_DIR}/../../EtherAudio-Brand-Kit/AppIcon.appiconset")
+if(EXISTS "${EA_APPICONSET}")
+  find_program(EA_ICONUTIL iconutil)
+  if(EA_ICONUTIL)
+    file(GLOB _ea_icon_pngs "${EA_APPICONSET}/*.png")
+    set(_ea_iconset "${CMAKE_CURRENT_BINARY_DIR}/DeviceIcon.iconset")
+    set(_ea_icns "${CMAKE_CURRENT_BINARY_DIR}/DeviceIcon.icns")
+    add_custom_command(OUTPUT "${_ea_icns}"
+      COMMAND ${CMAKE_COMMAND} -E rm -rf "${_ea_iconset}"
+      COMMAND ${CMAKE_COMMAND} -E make_directory "${_ea_iconset}"
+      COMMAND ${CMAKE_COMMAND} -E copy ${_ea_icon_pngs} "${_ea_iconset}/"
+      COMMAND "${EA_ICONUTIL}" -c icns "${_ea_iconset}" -o "${_ea_icns}"
+      DEPENDS ${_ea_icon_pngs}
+      COMMENT "Building DeviceIcon.icns from the brand kit"
+      VERBATIM
+    )
+    target_sources(EtherAudio PRIVATE "${_ea_icns}")
+    set_source_files_properties("${_ea_icns}" PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+  else()
+    message(WARNING "iconutil not found: EtherAudio.driver is built without a device icon")
+  endif()
+else()
+  message(STATUS "EtherAudio driver: no brand kit iconset, building without a device icon")
+endif()
+
 if(NOT EA_CODESIGN_ID STREQUAL "")
   if(EA_CODESIGN_ID STREQUAL "-")
     set(_ea_sign_opts "")
@@ -168,5 +222,5 @@ endif()
 
 install(TARGETS EtherAudio LIBRARY DESTINATION "${EA_HAL_PLUGIN_DIR}")
 
-message(STATUS "EtherAudio driver ${EA_VERSION}: archs '${CMAKE_OSX_ARCHITECTURES}', "
+message(STATUS "EtherAudio driver ${EA_VERSION} (bundle version ${EA_BUNDLE_VERSION}): archs '${CMAKE_OSX_ARCHITECTURES}', "
                "deployment target ${CMAKE_OSX_DEPLOYMENT_TARGET}, libASPL ${EA_LIBASPL_TAG}")

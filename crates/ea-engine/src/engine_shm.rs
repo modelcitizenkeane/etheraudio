@@ -38,16 +38,18 @@ pub struct EngineShm {
 }
 
 impl EngineShm {
-    /// Creates the region. `posix_name` selects POSIX shm; `None` means the
-    /// platform default (POSIX `/etheraudio-v1` on Linux, Mach on macOS).
-    pub fn create(posix_name: Option<&str>) -> Result<EngineShm, String> {
+    /// Creates the region with `p` play (device output) and `r` rec
+    /// (device input) channels and the initial latencies (SPEC 3.3).
+    /// `posix_name` selects POSIX shm; `None` means the platform default
+    /// (POSIX `/etheraudio-v2` on Linux, Mach on macOS).
+    pub fn create(posix_name: Option<&str>, p: u32, r: u32, rec_latency: u32, play_latency: u32) -> Result<EngineShm, String> {
         let instance = random_engine_instance();
         #[cfg(target_os = "macos")]
         if posix_name.is_none() {
-            return Self::create_mach(instance);
+            return Self::create_mach(instance, p, r, rec_latency, play_latency);
         }
         let name = posix_name.unwrap_or(ea_core::shm::EA_SHM_DEFAULT_NAME);
-        let shm = PosixShm::create(name, instance)
+        let shm = PosixShm::create(name, instance, p, r, rec_latency, play_latency)
             .map_err(|e| format!("creating POSIX shared memory {name}: {e}"))?;
         Ok(EngineShm {
             backing: Backing::Posix(shm),
@@ -57,16 +59,16 @@ impl EngineShm {
     }
 
     #[cfg(target_os = "macos")]
-    fn create_mach(instance: u64) -> Result<EngineShm, String> {
+    fn create_mach(instance: u64, p: u32, r: u32, rec_latency: u32, play_latency: u32) -> Result<EngineShm, String> {
         use ea_core::mach_ipc::{spawn_shm_server, MachShm, EA_MACH_SERVICE};
-        use ea_core::shm::EA_SHM_TOTAL_SIZE;
-        let shm = MachShm::allocate(EA_SHM_TOTAL_SIZE)
+        let size = ea_core::shm::total_size(p, r);
+        let shm = MachShm::allocate(size)
             .map_err(|e| format!("allocating Mach shared memory: {e}"))?;
-        // SAFETY: the allocation is page aligned, at least EA_SHM_TOTAL_SIZE
-        // bytes, and lives as long as `_shm` (kept alongside the view).
+        // SAFETY: the allocation is page aligned, at least `size` bytes,
+        // and lives as long as `_shm` (kept alongside the view).
         let mut view = unsafe { ShmView::from_raw(shm.as_ptr(), shm.len()) }
             .map_err(|e| format!("mapping shared memory: {e}"))?;
-        view.init_header(instance);
+        view.init_header(instance, p, r, rec_latency, play_latency);
         let shm = Arc::new(shm);
         let server = match spawn_shm_server(Arc::clone(&shm), EA_MACH_SERVICE) {
             Ok(h) => Some(h),
@@ -138,8 +140,10 @@ mod tests {
     #[test]
     fn create_posix_and_open_as_client() {
         let name = format!("/ea-ut-{}", std::process::id());
-        let shm = EngineShm::create(Some(&name)).unwrap();
+        let shm = EngineShm::create(Some(&name), 8, 4, 240, 240).unwrap();
         let h = shm.header();
+        assert_eq!(h.total_size.load(Ordering::Relaxed), 790_528);
+        assert_eq!(shm.view().geometry(), (8, 4));
         assert_eq!(h.magic.load(Ordering::Acquire), EA_SHM_MAGIC);
         assert_eq!(
             h.engine_instance.load(Ordering::Relaxed),
