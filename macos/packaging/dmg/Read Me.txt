@@ -3,8 +3,10 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
 # Template for "Read Me.txt" on the EtherAudio disk image. make-dmg.sh
-# removes every line that starts with # and fills in @VERSION@, @PKG@
-# (the pkg file name) and @VOLUME@ (the volume name).
+# removes every line that starts with # and fills in @VERSION@ and @PKG@
+# (the pkg file name). For a notarized build (make-dmg.sh --notarized) it
+# also leaves out everything from "#if not-notarized" to
+# "#endif not-notarized".
 EtherAudio @VERSION@
 ====================
 
@@ -29,6 +31,7 @@ INSTALL
 Installing over an older EtherAudio keeps its settings.
 
 
+#if not-notarized
 IF MACOS SAYS THE INSTALLER WAS "NOT OPENED"
 
 Test builds of EtherAudio are not yet signed and notarized by Apple, so
@@ -40,15 +43,18 @@ a. Click Done. Open System Settings > Privacy & Security, scroll down to
    The button shows only for a while after macOS blocked the file; if it
    is not there, double-click the installer again first.
 
-b. Or open Terminal (Applications > Utilities) and paste this line:
+b. Or open Terminal (Applications > Utilities) and type this line,
+   with a space at the end. Do not press Return yet:
 
-   sudo installer -pkg "/Volumes/@VOLUME@/@PKG@" -target /
+   sudo installer -target / -pkg
 
-   Enter your password (nothing shows while you type) and press Return.
+   Then drag @PKG@
+   from this disk image window into the Terminal window, which adds
+   where it is. Press Return, enter your password (nothing shows while
+   you type) and press Return again.
 
-The same "Open Anyway" steps work if macOS blocks "Uninstall EtherAudio".
 
-
+#endif not-notarized
 IF THE MENU SAYS "ENGINE NOT RUNNING"
 
 Open System Settings > General > Login Items and turn on "etheraudiod"
@@ -60,7 +66,11 @@ UNINSTALL
 Double-click "Uninstall EtherAudio" on this disk image. Terminal opens,
 lists what will be removed and asks before it removes anything. It also
 asks whether to delete the EtherAudio settings and logs (keep them if you
-may reinstall later).
+may reinstall later). To delete kept settings and logs later, double-click
+"Uninstall EtherAudio" again: it offers to delete what is left.
+
+If macOS says "Uninstall EtherAudio" was not opened, click Done, open
+System Settings > Privacy & Security and click "Open Anyway" next to it.
 
 Without the disk image, paste this into Terminal:
 
@@ -69,7 +79,9 @@ Without the disk image, paste this into Terminal:
 (add --purge at the end to delete the settings and logs too).
 
 An "EtherAudio" entry may stay under System Settings > General > Login
-Items afterwards. It does nothing and can be removed there.
+Items afterwards. It does nothing and can be removed there. If you remove
+it and install EtherAudio again later, open EtherAudio from Applications
+and turn on Open at Login in its menu.
 
 
 LICENSE

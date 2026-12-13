@@ -9,12 +9,21 @@
 #     temporary folder: hdiutil verify, ULFO format, volume name
 #     "EtherAudio <version>", exactly the four visible items, the hidden
 #     uninstaller copy and volume icon (custom icon flag set), the Read Me
-#     filled in, LICENSE.txt and the bundled uninstall.sh identical to the
-#     repository's, the .command executable and its "no" answer removing
-#     nothing;
-#   - the same checks on dist/EtherAudio-<version>.dmg when a build made one.
+#     filled in (with the Gatekeeper steps), LICENSE.txt and the bundled
+#     uninstall.sh identical to the repository's, the .command executable
+#     and its "no" answer removing nothing;
+#   - a second test image made with --notarized: its Read Me has no
+#     Gatekeeper workarounds;
+#   - a failing hdiutil step shows hdiutil's reason and leaves no image;
+#   - the same checks on dist/EtherAudio-<version>.dmg when a build made
+#     one, plus its pkg identical to dist/EtherAudio-<version>.pkg. The dist
+#     image is skipped (with a note) when it is older than one of the files
+#     it is made from, i.e. those were edited after the last build.sh;
+#     EA_CHECK_DIST_DMG=1 checks it anyway, EA_CHECK_DIST_DMG=0 never.
 # Images are attached read-only with -nobrowse at a temporary mount point
-# and always detached. Nothing is installed or removed.
+# and always detached. An image that is already open (e.g. double-clicked
+# in Finder) is checked where it is and left open. Nothing is installed or
+# removed.
 #
 # Usage: macos/packaging/tests/test-dmg.sh
 
@@ -61,10 +70,21 @@ cleanup() {
 }
 trap cleanup EXIT
 
-# check_dmg LABEL DMG VERSION PKG_NAME EXPECT_ICON(1/0)
+# mounted_at DMG: prints where DMG is mounted if it is already attached
+# (hdiutil refuses a second attach), else nothing.
+mounted_at() {
+    local real
+    real="$(cd "$(dirname "$1")" && pwd -P)/$(basename "$1")"
+    hdiutil info 2>/dev/null | awk -F '\t' -v want="$real" '
+        /^=+$/ { cur = ""; next }
+        /^image-path[ \t]*: / { cur = $0; sub(/^image-path[ \t]*: /, "", cur); next }
+        cur == want && /^\/dev\// && NF >= 3 && $NF != "" { print $NF; exit }'
+}
+
+# check_dmg LABEL DMG VERSION PKG_NAME EXPECT_ICON(1/0) GATEKEEPER_STEPS(yes/no/any)
 check_dmg() {
-    local label="$1" dmg="$2" version="$3" pkg_name="$4" want_icon="$5"
-    local rc listing expected volname finfo out
+    local label="$1" dmg="$2" version="$3" pkg_name="$4" want_icon="$5" gk="$6"
+    local rc listing expected volname finfo out mnt own=1
 
     rc=0; hdiutil verify -quiet "$dmg" >/dev/null 2>&1 || rc=1
     expect "$label: verify" "$rc" "hdiutil verify failed"
@@ -75,20 +95,26 @@ check_dmg() {
     esac
     expect "$label: format" "$rc" "not a compressed (ULFO or UDZO) image"
 
-    MNT="$TMP/mnt-$label"
-    mkdir -p "$MNT"
-    if ! hdiutil attach -quiet -readonly -nobrowse -noautoopen -mountpoint "$MNT" "$dmg" 2>/dev/null; then
-        checks=$((checks + 1))
-        fail "$label: attach" "could not attach $dmg"
-        MNT=""
-        return
+    mnt="$(mounted_at "$dmg")"
+    if [ -n "$mnt" ]; then
+        own=0
+        echo "note: $dmg is already open at $mnt; checking it there and leaving it open"
+    else
+        mnt="$TMP/mnt-$label"
+        mkdir -p "$mnt"
+        if ! hdiutil attach -quiet -readonly -nobrowse -noautoopen -mountpoint "$mnt" "$dmg" 2>/dev/null; then
+            checks=$((checks + 1))
+            fail "$label: attach" "could not attach $dmg"
+            return
+        fi
+        MNT="$mnt"
     fi
 
-    volname="$(diskutil info -plist "$MNT" | plutil -extract VolumeName raw -o - - 2>/dev/null || true)"
+    volname="$(diskutil info -plist "$mnt" | plutil -extract VolumeName raw -o - - 2>/dev/null || true)"
     rc=0; [ "$volname" = "EtherAudio $version" ] || rc=1
     expect "$label: volume name" "$rc" "got '$volname', expected 'EtherAudio $version'"
 
-    listing="$(cd "$MNT" && find . -maxdepth 1 -not -name '.*' -print | sed 's|^\./||' | LC_ALL=C sort)"
+    listing="$(cd "$mnt" && find . -maxdepth 1 -not -name '.*' -print | sed 's|^\./||' | LC_ALL=C sort)"
     expected="$(printf '%s\n' "$pkg_name" "LICENSE.txt" "Read Me.txt" "Uninstall EtherAudio.command" | LC_ALL=C sort)"
     rc=0; [ "$listing" = "$expected" ] || rc=1
     expect "$label: visible items" "$rc" "got:
@@ -96,32 +122,50 @@ $listing
 expected:
 $expected"
 
-    rc=0; [ -x "$MNT/Uninstall EtherAudio.command" ] || rc=1
+    rc=0; [ -x "$mnt/Uninstall EtherAudio.command" ] || rc=1
     expect "$label: command executable" "$rc" "Uninstall EtherAudio.command is not executable"
-    rc=0; cmp -s "$MNT/Uninstall EtherAudio.command" "$PACKAGING_DIR/dmg/Uninstall EtherAudio.command" || rc=1
+    rc=0; cmp -s "$mnt/Uninstall EtherAudio.command" "$PACKAGING_DIR/dmg/Uninstall EtherAudio.command" || rc=1
     expect "$label: command content" "$rc" "differs from macos/packaging/dmg"
-    rc=0; cmp -s "$MNT/.bundled/uninstall.sh" "$PACKAGING_DIR/uninstall.sh" || rc=1
+    rc=0; cmp -s "$mnt/.bundled/uninstall.sh" "$PACKAGING_DIR/uninstall.sh" || rc=1
     expect "$label: bundled uninstall.sh" "$rc" "missing or differs from macos/packaging/uninstall.sh"
-    rc=0; cmp -s "$MNT/LICENSE.txt" "$REPO_ROOT/LICENSE" || rc=1
+    rc=0; cmp -s "$mnt/LICENSE.txt" "$REPO_ROOT/LICENSE" || rc=1
     expect "$label: LICENSE.txt" "$rc" "missing or differs from LICENSE"
 
     rc=0
-    grep -q "^EtherAudio $version\$" "$MNT/Read Me.txt" || rc=1
-    grep -qF "$pkg_name" "$MNT/Read Me.txt" || rc=1
-    grep -qF "/Volumes/EtherAudio $version/$pkg_name" "$MNT/Read Me.txt" || rc=1
-    grep -qF "Open Anyway" "$MNT/Read Me.txt" || rc=1
-    grep -qF "Uninstall EtherAudio" "$MNT/Read Me.txt" || rc=1
-    expect "$label: Read Me filled in" "$rc" "version, pkg name, install command, Open Anyway or uninstall step missing"
+    grep -q "^EtherAudio $version\$" "$mnt/Read Me.txt" || rc=1
+    grep -qF "$pkg_name" "$mnt/Read Me.txt" || rc=1
+    grep -qF "Uninstall EtherAudio" "$mnt/Read Me.txt" || rc=1
+    expect "$label: Read Me filled in" "$rc" "version, pkg name or uninstall step missing"
+    case "$gk" in
+        yes)
+            rc=0
+            grep -qF "not yet signed and notarized" "$mnt/Read Me.txt" || rc=1
+            grep -qF "sudo installer -target / -pkg" "$mnt/Read Me.txt" || rc=1
+            grep -qxF "   Then drag $pkg_name" "$mnt/Read Me.txt" || rc=1
+            expect "$label: Read Me Gatekeeper steps" "$rc" "the not-notarized section is missing or incomplete"
+            ;;
+        no)
+            rc=0
+            grep -qF "not yet signed" "$mnt/Read Me.txt" && rc=1
+            grep -qF "sudo installer" "$mnt/Read Me.txt" && rc=1
+            grep -qF "NOT OPENED" "$mnt/Read Me.txt" && rc=1
+            expect "$label: Read Me without Gatekeeper steps" "$rc" "a notarized build's Read Me still has the not-notarized section"
+            ;;
+    esac
+    if [ -n "${DIST_PKG_FOR_CMP:-}" ]; then
+        rc=0; cmp -s "$mnt/$pkg_name" "$DIST_PKG_FOR_CMP" || rc=1
+        expect "$label: pkg" "$rc" "the pkg on the image differs from $DIST_PKG_FOR_CMP (an image from an older build?)"
+    fi
     rc=0
-    grep -q '@[A-Z_]*@' "$MNT/Read Me.txt" && rc=1
-    grep -q '^#' "$MNT/Read Me.txt" && rc=1
-    LC_ALL=C grep -q $'\xe2\x80\x94' "$MNT/Read Me.txt" && rc=1
+    grep -q '@[A-Z_]*@' "$mnt/Read Me.txt" && rc=1
+    grep -q '^#' "$mnt/Read Me.txt" && rc=1
+    LC_ALL=C grep -q $'\xe2\x80\x94' "$mnt/Read Me.txt" && rc=1
     expect "$label: Read Me clean" "$rc" "placeholder, template comment or em dash left"
 
     if [ "$want_icon" -eq 1 ]; then
-        rc=0; [ -s "$MNT/.VolumeIcon.icns" ] || rc=1
+        rc=0; [ -s "$mnt/.VolumeIcon.icns" ] || rc=1
         expect "$label: volume icon file" "$rc" ".VolumeIcon.icns missing"
-        finfo="$(xattr -px com.apple.FinderInfo "$MNT" 2>/dev/null | tr -d ' \n' || true)"
+        finfo="$(xattr -px com.apple.FinderInfo "$mnt" 2>/dev/null | tr -d ' \n' || true)"
         case "$finfo" in
             # byte 8 = 0x04: kHasCustomIcon
             ????????????????04*) rc=0 ;;
@@ -132,7 +176,7 @@ $expected"
 
     # Answering "no" to the first question (or EtherAudio not installed on
     # this Mac) must end without running anything.
-    out="$(printf 'n\n\n\n' | /bin/bash "$MNT/Uninstall EtherAudio.command" 2>&1 || true)"
+    out="$(printf 'n\n\n\n' | /bin/bash "$mnt/Uninstall EtherAudio.command" 2>&1 || true)"
     case "$out" in
         *"Nothing was removed."*|*"is not installed on this Mac"*) rc=0 ;;
         *) rc=1 ;;
@@ -147,8 +191,10 @@ $out"
             ;;
     esac
 
-    hdiutil detach "$MNT" -quiet 2>/dev/null || hdiutil detach "$MNT" -force -quiet
-    MNT=""
+    if [ "$own" -eq 1 ]; then
+        hdiutil detach "$mnt" -quiet 2>/dev/null || hdiutil detach "$mnt" -force -quiet
+        MNT=""
+    fi
 }
 
 # --- Test image from a stand-in pkg -----------------------------------------------
@@ -171,12 +217,46 @@ fi
 
 if /bin/bash "$PACKAGING_DIR/make-dmg.sh" --pkg "$TEST_PKG" --version "$TEST_VERSION" \
     --output "$TMP/out/EtherAudio-$TEST_VERSION.dmg" ${ICON_ARGS[@]+"${ICON_ARGS[@]}"} >"$TMP/make-dmg.log" 2>&1; then
-    check_dmg test "$TMP/out/EtherAudio-$TEST_VERSION.dmg" "$TEST_VERSION" "EtherAudio-$TEST_VERSION.pkg" "$want_icon"
+    check_dmg test "$TMP/out/EtherAudio-$TEST_VERSION.dmg" "$TEST_VERSION" "EtherAudio-$TEST_VERSION.pkg" "$want_icon" yes
 else
     checks=$((checks + 1))
     fail "make-dmg" "make-dmg.sh failed:"
     cat "$TMP/make-dmg.log"
 fi
+
+# The same with --notarized (no icon, to keep it quick).
+if /bin/bash "$PACKAGING_DIR/make-dmg.sh" --pkg "$TEST_PKG" --version "$TEST_VERSION" --notarized \
+    --output "$TMP/out-notarized/EtherAudio-$TEST_VERSION.dmg" >"$TMP/make-dmg-n.log" 2>&1; then
+    check_dmg notarized "$TMP/out-notarized/EtherAudio-$TEST_VERSION.dmg" "$TEST_VERSION" "EtherAudio-$TEST_VERSION.pkg" 0 no
+else
+    checks=$((checks + 1))
+    fail "make-dmg --notarized" "make-dmg.sh failed:"
+    cat "$TMP/make-dmg-n.log"
+fi
+
+# A failing hdiutil step (here: convert into a folder it cannot write)
+# stops with hdiutil's own reason, without the deprecation warnings, and
+# leaves no image.
+mkdir -p "$TMP/readonly"
+chmod 555 "$TMP/readonly"
+rc=0
+out="$(/bin/bash "$PACKAGING_DIR/make-dmg.sh" --pkg "$TEST_PKG" --version "$TEST_VERSION" \
+    --output "$TMP/readonly/x.dmg" 2>&1)" && rc=1
+case "$out" in
+    *"hdiutil convert failed"*) ;;
+    *) rc=1 ;;
+esac
+case "$out" in
+    *"hdiutil: convert"*|*"convert failed -"*) ;;
+    *) rc=1 ;;
+esac
+case "$out" in
+    *"is deprecated"*) rc=1 ;;
+esac
+[ ! -e "$TMP/readonly/x.dmg" ] || rc=1
+expect "make-dmg error shown" "$rc" "expected hdiutil's reason and no image, got:
+$out"
+chmod 755 "$TMP/readonly"
 
 # Bad arguments are refused.
 checks=$((checks + 1))
@@ -193,11 +273,27 @@ fi
 # --- The built image, when there is one ------------------------------------------------
 
 DIST_DMG="${DIST_DIR:-$REPO_ROOT/dist}/EtherAudio-$VERSION.dmg"
-if [ -f "$DIST_DMG" ]; then
-    echo "checking $DIST_DMG"
-    check_dmg dist "$DIST_DMG" "$VERSION" "EtherAudio-$VERSION.pkg" 1
+DIST_PKG="${DIST_DIR:-$REPO_ROOT/dist}/EtherAudio-$VERSION.pkg"
+# newer_sources: the files the dist image is made from that changed after it.
+newer_sources() {
+    find "$PACKAGING_DIR/make-dmg.sh" "$PACKAGING_DIR/uninstall.sh" "$PACKAGING_DIR/dmg" \
+        "$REPO_ROOT/LICENSE" -type f -newer "$DIST_DMG" 2>/dev/null || true
+}
+if [ ! -f "$DIST_DMG" ]; then
+    echo "note: $DIST_DMG not built yet (macos/packaging/build.sh); checked the test images only"
+elif [ "${EA_CHECK_DIST_DMG:-}" = "0" ]; then
+    echo "note: EA_CHECK_DIST_DMG=0, $DIST_DMG not checked"
+elif [ "${EA_CHECK_DIST_DMG:-}" != "1" ] && [ -n "$(newer_sources)" ]; then
+    echo "note: $DIST_DMG is older than these files, so it is not checked"
+    echo "      (run macos/packaging/build.sh, or EA_CHECK_DIST_DMG=1 to check it anyway):"
+    newer_sources | sed "s|^$REPO_ROOT/|        |"
 else
-    echo "note: $DIST_DMG not built yet (macos/packaging/build.sh); checked the test image only"
+    echo "checking $DIST_DMG"
+    if [ -f "$DIST_PKG" ]; then
+        DIST_PKG_FOR_CMP="$DIST_PKG"
+    fi
+    check_dmg dist "$DIST_DMG" "$VERSION" "EtherAudio-$VERSION.pkg" 1 any
+    DIST_PKG_FOR_CMP=""
 fi
 
 echo "test-dmg: $checks checks, $failures failures"

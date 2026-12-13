@@ -491,6 +491,11 @@ volunteer gets it. Do not use a service machine.
       press Return to keep the settings, and enter the password. The menu
       bar icon, `/Applications/EtherAudio.app` and the EtherAudio device
       in Audio MIDI Setup are gone.
+- [ ] Double-click Uninstall EtherAudio once more. It lists the kept
+      settings and logs and asks only "Delete the leftover settings and
+      logs?". Answer `y` and enter the password. Sound on the Mac does not
+      stop, and `/Library/Application Support/EtherAudio` and
+      `/Library/Logs/EtherAudio` are gone.
 
 ### A9. Results
 

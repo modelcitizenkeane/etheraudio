@@ -114,8 +114,8 @@ before, and `--dmg --no-pkg` is refused).
 | Item | What it is |
 | --- | --- |
 | `EtherAudio-<version>.pkg` | the installer, byte for byte the one in `dist/` |
-| `Read Me.txt` | how to install, what Gatekeeper says while builds are not notarized and how to get past it, how to uninstall |
-| `Uninstall EtherAudio.command` | double-click: Terminal opens, it lists what it removes, asks to confirm and whether to delete the settings and logs, then runs the installed `uninstall.sh` with sudo (or the copy on the image, `.bundled/uninstall.sh`, if the installed one is missing) |
+| `Read Me.txt` | how to install, what Gatekeeper says while builds are not notarized and how to get past it (this section, between `#if not-notarized` and `#endif not-notarized` in `dmg/Read Me.txt`, is left out when `NOTARY_PROFILE` is set: `build.sh` passes `make-dmg.sh --notarized`), how to uninstall |
+| `Uninstall EtherAudio.command` | double-click: Terminal opens, it lists what it removes, asks to confirm and whether to delete the settings and logs, then runs the installed `uninstall.sh` with sudo (or the copy on the image, `.bundled/uninstall.sh`, if the installed one is missing). When EtherAudio is gone but settings or logs kept by an earlier uninstall are left, it lists them and asks only whether to delete them (`uninstall.sh --purge`, no Core Audio restart). It prints its own closing notes, in plain words, and passes `--no-notes` to an uninstaller that knows it |
 | `LICENSE.txt` | the MPL 2.0 license |
 
 The volume icon is the app's `AppIcon.icns` (made from the brand kit by
@@ -130,7 +130,12 @@ folder, attached with `-nobrowse` (it never shows in Finder) only to set the
 icon flag, converted to ULFO (LZFSE compression, macOS 10.11 and later) and
 checked with `hdiutil verify`. On macOS 27 `hdiutil` prints deprecation
 warnings that point to `diskutil image`; `make-dmg.sh` keeps `hdiutil`,
-which works on every supported macOS from 15 on, and runs it with `-quiet`.
+which works on every supported macOS from 15 on. Its output goes to a log
+that is shown, without those warnings, only when a step fails, followed by
+`make-dmg.sh: error: hdiutil <step> failed`. A failed run leaves no image
+behind, and `build.sh` deletes the previous pkg and disk image of the same
+version before it makes the new pkg, so `dist/` never holds a disk image
+with an older pkg on it.
 
 To look inside without Finder:
 
@@ -155,6 +160,18 @@ installs without a prompt after someone copies it off the image, even
 offline. Then the image is signed, notarized and stapled, so the download
 itself opens without a warning.
 
+With `NOTARY_PROFILE`, `build.sh` then checks what a volunteer's Mac will
+check, and stops unless each says `accepted` with `source=Notarized
+Developer ID` (`xcrun stapler validate` alone only shows that a ticket is
+attached, and `codesign --verify` says nothing about Gatekeeper):
+
+- after the pkg is stapled: `spctl --assess -vv --type install` on the pkg;
+- after the disk image is stapled: `spctl --assess -vv --type open
+  --context context:primary-signature` on the disk image;
+- then it attaches the disk image read-only and checks the pkg on it: the
+  same bytes as `dist/`'s pkg, `pkgutil --check-signature`, `xcrun stapler
+  validate` and `spctl --assess -vv --type install`.
+
 What still needs an Apple Developer ID (a paid Apple Developer Program
 membership): the two certificates, "Developer ID
 Application" (code and disk image) and "Developer ID Installer" (pkg), in
@@ -170,10 +187,22 @@ Tests for the disk image and the installer pages:
 `tests/test-dmg.sh` (macOS only, skips elsewhere) makes a test image from a
 stand-in pkg, attaches it read-only and checks the volume name, the items,
 the volume icon flag, the Read Me and that answering "no" in the uninstaller
-removes nothing; it checks `dist/EtherAudio-<version>.dmg` the same way when
-a build made one. `tests/test-installer-pages.sh` (any OS) checks
-`distribution.xml`, the welcome and conclusion pages, the disk image texts
-and the order of notarization in `build.sh`.
+removes nothing; a second test image made with `--notarized` must have no
+Gatekeeper workarounds in its Read Me, and a failing `hdiutil` step must
+show its reason and leave no image. It checks `dist/EtherAudio-<version>.dmg`
+the same way (and that its pkg is `dist/`'s pkg) when a build made one,
+unless the image is older than a file it is made from (then it prints a
+note and skips it until the next `build.sh`; `EA_CHECK_DIST_DMG=1` checks it
+anyway, `EA_CHECK_DIST_DMG=0` never). An image that is already open, for
+example double-clicked in Finder, is checked where it is and left open.
+`tests/test-installer-pages.sh` (any OS) checks `distribution.xml`, the
+welcome and conclusion pages, the disk image texts and the order of
+notarization and Gatekeeper checks in `build.sh`.
+`tests/test-uninstall-flows.sh` (any OS) runs copies of the `.command` and
+`uninstall.sh` with their paths moved into a temporary folder and the macOS
+tools replaced by stand-ins: nothing installed, only leftovers, keep or
+delete the settings, an older uninstaller without `--no-notes`, and
+`uninstall.sh` keeping its own copy only with kept settings.
 
 Tests (bash and python3, run on any OS; `tests/run-all.sh` runs them all):
 `tests/test-gatekeeper-note.sh` checks the not-notarized reminder that
@@ -189,9 +218,13 @@ cleanly on a system other than macOS.
 The Read Me on the disk image has the short version of this for
 volunteers. On the image, the pkg is on a read-only volume, so method 2
 below works only after copying the pkg off the image (to the Desktop, for
-example); methods 1 and 3 work from the image as it is:
-`sudo installer -pkg "/Volumes/EtherAudio 0.0.2-alpha.2/EtherAudio-0.0.2-alpha.2.pkg" -target /`.
-The same "Open Anyway" step applies if macOS blocks `Uninstall EtherAudio`.
+example); methods 1 and 3 work from the image as it is. For method 1 the
+Read Me has the volunteer type `sudo installer -target / -pkg ` and drag
+the pkg from the disk image window into Terminal, which fills in the real
+path: when a volume with the same name is already mounted, macOS mounts
+the image at `/Volumes/EtherAudio <version> 1`, so a fixed path could
+install from the wrong copy. The same "Open Anyway" step applies if macOS
+blocks `Uninstall EtherAudio`.
 
 Gatekeeper blocks any pkg that is not notarized (unsigned, or signed with a
 Developer ID Installer identity but not notarized) when it carries the
@@ -265,7 +298,13 @@ sudo "/Library/Application Support/EtherAudio/uninstall.sh" --purge    # also co
 
 The script unloads the daemon, quits the app, deletes the installed files,
 runs `pkgutil --forget` for every `church.thebarn.etheraudio.*` receipt and
-restarts coreaudiod. `--purge` also deletes
+restarts coreaudiod. Without `--purge`, when it keeps the configuration or
+the logs it also keeps its own installed copy, so the command above with
+`--purge` can delete them later; with nothing to keep it removes itself and
+the folder. When only kept files are left (EtherAudio itself is gone), it
+does not restart coreaudiod. `--no-notes` leaves out the closing notes
+about Login Items (the disk image's uninstaller prints its own).
+`--purge` also deletes
 `/Library/Application Support/EtherAudio` (configuration), `/Library/Logs/EtherAudio`
 and the app's preferences (`defaults` domain `church.thebarn.etheraudio.app`:
 routing window frame, the Open at Login first-launch flag and the path of

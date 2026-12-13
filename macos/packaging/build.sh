@@ -19,9 +19,11 @@
 #   5. sign     SIGN_ID (Developer ID Application) or ad-hoc "-"
 #   6. package  pkgbuild (scripts, non-relocatable bundles) + productbuild
 #               (welcome, license and conclusion pages, brand icon background)
-#   7. notarize optional: xcrun notarytool submit --wait, xcrun stapler staple
+#   7. notarize optional: xcrun notarytool submit --wait, xcrun stapler staple,
+#               then spctl must accept the pkg as notarized Developer ID
 #   8. dmg      make-dmg.sh puts the (stapled) pkg on the disk image; codesign
-#               it with a real SIGN_ID; optional: notarize and staple it too
+#               it with a real SIGN_ID; optional: notarize and staple it too,
+#               then spctl must accept the dmg and the pkg copy on it
 #
 # Order with NOTARY_PROFILE: the pkg is notarized and stapled first, so the
 # copy on the disk image carries its own ticket (it still installs after it
@@ -231,6 +233,61 @@ notarize() {
     xcrun stapler validate "$1"
 }
 
+# gatekeeper_accepted SPCTL_OUTPUT: true when the output of `spctl --assess
+# -vv` says the file is accepted as notarized Developer ID, which is what a
+# volunteer's Mac checks. Tested by tests/test-gatekeeper-note.sh.
+gatekeeper_accepted() {
+    case "$1" in
+        *": accepted"*) ;;
+        *) return 1 ;;
+    esac
+    case "$1" in
+        *"source=Notarized Developer ID"*) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+# assess_gatekeeper FILE SPCTL_OPTIONS...: runs the Gatekeeper assessment
+# (stapler validate only shows that a ticket is attached) and stops the
+# build unless FILE is accepted as notarized Developer ID.
+assess_gatekeeper() {
+    local file="$1" out
+    shift
+    out="$(spctl --assess -vv "$@" "$file" 2>&1 || true)"
+    printf '%s\n' "$out" | sed 's/^/    /'
+    gatekeeper_accepted "$out" \
+        || die "Gatekeeper does not accept $(basename "$file") as notarized Developer ID (spctl --assess -vv $*)"
+}
+
+# check_pkg_on_dmg: attaches the finished disk image read-only and checks
+# that the pkg on it is the stapled one in dist/ and that Gatekeeper
+# accepts that copy too.
+check_pkg_on_dmg() {
+    local mnt copy out problem=""
+    mnt="$(mktemp -d "${TMPDIR:-/tmp}/etheraudio-dmg-check.XXXXXX")"
+    if ! hdiutil attach -readonly -nobrowse -noautoopen -mountpoint "$mnt" "$PRODUCT_DMG" >/dev/null 2>&1; then
+        rmdir "$mnt" 2>/dev/null || true
+        die "could not attach $PRODUCT_DMG to check the pkg on it"
+    fi
+    copy="$mnt/$(basename "$PRODUCT_PKG")"
+    step "Checking the pkg on the disk image"
+    if ! cmp -s "$copy" "$PRODUCT_PKG"; then
+        problem="the pkg on the disk image differs from $PRODUCT_PKG"
+    elif ! pkgutil --check-signature "$copy"; then
+        problem="pkgutil --check-signature failed for the pkg on the disk image"
+    elif ! xcrun stapler validate "$copy"; then
+        problem="the pkg on the disk image has no stapled ticket"
+    else
+        out="$(spctl --assess -vv --type install "$copy" 2>&1 || true)"
+        printf '%s\n' "$out" | sed 's/^/    /'
+        gatekeeper_accepted "$out" \
+            || problem="Gatekeeper does not accept the pkg on the disk image as notarized Developer ID"
+    fi
+    hdiutil detach "$mnt" -quiet 2>/dev/null || hdiutil detach "$mnt" -force -quiet 2>/dev/null || true
+    rmdir "$mnt" 2>/dev/null || true
+    [ -z "$problem" ] || die "$problem"
+}
+
 # --- Version -------------------------------------------------------------------
 
 VERSION="$(workspace_version "$REPO_ROOT/Cargo.toml")" \
@@ -294,6 +351,7 @@ fi
 if [ -n "$NOTARY_PROFILE" ] && [ "$MAKE_PKG" -eq 1 ]; then
     [ "$SIGN_ID" != "-" ] || die "NOTARY_PROFILE is set but SIGN_ID is ad-hoc; notarization needs a Developer ID Application identity"
     [ -n "$INSTALLER_SIGN_ID" ] || die "NOTARY_PROFILE is set but INSTALLER_SIGN_ID is empty; notarization needs a signed installer"
+    require_tool spctl "It ships with macOS (/usr/sbin/spctl)."
 fi
 
 JOBS="$(sysctl -n hw.ncpu 2>/dev/null || echo 4)"
@@ -497,7 +555,9 @@ sed -e "s|@VERSION@|$VERSION|g" \
     -e "s|@COMPONENT_PKG@|$COMPONENT_PKG|g" \
     "$PACKAGING_DIR/distribution.xml" > "$BUILD_DIR/distribution.xml"
 
-rm -f "$PRODUCT_PKG"
+# The old disk image of this version goes too: it holds the old pkg, and
+# with --no-dmg or a failed notarization nothing would replace it.
+rm -f "$PRODUCT_PKG" "$PRODUCT_DMG"
 if [ -n "$INSTALLER_SIGN_ID" ]; then
     productbuild \
         --distribution "$BUILD_DIR/distribution.xml" \
@@ -521,6 +581,7 @@ fi
 # its stapled ticket.
 if [ -n "$NOTARY_PROFILE" ]; then
     notarize "$PRODUCT_PKG"
+    assess_gatekeeper "$PRODUCT_PKG" --type install
 fi
 
 # --- 8. Disk image -------------------------------------------------------------
@@ -529,6 +590,10 @@ if [ "$MAKE_DMG" -eq 1 ]; then
     step "Building disk image $(basename "$PRODUCT_DMG")"
     VOLUME_ICON="$ROOT_DIR/$REL_APP/Contents/Resources/AppIcon.icns"
     dmg_flags=(--pkg "$PRODUCT_PKG" --version "$VERSION" --output "$PRODUCT_DMG")
+    if [ -n "$NOTARY_PROFILE" ]; then
+        # The Read Me then leaves out how to get past Gatekeeper.
+        dmg_flags+=(--notarized)
+    fi
     if [ -f "$VOLUME_ICON" ]; then
         dmg_flags+=(--icon "$VOLUME_ICON")
     else
@@ -545,6 +610,8 @@ if [ "$MAKE_DMG" -eq 1 ]; then
     fi
     if [ -n "$NOTARY_PROFILE" ]; then
         notarize "$PRODUCT_DMG"
+        assess_gatekeeper "$PRODUCT_DMG" --type open --context context:primary-signature
+        check_pkg_on_dmg
     fi
 fi
 

@@ -10,7 +10,11 @@
 # config.json, plus the config.json.v1-backup* copy the 0.0.2 engine makes
 # when it migrates a 0.0.1 file and any config.json.bad-* files) and the
 # engine log are kept unless --purge is given; --purge also deletes the
-# app's preferences of the user logged in at the console.
+# app's preferences of the user logged in at the console. When settings or
+# logs are kept, the installed copy of this script is kept with them, so
+# running it again with --purge deletes them later. Core Audio is restarted
+# only when EtherAudio itself was found (not when only kept settings and
+# logs are left).
 #
 # Installed copy: /Library/Application Support/EtherAudio/uninstall.sh
 #
@@ -18,6 +22,8 @@
 #   --purge        also delete the configuration (and its backups), the logs
 #                  and the console user's app preferences
 #   -y, --yes      do not ask for confirmation
+#   --no-notes     leave out the closing notes about Login Items (the disk
+#                  image's "Uninstall EtherAudio" prints its own)
 #   -h, --help     show this help
 #
 # Asks for your password via sudo when not run as root.
@@ -36,6 +42,9 @@ LOG_DIR="/Library/Logs/EtherAudio"
 
 PURGE=0
 ASSUME_YES=0
+NOTES=1
+# Set to 1 when any part of EtherAudio (not just kept settings) is found.
+FOUND=0
 
 usage() {
     sed -n '/^# Usage:/,/^#   -h, --help/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
@@ -58,6 +67,7 @@ while [ $# -gt 0 ]; do
     case "$1" in
         --purge) PURGE=1 ;;
         -y|--yes) ASSUME_YES=1 ;;
+        --no-notes) NOTES=0 ;;
         -h|--help) usage; exit 0 ;;
         *) die "unknown option: $1 (see --help)" ;;
     esac
@@ -83,17 +93,17 @@ fi
 
 if [ "$(id -u)" -ne 0 ]; then
     log "Re-running with sudo"
-    if [ "$PURGE" -eq 1 ]; then
-        exec sudo /bin/bash "${BASH_SOURCE[0]}" --yes --purge
-    else
-        exec sudo /bin/bash "${BASH_SOURCE[0]}" --yes
-    fi
+    again=(--yes)
+    [ "$PURGE" -eq 0 ] || again+=(--purge)
+    [ "$NOTES" -eq 1 ] || again+=(--no-notes)
+    exec sudo /bin/bash "${BASH_SOURCE[0]}" "${again[@]}"
 fi
 
 # --- From here on we are root. --------------------------------------------------
 
 # Engine daemon.
 if launchctl print "system/$LABEL" >/dev/null 2>&1; then
+    FOUND=1
     log "Stopping engine daemon $LABEL"
     launchctl bootout "system/$LABEL" 2>/dev/null || warn "launchctl bootout failed"
     i=0
@@ -107,6 +117,7 @@ fi
 
 # Menu bar app.
 if pkill -x EtherAudio >/dev/null 2>&1; then
+    FOUND=1
     log "Quit EtherAudio.app"
 fi
 
@@ -146,34 +157,51 @@ remove() {
 }
 
 log "Removing files"
+for path in "$PLIST" "$DRIVER" "$APP" "$ENGINE"; do
+    if [ -e "$path" ] || [ -L "$path" ]; then
+        FOUND=1
+    fi
+done
 remove "$PLIST"
 remove "$DRIVER"
 remove "$APP"
 remove "$ENGINE"
-# Deleting the running script is safe: bash keeps the open file.
-remove "$SELF_COPY"
 
 if [ "$PURGE" -eq 1 ]; then
+    # Deleting the running script is safe: bash keeps the open file.
     remove "$SUPPORT_DIR"
     remove "$LOG_DIR"
     forget_app_prefs
 else
+    kept=0
     if [ -f "$CONFIG" ]; then
         echo "    keeping $CONFIG"
+        kept=1
     fi
     for backup in "$CONFIG".v1-backup* "$CONFIG".bad-*; do
-        [ -e "$backup" ] && echo "    keeping $backup"
+        if [ -e "$backup" ]; then
+            echo "    keeping $backup"
+            kept=1
+        fi
     done
     if [ -d "$LOG_DIR" ]; then
         echo "    keeping $LOG_DIR"
+        kept=1
     fi
-    # Remove the support directory only if nothing (e.g. config) is left.
-    rmdir "$SUPPORT_DIR" 2>/dev/null || true
+    if [ "$kept" -eq 1 ] && [ -f "$SELF_COPY" ]; then
+        # Kept with the settings, so they can be deleted later with --purge.
+        echo "    keeping $SELF_COPY (it can delete the kept files later)"
+    else
+        remove "$SELF_COPY"
+        # Remove the support directory only if nothing is left in it.
+        rmdir "$SUPPORT_DIR" 2>/dev/null || true
+    fi
 fi
 
 # Installer receipts (church.thebarn.etheraudio.*).
 receipts="$(pkgutil --pkgs 2>/dev/null | grep '^church\.thebarn\.etheraudio\.' || true)"
 if [ -n "$receipts" ]; then
+    FOUND=1
     log "Forgetting installer receipts"
     while IFS= read -r pkg; do
         [ -n "$pkg" ] || continue
@@ -184,11 +212,18 @@ $receipts
 EOF
 fi
 
-# Core Audio drops the device once it reloads without the plug-in.
-log "Restarting coreaudiod"
-killall coreaudiod 2>/dev/null || warn "coreaudiod was not running"
+# Core Audio drops the device once it reloads without the plug-in. When
+# only kept settings and logs were left, there is no device to drop, so
+# sound on this Mac is not interrupted.
+if [ "$FOUND" -eq 1 ]; then
+    log "Restarting coreaudiod"
+    killall coreaudiod 2>/dev/null || warn "coreaudiod was not running"
+    log "EtherAudio has been removed."
+else
+    log "EtherAudio itself was not installed; Core Audio was not restarted."
+fi
 
-log "EtherAudio has been removed."
+[ "$NOTES" -eq 1 ] || exit 0
 
 # The app registers itself as a per-user login item (SMAppService). Root
 # cannot remove another user's login item; without the app it launches

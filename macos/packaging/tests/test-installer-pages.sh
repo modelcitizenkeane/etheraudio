@@ -11,10 +11,15 @@
 #   - welcome.html and conclusion.html exist, parse, and say what gets
 #     installed, that Core Audio restarts and audio stops for a moment,
 #     where the menu bar icon is and how to uninstall;
-#   - the Read Me template and the uninstall .command say what they must;
+#   - the Read Me template and the uninstall .command say what they must,
+#     and the Read Me's not-notarized section is marked so make-dmg.sh
+#     --notarized can leave it out;
 #   - none of these user-facing texts has an em dash (U+2014);
-#   - build.sh notarizes the pkg before it makes the dmg, and the dmg
+#   - build.sh notarizes the pkg before it makes the dmg, checks both with
+#     Gatekeeper (spctl), removes an old dmg with the old pkg, and the dmg
 #     options are wired up.
+# A missing line in a grep-based check prints a FAIL line (never a silent
+# exit through set -e).
 #
 # Usage: macos/packaging/tests/test-installer-pages.sh
 
@@ -119,13 +124,42 @@ expect_contains "conclusion: menu bar icon" "$RES/conclusion.html" "in the menu 
 expect_contains "conclusion: engine help" "$RES/conclusion.html" "Allow in the Background"
 expect_contains "conclusion: uninstall item" "$RES/conclusion.html" "Uninstall EtherAudio"
 expect_contains "conclusion: uninstall command" "$RES/conclusion.html" 'sudo "/Library/Application Support/EtherAudio/uninstall.sh"'
+expect_contains "conclusion: login fallback" "$RES/conclusion.html" "If it does not, open EtherAudio from Applications and turn on <b>Open at Login</b>"
 
 # --- Disk image texts -------------------------------------------------------------------
 
-for needle in "@VERSION@" "@PKG@" '/Volumes/@VOLUME@/@PKG@' "Open Anyway" "Privacy & Security" \
-    "Core Audio restarts" "Uninstall EtherAudio" "/Library/Application Support/EtherAudio/uninstall.sh" "LICENSE.txt"; do
+for needle in "@VERSION@" "@PKG@" "sudo installer -target / -pkg" "drag @PKG@" \
+    "Open Anyway" "Privacy & Security" "Core Audio restarts" "Uninstall EtherAudio" \
+    "\"Uninstall EtherAudio\" again: it offers to delete what is left" "/Library/Application Support/EtherAudio/uninstall.sh" \
+    "turn on Open at Login" "LICENSE.txt"; do
     expect_contains "Read Me template" "$README_TEMPLATE" "$needle"
 done
+# The Read Me does not depend on where macOS mounts the image ("... 1" when
+# a volume of that name is already mounted).
+checks=$((checks + 1))
+if grep -q '/Volumes/' "$README_TEMPLATE"; then
+    failures=$((failures + 1))
+    echo "FAIL [Read Me template]: names a /Volumes path"
+fi
+# The not-notarized section: one begin and one end marker, in that order,
+# around the Gatekeeper workarounds; the uninstall part stays outside.
+nn_begin="$(grep -n -x '#if not-notarized' "$README_TEMPLATE" | cut -d: -f1 || true)"
+nn_end="$(grep -n -x '#endif not-notarized' "$README_TEMPLATE" | cut -d: -f1 || true)"
+not_signed="$(grep -n 'not yet signed and notarized' "$README_TEMPLATE" | cut -d: -f1 || true)"
+installer_cmd="$(grep -n 'sudo installer -target / -pkg' "$README_TEMPLATE" | cut -d: -f1 || true)"
+uninstall_head="$(grep -n -x 'UNINSTALL' "$README_TEMPLATE" | cut -d: -f1 || true)"
+checks=$((checks + 1))
+ok=1
+case "$nn_begin|$nn_end|$not_signed|$installer_cmd|$uninstall_head" in
+    *[!0-9\|]*|\|*|*\||*\|\|*) ;;  # a marker is missing or repeated
+    *) if [ "$nn_begin" -lt "$not_signed" ] && [ "$installer_cmd" -lt "$nn_end" ] \
+           && [ "$nn_end" -lt "$uninstall_head" ]; then ok=0; fi ;;
+esac
+if [ "$ok" -ne 0 ]; then
+    failures=$((failures + 1))
+    echo "FAIL [Read Me template]: expected one '#if not-notarized' ... '#endif not-notarized' section" \
+        "around the Gatekeeper steps, before UNINSTALL; got lines '$nn_begin' '$not_signed' '$installer_cmd' '$nn_end' '$uninstall_head'"
+fi
 # Every line of the license header starts with '#' (make-dmg.sh removes them).
 expect_eq "Read Me header" "$(sed -n '1,3p' "$README_TEMPLATE" | grep -c '^#')" "3"
 
@@ -134,18 +168,27 @@ for needle in \
     'INSTALLED_UNINSTALLER="/Library/Application Support/EtherAudio/uninstall.sh"' \
     'BUNDLED_UNINSTALLER="$HERE/.bundled/uninstall.sh"' \
     'if ! ask "Remove EtherAudio now?"; then' \
-    'sudo /bin/bash "$UNINSTALLER" --yes --purge' \
-    'sudo /bin/bash "$UNINSTALLER" --yes' \
+    'if ! ask "Delete the leftover settings and logs?"; then' \
+    'sudo /bin/bash "$UNINSTALLER" "${args[@]}"' \
+    'args+=(--no-notes)' \
     "Core Audio restarts"; do
     expect_contains "uninstall command" "$COMMAND" "$needle"
 done
-# The confirmation comes before the first sudo.
-ask_line="$(grep -n 'ask "Remove EtherAudio now?"' "$COMMAND" | head -n 1 | cut -d: -f1)"
-sudo_line="$(grep -n '^[[:space:]]*sudo ' "$COMMAND" | head -n 1 | cut -d: -f1)"
+# Both confirmations come before the first sudo.
+for question in 'ask "Remove EtherAudio now?"' 'ask "Delete the leftover settings and logs?"'; do
+    ask_line="$(grep -n -F "$question" "$COMMAND" | head -n 1 | cut -d: -f1 || true)"
+    sudo_line="$(grep -n '^[[:space:]]*sudo ' "$COMMAND" | head -n 1 | cut -d: -f1 || true)"
+    checks=$((checks + 1))
+    if [ -z "$ask_line" ] || [ -z "$sudo_line" ] || [ "$ask_line" -ge "$sudo_line" ]; then
+        failures=$((failures + 1))
+        echo "FAIL [uninstall command]: confirmation '$question' (line $ask_line) must come before sudo (line $sudo_line)"
+    fi
+done
+# The volunteer never sees a command-line flag in the window's own text.
 checks=$((checks + 1))
-if [ -z "$ask_line" ] || [ -z "$sudo_line" ] || [ "$ask_line" -ge "$sudo_line" ]; then
+if grep -n '^[[:space:]]*echo .*--' "$COMMAND"; then
     failures=$((failures + 1))
-    echo "FAIL [uninstall command]: confirmation (line $ask_line) must come before sudo (line $sudo_line)"
+    echo "FAIL [uninstall command]: an echo shows a command-line option"
 fi
 
 # --- No em dashes in user-facing text ---------------------------------------------------
@@ -166,23 +209,45 @@ for needle in \
     'PRODUCT_DMG="$DIST_DIR/EtherAudio-$VERSION.dmg"' \
     '--dmg) MAKE_DMG=1; DMG_REQUESTED=1 ;;' \
     '--no-dmg) MAKE_DMG=0 ;;' \
-    '"$PACKAGING_DIR/make-dmg.sh"'; do
+    '"$PACKAGING_DIR/make-dmg.sh"' \
+    'rm -f "$PRODUCT_PKG" "$PRODUCT_DMG"' \
+    'dmg_flags+=(--notarized)' \
+    'require_tool spctl'; do
     expect_contains "build.sh dmg" "$BUILD_SH" "$needle"
 done
+# line_of PATTERN: first line of build.sh matching the extended regex, or empty.
+line_of() {
+    grep -n -E -e "$1" "$BUILD_SH" | head -n 1 | cut -d: -f1 || true
+}
 # shellcheck disable=SC2016
-pkg_notarize="$(grep -n '^    notarize "$PRODUCT_PKG"$' "$BUILD_SH" | cut -d: -f1)"
+pkg_notarize="$(line_of '^    notarize "\$PRODUCT_PKG"$')"
 # shellcheck disable=SC2016
-make_dmg="$(grep -n 'make-dmg.sh" "${dmg_flags' "$BUILD_SH" | cut -d: -f1)"
+pkg_assess="$(line_of '^    assess_gatekeeper "\$PRODUCT_PKG" --type install$')"
 # shellcheck disable=SC2016
-dmg_sign="$(grep -n 'codesign --force --sign "$SIGN_ID" --timestamp "$PRODUCT_DMG"' "$BUILD_SH" | cut -d: -f1)"
+dmg_notarized_flag="$(line_of '^        dmg_flags\+=\(--notarized\)$')"
 # shellcheck disable=SC2016
-dmg_notarize="$(grep -n '^        notarize "$PRODUCT_DMG"$' "$BUILD_SH" | cut -d: -f1)"
+make_dmg="$(line_of 'make-dmg.sh" "\$\{dmg_flags')"
+# shellcheck disable=SC2016
+dmg_sign="$(line_of 'codesign --force --sign "\$SIGN_ID" --timestamp "\$PRODUCT_DMG"')"
+# shellcheck disable=SC2016
+dmg_notarize="$(line_of '^        notarize "\$PRODUCT_DMG"$')"
+# shellcheck disable=SC2016
+dmg_assess="$(line_of '^        assess_gatekeeper "\$PRODUCT_DMG" --type open --context context:primary-signature$')"
+pkg_on_dmg="$(line_of '^        check_pkg_on_dmg$')"
+order="$pkg_notarize $pkg_assess $dmg_notarized_flag $make_dmg $dmg_sign $dmg_notarize $dmg_assess $pkg_on_dmg"
 checks=$((checks + 1))
-if [ -z "$pkg_notarize" ] || [ -z "$make_dmg" ] || [ -z "$dmg_sign" ] || [ -z "$dmg_notarize" ] \
-    || [ "$pkg_notarize" -ge "$make_dmg" ] || [ "$make_dmg" -ge "$dmg_sign" ] || [ "$dmg_sign" -ge "$dmg_notarize" ]; then
+ok=0
+prev=0
+for n in $order; do
+    if [ "$n" -le "$prev" ]; then ok=1; fi
+    prev="$n"
+done
+[ "$(echo "$order" | wc -w | tr -d ' ')" -eq 8 ] || ok=1
+if [ "$ok" -ne 0 ]; then
     failures=$((failures + 1))
-    echo "FAIL [order]: expected pkg notarize < make-dmg < dmg codesign < dmg notarize, got lines" \
-        "'$pkg_notarize' '$make_dmg' '$dmg_sign' '$dmg_notarize'"
+    echo "FAIL [order]: expected pkg notarize < pkg spctl < --notarized flag < make-dmg < dmg codesign" \
+        "< dmg notarize < dmg spctl < pkg-on-dmg check, got lines" \
+        "'$pkg_notarize' '$pkg_assess' '$dmg_notarized_flag' '$make_dmg' '$dmg_sign' '$dmg_notarize' '$dmg_assess' '$pkg_on_dmg'"
 fi
 
 echo "test-installer-pages: $checks checks, $failures failures"

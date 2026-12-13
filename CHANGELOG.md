@@ -19,10 +19,11 @@ Changed since alpha.1:
 - Checklist A8: read lost/late before running `sample`, which itself causes late packets.
 
 Added after the alpha.2 build (branch `packaging-dmg`; in the next 0.0.2 build):
-- Download disk image `EtherAudio-<version>.dmg`, made by `build.sh` after the pkg (`--no-dmg` to skip). Volume "EtherAudio <version>" with the brand app icon. It holds the pkg (still the installer), a Read Me (install, getting past Gatekeeper while builds are not notarized, uninstall), "Uninstall EtherAudio" (double-click: says what it removes, asks first, then runs the uninstaller with sudo) and the license. Compressed (ULFO), checked with `hdiutil verify`.
-- With a real `SIGN_ID` the disk image is signed; with `NOTARY_PROFILE` the pkg is notarized and stapled first, then the disk image.
+- Download disk image `EtherAudio-<version>.dmg`, made by `build.sh` after the pkg (`--no-dmg` to skip). Volume "EtherAudio <version>" with the brand app icon. It holds the pkg (still the installer), a Read Me (install, getting past Gatekeeper while builds are not notarized, left out of a notarized build, uninstall), "Uninstall EtherAudio" (double-click: says what it removes, asks first, then runs the uninstaller with sudo; when only settings and logs from an earlier uninstall are left, it offers to delete those) and the license. Compressed (ULFO), checked with `hdiutil verify`. A failing `hdiutil` step shows its reason; `build.sh` deletes the old disk image with the old pkg.
+- With a real `SIGN_ID` the disk image is signed; with `NOTARY_PROFILE` the pkg is notarized and stapled first, then the disk image, and `build.sh` stops unless Gatekeeper (`spctl`) accepts the pkg, the disk image and the pkg on the disk image as notarized Developer ID.
+- `uninstall.sh` keeps its installed copy when it keeps the settings or logs (so `--purge` can delete them later), does not restart Core Audio when only those were left, and has `--no-notes`.
 - The installer has a welcome page (what gets installed, Core Audio restarts and sound stops for a moment) and a conclusion page (where the menu bar icon is, how to uninstall), with the brand icon at the bottom left.
-- Tests: `test-dmg.sh` (builds and checks a test disk image on macOS, skips elsewhere) and `test-installer-pages.sh`.
+- Tests: `test-dmg.sh` (builds and checks test disk images on macOS, skips elsewhere), `test-installer-pages.sh` and `test-uninstall-flows.sh`.
 
 Known, planned for 0.0.3: fewer wake-ups (CPU target), heavy routing churn disturbing other streams, memory growth under churn, lost counter inflated by a misbehaving sender, a list view as an alternative to the grid, and a per-minute late-packet history (routing page, `etheraudio status`, API) so periodic spikes from power saving or a weak network adapter show as a pattern.
 

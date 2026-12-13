@@ -6,8 +6,10 @@
 # Runs every packaging test (Linux or macOS, bash 3.2+): the test-*.sh
 # scripts in this directory, plus `bash -n` on every packaging and app
 # script and, when shellcheck is installed, shellcheck on them.
-# test-dmg.sh builds and attaches a small test disk image on macOS and
-# skips on other systems.
+# test-dmg.sh builds and attaches small test disk images on macOS and
+# skips on other systems; it checks dist/EtherAudio-<version>.dmg only when
+# that is newer than the files it is made from (EA_CHECK_DIST_DMG=1 checks
+# it anyway, EA_CHECK_DIST_DMG=0 never).
 #
 # Usage: macos/packaging/tests/run-all.sh
 
