@@ -13,11 +13,15 @@ x86_64-apple-darwin`) and CMake.
 
 | File | Purpose |
 | --- | --- |
-| `build.sh` | builds engine, driver and app, stages, signs, makes `dist/EtherAudio-<version>.pkg` (version from `Cargo.toml`, e.g. `0.0.2-alpha.2`) |
+| `build.sh` | builds engine, driver and app, stages, signs, makes `dist/EtherAudio-<version>.pkg` (version from `Cargo.toml`, e.g. `0.0.2-alpha.2`) and the download `dist/EtherAudio-<version>.dmg` |
+| `make-dmg.sh` | puts the pkg, Read Me, uninstaller and license on the disk image (run by `build.sh`) |
+| `dmg/Read Me.txt` | template for the Read Me on the disk image (install, Gatekeeper, uninstall) |
+| `dmg/Uninstall EtherAudio.command` | the double-click uninstaller on the disk image |
 | `install-dev.sh` | installs the staged build without a pkg (developer machines) |
 | `uninstall.sh` | removes EtherAudio (also installed to `/Library/Application Support/EtherAudio/uninstall.sh`) |
 | `church.thebarn.etheraudio.engine.plist` | launchd daemon for `etheraudiod` |
-| `distribution.xml` | productbuild distribution (title, MPL license, macOS 15+, arm64/x86_64) |
+| `distribution.xml` | productbuild distribution (title, welcome, MPL license and conclusion pages, brand icon background, macOS 15+, arm64/x86_64) |
+| `resources/welcome.html`, `resources/conclusion.html` | the installer's first and last pages |
 | `scripts/preinstall` | stops the old daemon and app, removes the old driver bundle |
 | `scripts/postinstall` | fixes permissions, creates the log dir, loads the daemon, restarts coreaudiod, launches the app |
 | `tests/` | `run-all.sh` runs `bash -n`, shellcheck (when installed) and every `test-*.sh`; runs on Linux and macOS |
@@ -45,13 +49,22 @@ Steps: `cargo build --release` for both Apple targets + `lipo`; CMake
 configure/build of `macos/driver` into `macos/driver/build` (universal,
 deployment target 15.0); `macos/app/build-app.sh`; staging into `dist/root.noindex`;
 `codesign`; `pkgbuild` (scripts, every bundle non-relocatable) and
-`productbuild`. Output: `dist/EtherAudio-0.0.2-alpha.2.pkg` on the 0.0.2
-branch. The version is read from `Cargo.toml` (`[workspace.package]
+`productbuild`; then the disk image (see "Download disk image" below).
+Output: `dist/EtherAudio-0.0.2-alpha.2.pkg` and
+`dist/EtherAudio-0.0.2-alpha.2.dmg` on the 0.0.2 branch. The version is read from `Cargo.toml` (`[workspace.package]
 version`); `build.sh` stops if the app's or the driver's
 `CFBundleShortVersionString` differs. Installer receipts use the numeric
 part (`0.0.2`). The driver build makes `DeviceIcon.icns` and the app build
 makes `AppIcon.icns`, both from `EtherAudio-Brand-Kit/AppIcon.appiconset`
 with `iconutil` (see docs/BUILDING-macOS.md, "Icons").
+
+The installer shows a welcome page (what gets installed, that Core Audio
+restarts and sound stops for a moment), the MPL license, and a conclusion
+page (where the menu bar icon is, the Allow in the Background switch, how
+to uninstall). Its background is the brand kit's 128-point app icon
+(`icon_128x128.png` with `icon_128x128@2x.png` for Retina, combined
+unchanged into one TIFF with `tiffutil` at build time) at the bottom left,
+under the list of steps, in light and dark mode.
 
 Upgrading from 0.0.1 needs nothing special: install over it. The engine
 migrates the 0.0.1 config on its first start (sends keep their names,
@@ -88,6 +101,80 @@ not notarized.
 Partial rebuilds: `--skip-engine`, `--skip-driver`, `--skip-app` reuse the
 previous outputs.
 
+## Download disk image
+
+The pkg stays the installer: the driver and the launch daemon go to root
+locations, which only an installer can do. The disk image is what people
+download. `build.sh` always makes it after the pkg (`--dmg` says so
+explicitly; `--no-dmg` stops after the pkg; `--no-pkg` makes neither, as
+before, and `--dmg --no-pkg` is refused).
+
+`dist/EtherAudio-<version>.dmg`, volume name `EtherAudio <version>`:
+
+| Item | What it is |
+| --- | --- |
+| `EtherAudio-<version>.pkg` | the installer, byte for byte the one in `dist/` |
+| `Read Me.txt` | how to install, what Gatekeeper says while builds are not notarized and how to get past it, how to uninstall |
+| `Uninstall EtherAudio.command` | double-click: Terminal opens, it lists what it removes, asks to confirm and whether to delete the settings and logs, then runs the installed `uninstall.sh` with sudo (or the copy on the image, `.bundled/uninstall.sh`, if the installed one is missing) |
+| `LICENSE.txt` | the MPL 2.0 license |
+
+The volume icon is the app's `AppIcon.icns` (made from the brand kit by
+the app build) as `.VolumeIcon.icns`, with the custom icon flag set on the
+volume root through the `com.apple.FinderInfo` extended attribute. No Finder
+scripting, `SetFile` or AppleScript is used, so nothing asks for permission
+and nothing depends on deprecated tools. The Finder window layout (icon
+positions, background picture) is left at the defaults for the same reason.
+
+`make-dmg.sh` builds it with `hdiutil`: a read-write HFS+ image from a staged
+folder, attached with `-nobrowse` (it never shows in Finder) only to set the
+icon flag, converted to ULFO (LZFSE compression, macOS 10.11 and later) and
+checked with `hdiutil verify`. On macOS 27 `hdiutil` prints deprecation
+warnings that point to `diskutil image`; `make-dmg.sh` keeps `hdiutil`,
+which works on every supported macOS from 15 on, and runs it with `-quiet`.
+
+To look inside without Finder:
+
+```sh
+hdiutil verify dist/EtherAudio-0.0.2-alpha.2.dmg
+mkdir -p /tmp/ea-dmg && hdiutil attach -readonly -nobrowse -mountpoint /tmp/ea-dmg dist/EtherAudio-0.0.2-alpha.2.dmg
+ls -la /tmp/ea-dmg
+hdiutil detach /tmp/ea-dmg
+```
+
+## Signing and notarization order
+
+| Step | Ad-hoc build (default) | With `SIGN_ID` | With `INSTALLER_SIGN_ID` | With `NOTARY_PROFILE` |
+| --- | --- | --- | --- | --- |
+| 1. engine, driver, app | ad-hoc `codesign` | Developer ID Application, hardened runtime, timestamp | | |
+| 2. pkg | unsigned | | Developer ID Installer (`productbuild --sign`) | notarized, ticket stapled to the pkg |
+| 3. dmg | unsigned | `codesign` with the same Developer ID Application identity, timestamp | | notarized, ticket stapled to the dmg |
+
+The order matters: the pkg is notarized and stapled before it goes on the
+disk image, so the copy on the image carries its own ticket and still
+installs without a prompt after someone copies it off the image, even
+offline. Then the image is signed, notarized and stapled, so the download
+itself opens without a warning.
+
+What still needs an Apple Developer ID (a paid Apple Developer Program
+membership): the two certificates, "Developer ID
+Application" (code and disk image) and "Developer ID Installer" (pkg), in
+the keychain of the Mac that builds, and a notarytool keychain profile
+(`xcrun notarytool store-credentials etheraudio-notary --apple-id ...
+--team-id ...` with an app-specific password). None of these are in this
+repository and none should be. Until then every build is ad-hoc signed and
+not notarized: it installs fine on the Mac that built it, and other Macs
+need the steps in "Installing on other Macs" (also in the Read Me on the
+disk image).
+
+Tests for the disk image and the installer pages:
+`tests/test-dmg.sh` (macOS only, skips elsewhere) makes a test image from a
+stand-in pkg, attaches it read-only and checks the volume name, the items,
+the volume icon flag, the Read Me and that answering "no" in the uninstaller
+removes nothing; it checks `dist/EtherAudio-<version>.dmg` the same way when
+a build made one. `tests/test-installer-pages.sh` (any OS) checks
+`distribution.xml`, the welcome and conclusion pages, the disk image texts
+and the order of notarization in `build.sh`.
+
 Tests (bash and python3, run on any OS; `tests/run-all.sh` runs them all):
 `tests/test-gatekeeper-note.sh` checks the not-notarized reminder that
 `build.sh` prints; `tests/test-uninstall-prefs.sh` checks how
@@ -98,6 +185,13 @@ checks the version reading, the app `Info.plist` and launchd plist, and the
 cleanly on a system other than macOS.
 
 ## Installing on other Macs (pkg not notarized)
+
+The Read Me on the disk image has the short version of this for
+volunteers. On the image, the pkg is on a read-only volume, so method 2
+below works only after copying the pkg off the image (to the Desktop, for
+example); methods 1 and 3 work from the image as it is:
+`sudo installer -pkg "/Volumes/EtherAudio 0.0.2-alpha.2/EtherAudio-0.0.2-alpha.2.pkg" -target /`.
+The same "Open Anyway" step applies if macOS blocks `Uninstall EtherAudio`.
 
 Gatekeeper blocks any pkg that is not notarized (unsigned, or signed with a
 Developer ID Installer identity but not notarized) when it carries the
@@ -160,6 +254,9 @@ checks in with `bootstrap_check_in`. An engine started by hand runs without
 driver IPC.
 
 ## Uninstall
+
+From the disk image: double-click **Uninstall EtherAudio** (see "Download
+disk image" above). Or in Terminal:
 
 ```sh
 sudo "/Library/Application Support/EtherAudio/uninstall.sh"            # keeps config and logs

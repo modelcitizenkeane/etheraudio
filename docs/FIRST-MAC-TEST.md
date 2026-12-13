@@ -457,6 +457,41 @@ service.
 - [ ] Clean up: `etheraudio send rm <id of Load> --yes` (id from
       `etheraudio sends`), `etheraudio device channels 64 64 --prune --yes`.
 
+### A8b. Install from the disk image on another Mac (when one is available, about 20 minutes)
+
+Skip this until a second Mac is free. It checks the download as a
+volunteer gets it. Do not use a service machine.
+
+- [ ] On the Mac mini, build the pkg and the disk image:
+
+  ```sh
+  macos/packaging/build.sh
+  ```
+
+  It ends with `download for other Macs: .../dist/EtherAudio-0.0.2-alpha.2.dmg`.
+- [ ] Send `dist/EtherAudio-0.0.2-alpha.2.dmg` to the other Mac by AirDrop
+      or a download link (not a USB stick), so macOS treats it like a real
+      download.
+- [ ] On the other Mac, double-click the disk image. The window shows four
+      items: the pkg, Read Me, Uninstall EtherAudio and LICENSE. The disk
+      on the desktop and in the Finder sidebar has the EtherAudio icon.
+- [ ] Open Read Me and follow it. Double-click the pkg; if macOS says it
+      was "Not Opened", use the Read Me's "Open Anyway" steps. Record what
+      macOS showed.
+- [ ] In the installer: the first page is the EtherAudio welcome page, then
+      the license, and after installing the page that says where the menu
+      bar icon is. The EtherAudio icon sits at the bottom left, under the
+      list of steps, and does not cover any text. Check light and dark mode
+      (System Settings > Appearance) if you can.
+- [ ] After the install: the EtherAudio icon is in the menu bar, the menu
+      does not say "Engine not running", and the EtherAudio device is in
+      Audio MIDI Setup.
+- [ ] Double-click Uninstall EtherAudio on the disk image. Answer `n`: it
+      says "Nothing was removed." Double-click it again, answer `y`, then
+      press Return to keep the settings, and enter the password. The menu
+      bar icon, `/Applications/EtherAudio.app` and the EtherAudio device
+      in Audio MIDI Setup are gone.
+
 ### A9. Results
 
 Copy this table into your reply and fill it in.
@@ -484,6 +519,7 @@ Copy this table into your reply and fill it in.
 | A8 CPU / memory at 64 x 64 (Mac mini, M1 Pro) | | |
 | A8 CPU / memory at 256 x 256 (Mac mini, M1 Pro) | | |
 | A8 IGMP snooping on the switch? | | |
+| A8b other Mac: disk image icon and items, Gatekeeper message, installer pages, uninstall | | |
 
 Send back with the table: `~/Desktop/ea-cmake.log`,
 `~/Desktop/ea-driver-build.log`, `~/Desktop/ea-dante-streams.json`,

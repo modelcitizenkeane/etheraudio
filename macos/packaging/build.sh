@@ -4,6 +4,8 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
 # Builds everything and produces the installer dist/EtherAudio-<version>.pkg
+# and the download dist/EtherAudio-<version>.dmg, a disk image that holds the
+# pkg, "Read Me.txt", "Uninstall EtherAudio.command" and LICENSE.txt
 # (docs/SPEC.md section 11). The version is the workspace version in
 # Cargo.toml ([workspace.package] version, e.g. 0.0.2-alpha.2); the app and
 # the driver must carry the same CFBundleShortVersionString.
@@ -16,10 +18,21 @@
 #   4. stage    dist/root.noindex/{Applications,Library/...} = the installed layout
 #   5. sign     SIGN_ID (Developer ID Application) or ad-hoc "-"
 #   6. package  pkgbuild (scripts, non-relocatable bundles) + productbuild
+#               (welcome, license and conclusion pages, brand icon background)
 #   7. notarize optional: xcrun notarytool submit --wait, xcrun stapler staple
+#   8. dmg      make-dmg.sh puts the (stapled) pkg on the disk image; codesign
+#               it with a real SIGN_ID; optional: notarize and staple it too
+#
+# Order with NOTARY_PROFILE: the pkg is notarized and stapled first, so the
+# copy on the disk image carries its own ticket (it still installs after it
+# is copied off the image, offline); then the disk image is signed,
+# notarized and stapled.
 #
 # Usage: macos/packaging/build.sh [options]
-#   --no-pkg        stop after staging and signing dist/root.noindex (for install-dev.sh)
+#   --no-pkg        stop after staging and signing dist/root.noindex (for install-dev.sh);
+#                   makes no pkg and no dmg
+#   --dmg           make the dmg after the pkg (the default; may be given for clarity)
+#   --no-dmg        stop after the pkg (and its notarization), no dmg
 #   --skip-engine   reuse dist/build.noindex/etheraudiod from a previous run
 #   --skip-driver   reuse the driver bundle already in macos/driver/build
 #   --skip-app      reuse dist/build.noindex/EtherAudio.app from a previous run
@@ -28,10 +41,12 @@
 # Environment:
 #   SIGN_ID            codesign identity, e.g. "Developer ID Application: Name (TEAMID)".
 #                      Default "-" (ad-hoc). Hardened runtime and secure
-#                      timestamps are used only with a real identity.
+#                      timestamps are used only with a real identity. A real
+#                      identity also signs the dmg; ad-hoc leaves it unsigned.
 #   INSTALLER_SIGN_ID  optional "Developer ID Installer: ..." identity for productbuild --sign.
 #   NOTARY_PROFILE     optional notarytool keychain profile (xcrun notarytool
 #                      store-credentials); requires SIGN_ID and INSTALLER_SIGN_ID.
+#                      Notarizes and staples the pkg, then the dmg.
 #   DIST_DIR           output directory (default: <repo>/dist).
 #   DRIVER_BUILD_DIR   driver CMake build directory (default: macos/driver/build).
 #   EA_WARNINGS_AS_ERRORS  ON: the driver's own sources (CMake option of the
@@ -67,6 +82,8 @@ INSTALLER_SIGN_ID="${INSTALLER_SIGN_ID:-}"
 NOTARY_PROFILE="${NOTARY_PROFILE:-}"
 
 MAKE_PKG=1
+MAKE_DMG=1
+DMG_REQUESTED=0
 SKIP_ENGINE=0
 SKIP_DRIVER=0
 SKIP_APP=0
@@ -196,11 +213,30 @@ copy_clean() {
     ditto --norsrc --noextattr "$1" "$2"
 }
 
+# notarize FILE: submits a pkg or dmg with notarytool (waits for the result),
+# stops unless the status is Accepted, then staples the ticket to FILE.
+notarize() {
+    local notary_out compact
+    step "Notarizing $(basename "$1") with keychain profile '$NOTARY_PROFILE' (this can take minutes)"
+    notary_out="$(xcrun notarytool submit "$1" \
+        --keychain-profile "$NOTARY_PROFILE" --wait --output-format json)" \
+        || die "notarytool submit failed for $1"
+    echo "$notary_out"
+    compact="$(printf '%s' "$notary_out" | tr -d ' \t\r\n')"
+    case "$compact" in
+        *'"status":"Accepted"'*) ;;
+        *) die "notarization of $(basename "$1") was not accepted; inspect with: xcrun notarytool log <id> --keychain-profile '$NOTARY_PROFILE'" ;;
+    esac
+    xcrun stapler staple "$1"
+    xcrun stapler validate "$1"
+}
+
 # --- Version -------------------------------------------------------------------
 
 VERSION="$(workspace_version "$REPO_ROOT/Cargo.toml")" \
     || die "could not read [workspace.package] version from $REPO_ROOT/Cargo.toml"
 PRODUCT_PKG="$DIST_DIR/EtherAudio-$VERSION.pkg"
+PRODUCT_DMG="$DIST_DIR/EtherAudio-$VERSION.dmg"
 # Installer receipts and pkg-ref versions are compared numerically; use
 # N.N.N there and the full string (with -alpha.1) in names and titles.
 PKG_VERSION="$(bundle_version "$VERSION")"
@@ -216,6 +252,8 @@ esac
 while [ $# -gt 0 ]; do
     case "$1" in
         --no-pkg) MAKE_PKG=0 ;;
+        --dmg) MAKE_DMG=1; DMG_REQUESTED=1 ;;
+        --no-dmg) MAKE_DMG=0 ;;
         --skip-engine) SKIP_ENGINE=1 ;;
         --skip-driver) SKIP_DRIVER=1 ;;
         --skip-app) SKIP_APP=1 ;;
@@ -224,6 +262,11 @@ while [ $# -gt 0 ]; do
     esac
     shift
 done
+
+if [ "$MAKE_PKG" -eq 0 ]; then
+    [ "$DMG_REQUESTED" -eq 0 ] || die "--dmg needs the pkg; it cannot be combined with --no-pkg"
+    MAKE_DMG=0
+fi
 
 # --- Preflight -----------------------------------------------------------------
 
@@ -242,6 +285,10 @@ fi
 if [ "$MAKE_PKG" -eq 1 ]; then
     require_tool pkgbuild "Install the Xcode command line tools."
     require_tool productbuild "Install the Xcode command line tools."
+    require_tool tiffutil "It ships with macOS (/usr/bin/tiffutil)."
+fi
+if [ "$MAKE_DMG" -eq 1 ]; then
+    require_tool hdiutil "It ships with macOS (/usr/bin/hdiutil)."
 fi
 
 if [ -n "$NOTARY_PROFILE" ] && [ "$MAKE_PKG" -eq 1 ]; then
@@ -258,6 +305,7 @@ echo "    output:    $DIST_DIR"
 echo "    sign id:   $SIGN_ID"
 echo "    installer: ${INSTALLER_SIGN_ID:-(unsigned)}"
 echo "    notarize:  ${NOTARY_PROFILE:-(no)}"
+echo "    dmg:       $([ "$MAKE_DMG" -eq 1 ] && echo yes || echo no)"
 echo "    warnings as errors: $WARNINGS_AS_ERRORS"
 
 # Builds before 0.0.1-fix used dist/build and dist/root, which Spotlight and
@@ -433,6 +481,16 @@ RESOURCES_STAGE="$BUILD_DIR/resources"
 rm -rf "$RESOURCES_STAGE"
 mkdir -p "$RESOURCES_STAGE"
 cp "$REPO_ROOT/LICENSE" "$RESOURCES_STAGE/LICENSE.txt"
+for page in welcome.html conclusion.html; do
+    sed -e "s|@VERSION@|$VERSION|g" "$PACKAGING_DIR/resources/$page" > "$RESOURCES_STAGE/$page"
+done
+# Installer background: the brand kit's 128-point icon and its Retina
+# version, unchanged, in one TIFF (distribution.xml places it bottom left).
+tiffutil -cathidpicheck \
+    "$REPO_ROOT/EtherAudio-Brand-Kit/AppIcon.appiconset/icon_128x128.png" \
+    "$REPO_ROOT/EtherAudio-Brand-Kit/AppIcon.appiconset/icon_128x128@2x.png" \
+    -out "$RESOURCES_STAGE/background.tiff" >/dev/null \
+    || die "tiffutil could not make the installer background from the brand kit"
 sed -e "s|@VERSION@|$VERSION|g" \
     -e "s|@PKG_VERSION@|$PKG_VERSION|g" \
     -e "s|@PKG_ID@|$PKG_ID|g" \
@@ -459,22 +517,43 @@ fi
 
 # --- 7. Notarize ---------------------------------------------------------------
 
+# The pkg first: the copy that goes on the disk image must already carry
+# its stapled ticket.
 if [ -n "$NOTARY_PROFILE" ]; then
-    step "Notarizing with keychain profile '$NOTARY_PROFILE' (this can take minutes)"
-    notary_out="$(xcrun notarytool submit "$PRODUCT_PKG" \
-        --keychain-profile "$NOTARY_PROFILE" --wait --output-format json)" \
-        || die "notarytool submit failed"
-    echo "$notary_out"
-    compact="$(printf '%s' "$notary_out" | tr -d ' \t\r\n')"
-    case "$compact" in
-        *'"status":"Accepted"'*) ;;
-        *) die "notarization was not accepted; inspect with: xcrun notarytool log <id> --keychain-profile '$NOTARY_PROFILE'" ;;
-    esac
-    xcrun stapler staple "$PRODUCT_PKG"
-    xcrun stapler validate "$PRODUCT_PKG"
+    notarize "$PRODUCT_PKG"
+fi
+
+# --- 8. Disk image -------------------------------------------------------------
+
+if [ "$MAKE_DMG" -eq 1 ]; then
+    step "Building disk image $(basename "$PRODUCT_DMG")"
+    VOLUME_ICON="$ROOT_DIR/$REL_APP/Contents/Resources/AppIcon.icns"
+    dmg_flags=(--pkg "$PRODUCT_PKG" --version "$VERSION" --output "$PRODUCT_DMG")
+    if [ -f "$VOLUME_ICON" ]; then
+        dmg_flags+=(--icon "$VOLUME_ICON")
+    else
+        echo "    note: $VOLUME_ICON not found; the disk image gets the standard icon"
+    fi
+    /bin/bash "$PACKAGING_DIR/make-dmg.sh" "${dmg_flags[@]}"
+    if [ "$SIGN_ID" != "-" ]; then
+        # A disk image is signed with the Developer ID Application identity
+        # (no hardened runtime: that applies to executables only).
+        codesign --force --sign "$SIGN_ID" --timestamp "$PRODUCT_DMG"
+        codesign --verify --strict --verbose=1 "$PRODUCT_DMG"
+    else
+        echo "    note: ad-hoc build, disk image not signed"
+    fi
+    if [ -n "$NOTARY_PROFILE" ]; then
+        notarize "$PRODUCT_DMG"
+    fi
 fi
 
 step "Done: $PRODUCT_PKG"
 ls -l "$PRODUCT_PKG"
 shasum -a 256 "$PRODUCT_PKG"
+if [ "$MAKE_DMG" -eq 1 ]; then
+    echo "    download for other Macs: $PRODUCT_DMG"
+    ls -l "$PRODUCT_DMG"
+    shasum -a 256 "$PRODUCT_DMG"
+fi
 gatekeeper_note "$PRODUCT_PKG" "$SIGN_ID" "$INSTALLER_SIGN_ID" "$NOTARY_PROFILE"

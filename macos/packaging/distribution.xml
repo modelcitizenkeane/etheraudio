@@ -8,11 +8,22 @@
   build.sh substitutes @VERSION@ (full version, e.g. 0.0.2-alpha.2),
   @PKG_VERSION@ (numeric part, e.g. 0.0.2), @PKG_ID@ and @COMPONENT_PKG@
   before use.
+
+  Resources (build.sh stages them in the productbuild resources folder):
+  welcome.html and conclusion.html from resources/ (@VERSION@ filled in),
+  LICENSE.txt (the repository LICENSE) and background.tiff, made at build
+  time with tiffutil from the brand kit's icon_128x128.png and
+  icon_128x128@2x.png (unchanged, 128 points with a Retina version) and
+  shown at the bottom left, under the list of steps, in light and dark mode.
 -->
 <installer-gui-script minSpecVersion="2">
     <title>EtherAudio @VERSION@</title>
     <organization>church.thebarn</organization>
+    <welcome file="welcome.html" mime-type="text/html"/>
     <license file="LICENSE.txt" mime-type="text/plain"/>
+    <conclusion file="conclusion.html" mime-type="text/html"/>
+    <background file="background.tiff" mime-type="image/tiff" alignment="bottomleft" scaling="none"/>
+    <background-darkAqua file="background.tiff" mime-type="image/tiff" alignment="bottomleft" scaling="none"/>
     <options customize="never" require-scripts="false" hostArchitectures="arm64,x86_64"/>
     <domains enable_anywhere="false" enable_currentUserHome="false" enable_localSystem="true"/>
     <allowed-os-versions>

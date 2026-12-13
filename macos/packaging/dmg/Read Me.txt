@@ -1,0 +1,78 @@
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# Template for "Read Me.txt" on the EtherAudio disk image. make-dmg.sh
+# removes every line that starts with # and fills in @VERSION@, @PKG@
+# (the pkg file name) and @VOLUME@ (the volume name).
+EtherAudio @VERSION@
+====================
+
+EtherAudio adds an audio device called "EtherAudio" to this Mac. It sends
+and receives audio over the network (AES67, works with Dante devices that
+have AES67 turned on). It needs macOS 15 or later.
+
+
+INSTALL
+
+1. Double-click @PKG@ and follow the installer.
+   You need an administrator password.
+
+2. At the end of the install, Core Audio restarts, so sound in every app
+   on this Mac stops for a moment. Do not install during a service, a
+   stream or a recording.
+
+3. When it is done, the EtherAudio icon (a sideways figure eight) is in
+   the menu bar at the top right of the screen. Click it for the status
+   and the routing.
+
+Installing over an older EtherAudio keeps its settings.
+
+
+IF MACOS SAYS THE INSTALLER WAS "NOT OPENED"
+
+Test builds of EtherAudio are not yet signed and notarized by Apple, so
+macOS may block the installer the first time. Either:
+
+a. Click Done. Open System Settings > Privacy & Security, scroll down to
+   Security and click "Open Anyway" next to the message about
+   @PKG@. Enter your password. The installer then opens.
+   The button shows only for a while after macOS blocked the file; if it
+   is not there, double-click the installer again first.
+
+b. Or open Terminal (Applications > Utilities) and paste this line:
+
+   sudo installer -pkg "/Volumes/@VOLUME@/@PKG@" -target /
+
+   Enter your password (nothing shows while you type) and press Return.
+
+The same "Open Anyway" steps work if macOS blocks "Uninstall EtherAudio".
+
+
+IF THE MENU SAYS "ENGINE NOT RUNNING"
+
+Open System Settings > General > Login Items and turn on "etheraudiod"
+under Allow in the Background.
+
+
+UNINSTALL
+
+Double-click "Uninstall EtherAudio" on this disk image. Terminal opens,
+lists what will be removed and asks before it removes anything. It also
+asks whether to delete the EtherAudio settings and logs (keep them if you
+may reinstall later).
+
+Without the disk image, paste this into Terminal:
+
+   sudo "/Library/Application Support/EtherAudio/uninstall.sh"
+
+(add --purge at the end to delete the settings and logs too).
+
+An "EtherAudio" entry may stay under System Settings > General > Login
+Items afterwards. It does nothing and can be removed there.
+
+
+LICENSE
+
+EtherAudio is free software under the Mozilla Public License 2.0, see
+LICENSE.txt. Made for The Barn Church.

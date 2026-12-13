@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<!--
+  This Source Code Form is subject to the terms of the Mozilla Public
+  License, v. 2.0. If a copy of the MPL was not distributed with this
+  file, You can obtain one at https://mozilla.org/MPL/2.0/.
+
+  Installer welcome page (distribution.xml <welcome>). build.sh fills in
+  @VERSION@. Plain words for volunteers; no em dashes.
+-->
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="color-scheme" content="light dark">
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 13px -apple-system, "Helvetica Neue", sans-serif; line-height: 1.45; color: #1d1d1f; background: transparent; margin: 0; }
+  h1 { font-size: 15px; font-weight: 600; margin: 0 0 10px; }
+  h2 { font-size: 13px; font-weight: 600; margin: 14px 0 4px; }
+  ul { margin: 4px 0; padding-left: 20px; }
+  li { margin: 2px 0; }
+  p { margin: 6px 0; }
+  @media (prefers-color-scheme: dark) {
+    body { color: #f5f7ff; }
+  }
+</style>
+</head>
+<body>
+<h1>Welcome to EtherAudio @VERSION@</h1>
+<p>EtherAudio adds an audio device called &ldquo;EtherAudio&rdquo; to this Mac. It sends and receives audio over the network (AES67, works with Dante devices that have AES67 turned on).</p>
+
+<h2>What gets installed</h2>
+<ul>
+  <li>EtherAudio, the menu bar app, in Applications</li>
+  <li>the EtherAudio audio device (a Core Audio driver)</li>
+  <li>the EtherAudio engine, a background service that sends and receives the network audio</li>
+  <li>an uninstaller</li>
+</ul>
+
+<h2>Before you continue</h2>
+<p>At the end of the install, <b>Core Audio restarts, so sound in every app on this Mac stops for a moment.</b> Do not install during a service, a stream or a recording.</p>
+<p>You need an administrator password. Installing over an older EtherAudio keeps its settings.</p>
+</body>
+</html>

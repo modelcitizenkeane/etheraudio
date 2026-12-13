@@ -6,6 +6,8 @@
 # Runs every packaging test (Linux or macOS, bash 3.2+): the test-*.sh
 # scripts in this directory, plus `bash -n` on every packaging and app
 # script and, when shellcheck is installed, shellcheck on them.
+# test-dmg.sh builds and attaches a small test disk image on macOS and
+# skips on other systems.
 #
 # Usage: macos/packaging/tests/run-all.sh
 
@@ -17,6 +19,8 @@ APP_DIR="$(cd "$PACKAGING_DIR/../app" && pwd)"
 
 SCRIPTS=(
     "$PACKAGING_DIR/build.sh"
+    "$PACKAGING_DIR/make-dmg.sh"
+    "$PACKAGING_DIR/dmg/Uninstall EtherAudio.command"
     "$PACKAGING_DIR/install-dev.sh"
     "$PACKAGING_DIR/uninstall.sh"
     "$PACKAGING_DIR/scripts/preinstall"
