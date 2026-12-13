@@ -805,6 +805,8 @@ until it recovered (or that it never did), then run the section 9 commands.
 
 ### B7. With the Dante network (about 1 hour, after 6b passes)
 
+Set the network up per `docs/NETWORK-SETUP.md` first (switch EEE off, IGMP snooping with one querier, the console's Dante card on "Enable Sync to External").
+
 Do this on the Ethernet adapter, not Wi-Fi.
 
 - [ ] Find the adapter's name (en5, en7, ...): System Settings > Network,

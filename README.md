@@ -37,6 +37,7 @@ Follow [`docs/FIRST-MAC-TEST.md`](docs/FIRST-MAC-TEST.md). It covers the tools, 
 
 - [`docs/SPEC.md`](docs/SPEC.md): the technical contract between the parts.
 - [`docs/BUILDING-macOS.md`](docs/BUILDING-macOS.md): building and troubleshooting the driver.
+- [`docs/NETWORK-SETUP.md`](docs/NETWORK-SETUP.md): network setup for church audio: adapter, switch settings, clock rules, symptoms.
 - [`macos/packaging/README.md`](macos/packaging/README.md): installer, signing, uninstall.
 - [`EtherAudio-Brand-Kit/brand-guide.md`](EtherAudio-Brand-Kit/brand-guide.md): how the brand is used in the app.
 - [`CHANGELOG.md`](CHANGELOG.md): what changed in each release.

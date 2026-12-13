@@ -18,7 +18,9 @@ Changed since alpha.1:
 - The load test measures engine CPU on macOS.
 - Checklist A8: read lost/late before running `sample`, which itself causes late packets.
 
-Known, planned for 0.0.3: fewer wake-ups (CPU target), heavy routing churn disturbing other streams, memory growth under churn, lost counter inflated by a misbehaving sender, a list view as an alternative to the grid.
+Known, planned for 0.0.3: fewer wake-ups (CPU target), heavy routing churn disturbing other streams, memory growth under churn, lost counter inflated by a misbehaving sender, a list view as an alternative to the grid, and a per-minute late-packet history (routing page, `etheraudio status`, API) so periodic spikes from power saving or a weak network adapter show as a pattern.
+
+New doc: `docs/NETWORK-SETUP.md`, network setup for church audio (adapter, switch settings, clock rules for Dante cards, symptom table).
 
 ## 0.0.2-alpha.1 (development alpha, branch `v0.0.2`)
 
