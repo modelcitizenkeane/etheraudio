@@ -457,6 +457,7 @@ JSON, created with defaults if missing, written atomically via temp file + renam
   "ptp": { "mode": "auto", "domain": 0, "priority1": 250, "priority2": 250 },
   "api": { "bind": "127.0.0.1:47800" },
   "routing_locked": false,
+  "allow_local_listeners": false,
   "next_send_seq": 3,
   "channel_names": {
     "outputs": { "1": "Kick", "2": "Snare" },
@@ -524,6 +525,7 @@ Fields (missing fields take defaults; unknown fields are rejected by `PUT /api/v
 | `playout_latency_ms` | number | 5.0 | 0..100; `play_latency_frames = round(ms × 48)` (3.4) |
 | `ptp`, `api` | object | | as 0.0.1 |
 | `routing_locked` | bool | false | 7.8 lock |
+| `allow_local_listeners` | bool | false | Turn on multicast loopback for every send, so other audio apps on this Mac (another engine, a DAW, an AES67 app) can receive EtherAudio's streams. macOS delivers multicast to other local processes only through loopback. Off by default to save the per-packet local copy; streams this engine receives itself get loopback either way. Shown in status and settings. |
 | `next_send_seq` | int | 1 | ≥ 1. Source of new send ids (7.3); only ever increases |
 | `channel_names.outputs`, `channel_names.inputs` | object | `{}` | keys decimal channel numbers `"1"`.. up to the count, no leading zeros; values 1..32 characters, one line, no control characters, trimmed. Empty strings are removed on save |
 | `sends` | array | see initial | ≤ 64 sends, ≤ 256 streams in total across all sends; 7.3 |

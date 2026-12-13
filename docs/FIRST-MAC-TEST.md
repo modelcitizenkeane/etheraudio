@@ -389,8 +389,12 @@ service.
   ```
 
   Ignore the first line. Record the CPU % of the other lines and the
-  memory. Then take a 10 second sample (the engine runs as root, hence
-  `sudo`):
+  memory. Write down the lost and late counters now (`etheraudio status`):
+  `sample` pauses the engine's threads while it records, which by itself
+  adds a few hundred late packets (measured on the Mac mini: 360 late from
+  a 5 second sample, none from `top`). Late counts read after a sample are
+  not a real result. Then take a 10 second sample (the engine runs as root,
+  hence `sudo`):
 
   ```bash
   sudo sample etheraudiod 10 -mayDie -file ~/Desktop/ea-sample-32x32.txt

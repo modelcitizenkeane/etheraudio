@@ -957,9 +957,12 @@ impl Engine {
                     continue;
                 };
                 // Multicast loopback only while this Mac receives this
-                // stream itself; otherwise every packet would also be
-                // copied into this host's receive path for nothing.
-                let mcast_loop = received.contains(&(*dest, st.port));
+                // stream itself, or when the user lets other apps on this
+                // Mac listen; otherwise every packet would also be copied
+                // into this host's receive path for nothing. (macOS delivers
+                // multicast to other local processes only through loopback.)
+                let mcast_loop =
+                    ctl.config.allow_local_listeners || received.contains(&(*dest, st.port));
                 let sock = match rt.prepare(SocketAddrV4::new(*dest, st.port), mcast_loop) {
                     Ok(sock) => sock,
                     Err(e) => {

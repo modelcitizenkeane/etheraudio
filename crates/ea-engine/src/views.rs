@@ -383,6 +383,7 @@ pub fn matrix_json(snap: &Snapshot) -> Value {
     let mut body = json!({
         "config_revision": snap.config_revision,
         "routing_locked": c.routing_locked,
+        "allow_local_listeners": c.allow_local_listeners,
         "device_name": c.device_name,
         "rx_latency_ms": c.rx_latency_ms,
         "inputs": inputs,
@@ -533,6 +534,7 @@ pub fn status_json(engine: &Engine, snap: &Snapshot) -> Value {
         "playout_latency_ms": c.playout_latency_ms,
         "latency": latency_json(engine, false),
         "routing_locked": c.routing_locked,
+        "allow_local_listeners": c.allow_local_listeners,
         "config_revision": snap.config_revision,
         "uptime_s": now.saturating_sub(engine.info.started_host_ns) / 1_000_000_000,
         "discovered_dropped": engine.discovery.dropped(),

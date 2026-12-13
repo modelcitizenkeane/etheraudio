@@ -406,6 +406,9 @@ fn two_engines_etheraudio_source() {
     let mut cfg_a = base_config("auto");
     cfg_a["device_name"] = json!("mac-a");
     cfg_a["channels"] = json!({ "outputs": 16, "inputs": 2 });
+    // Both engines run on one host: macOS hands multicast to another local
+    // process only through loopback, which is off unless allowed.
+    cfg_a["allow_local_listeners"] = json!(true);
     cfg_a["channel_names"] = json!({ "outputs": { "10": "Snare" }, "inputs": {} });
     cfg_a["sends"] = json!([common::send_json(
         "send-1",

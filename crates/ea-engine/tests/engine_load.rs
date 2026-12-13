@@ -18,15 +18,37 @@ use std::time::{Duration, Instant};
 use common::{base_config, EngineProc, FakeDriver};
 use serde_json::{json, Value};
 
-/// utime + stime of a process in seconds (Linux /proc), None elsewhere.
+/// utime + stime of a process in seconds: Linux /proc, or `ps -o time=`
+/// elsewhere (macOS); None if neither works.
 fn cpu_seconds(pid: u32) -> Option<f64> {
-    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+        return ps_cpu_seconds(pid);
+    };
     let rest = &stat[stat.rfind(')')? + 2..];
     let f: Vec<&str> = rest.split_whitespace().collect();
     let ticks: f64 = f.get(11)?.parse::<f64>().ok()? + f.get(12)?.parse::<f64>().ok()?;
     // SAFETY: sysconf has no preconditions.
     let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) } as f64;
     Some(ticks / hz)
+}
+
+/// CPU time from `ps -o time=` ("[[dd-]hh:]mm:ss.ss"), for macOS.
+fn ps_cpu_seconds(pid: u32) -> Option<f64> {
+    let out = std::process::Command::new("ps")
+        .args(["-o", "time=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    let text = String::from_utf8(out.stdout).ok()?;
+    let t = text.trim();
+    let (days, rest) = match t.split_once('-') {
+        Some((d, r)) => (d.parse::<f64>().ok()?, r),
+        None => (0.0, t),
+    };
+    let mut secs = 0.0;
+    for part in rest.split(':') {
+        secs = secs * 60.0 + part.parse::<f64>().ok()?;
+    }
+    Some(days * 86_400.0 + secs)
 }
 
 /// Per-thread CPU seconds of a process (Linux /proc): (name, seconds).

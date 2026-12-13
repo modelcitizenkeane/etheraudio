@@ -310,6 +310,11 @@ pub struct Config {
     pub ptp: PtpSection,
     pub api: ApiSection,
     pub routing_locked: bool,
+    /// Let other audio apps on this Mac receive EtherAudio's multicast
+    /// sends (IP_MULTICAST_LOOP on every send). Off by default: each packet
+    /// would also be copied into this host's receive path. EtherAudio's own
+    /// local routes turn loopback on for the streams they use either way.
+    pub allow_local_listeners: bool,
     pub next_send_seq: u64,
     pub channel_names: ChannelNames,
     pub sends: Vec<SendConfig>,
@@ -336,6 +341,7 @@ impl Default for Config {
             ptp: PtpSection::default(),
             api: ApiSection::default(),
             routing_locked: false,
+            allow_local_listeners: false,
             next_send_seq: 1,
             channel_names: ChannelNames::default(),
             sends: Vec::new(),
