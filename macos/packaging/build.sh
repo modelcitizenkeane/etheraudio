@@ -5,7 +5,7 @@
 #
 # Builds everything and produces the installer dist/EtherAudio-<version>.pkg
 # (docs/SPEC.md section 11). The version is the workspace version in
-# Cargo.toml ([workspace.package] version, e.g. 0.0.2-alpha.1); the app and
+# Cargo.toml ([workspace.package] version, e.g. 0.0.2-alpha.2); the app and
 # the driver must carry the same CFBundleShortVersionString.
 #
 #   1. engine   cargo build --release (aarch64 + x86_64 apple-darwin), lipo
@@ -82,7 +82,7 @@ REL_PLIST="Library/LaunchDaemons/$LABEL.plist"
 # --- Helpers -----------------------------------------------------------------
 
 # workspace_version CARGO_TOML: prints the [workspace.package] version of the
-# workspace manifest (e.g. 0.0.2-alpha.1), the single source of the version
+# workspace manifest (e.g. 0.0.2-alpha.2), the single source of the version
 # string (SPEC 1.1). Fails when the section or the key is missing or the
 # value does not start with N.N.N. Tested by tests/test-versions.sh.
 workspace_version() {
@@ -99,7 +99,7 @@ workspace_version() {
 }
 
 # bundle_version VERSION: the numeric part used as CFBundleVersion
-# ("0.0.2-alpha.1" -> "0.0.2"), as the driver's CMakeLists.txt does.
+# ("0.0.2-alpha.2" -> "0.0.2"), as the driver's CMakeLists.txt does.
 bundle_version() {
     printf '%s\n' "${1%%[!0-9.]*}"
 }

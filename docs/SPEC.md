@@ -2,7 +2,7 @@
 
 This file is the contract between components. Code must match it. If code and spec disagree, fix the code, or change the spec in the same commit and say why.
 
-Version string everywhere: the workspace version, `0.0.2-alpha.1` on this development branch (1.1): Cargo workspace, `ea_core::VERSION`, driver `kVersion` and `CFBundleShortVersionString`, app `CFBundleShortVersionString`, package `EtherAudio-0.0.2-alpha.1.pkg`. Fields that only take numbers (CMake project version, `CFBundleVersion`) use the numeric part `0.0.2`. License: MPL-2.0 for everything in this repo except third-party code fetched at build time (libASPL, MIT). Every new source file starts with the MPL-2.0 header used by the existing files.
+Version string everywhere: the workspace version, `0.0.2-alpha.2` on this development branch (1.1): Cargo workspace, `ea_core::VERSION`, driver `kVersion` and `CFBundleShortVersionString`, app `CFBundleShortVersionString`, package `EtherAudio-0.0.2-alpha.2.pkg`. Fields that only take numbers (CMake project version, `CFBundleVersion`) use the numeric part `0.0.2`. License: MPL-2.0 for everything in this repo except third-party code fetched at build time (libASPL, MIT). Every new source file starts with the MPL-2.0 header used by the existing files.
 
 Text rule: no em dash (U+2014) in any user-facing text: web UI strings, CLI output, menu bar app strings, error messages returned by the API, docs/ROUTING.md. Use a hyphen, a colon or a new sentence. An empty value is shown as `-` or as words ("not set"). A test greps the UI, CLI and app sources for U+2014 (section 13).
 
@@ -35,7 +35,7 @@ Version policy: every macOS release from 15 through the newest is supported, bec
 
 Channel and rate policy: 64 x 64 is the default, not a ceiling. The church's production app opens as many channels as the device offers. Outputs and inputs are set separately, any whole number from 1 to 256 each way (2 x 2 for a laptop, 64 x 64 for the main board, 128 x 32 and so on). The device runs at 48 kHz only, the AES67 and Dante standard; the production app should run at 48 kHz so Core Audio never resamples. On the wire every stream carries at most 8 channels (Dante accepts at most 8 per AES67 flow, and 1 ms of L24 at 48 kHz fits about 10 channels in a 1500-byte MTU); EtherAudio hides this by packing (7.3).
 
-Release marking (README): `main` holds the latest tested release and is tagged (`v0.0.1-alpha.1` today). Development builds say so everywhere a version appears: the 0.0.2 branch sets the workspace version to `0.0.2-alpha.1`, so `etheraudiod --version`, `etheraudio version`, `/api/v1/status` `version`, the routing page header, the menu bar app, the driver's `CFBundleShortVersionString` and the pkg name (`EtherAudio-0.0.2-alpha.1.pkg`) all show `0.0.2-alpha.1`. Tests compare against the workspace version (`env!("CARGO_PKG_VERSION")`), never a literal.
+Release marking (README): `main` holds the latest tested release and is tagged (`v0.0.1-alpha.1` today). Development builds say so everywhere a version appears: the 0.0.2 branch sets the workspace version to `0.0.2-alpha.2`, so `etheraudiod --version`, `etheraudio version`, `/api/v1/status` `version`, the routing page header, the menu bar app, the driver's `CFBundleShortVersionString` and the pkg name (`EtherAudio-0.0.2-alpha.2.pkg`) all show `0.0.2-alpha.2`. Tests compare against the workspace version (`env!("CARGO_PKG_VERSION")`), never a literal.
 
 Priority order for 0.0.x: functional cohesion on macOS first. The device must always be present, survive sleep, wake, reboot, cable and network changes, coreaudiod restarts and engine restarts, and work cleanly with the church's own production app (which replaces ProPresenter, OBS and livestream audio). Interoperability with Dante and other AES67 gear stays in the protocol design and is tested after macOS cohesion.
 
@@ -61,7 +61,7 @@ Out of scope for 0.0.2: Windows, WAN profile, Opus, NMOS, redundancy, encryption
 ## 2. Repository layout and ownership
 
 ```
-Cargo.toml                 workspace (version 0.0.2-alpha.1, 1.1)
+Cargo.toml                 workspace (version 0.0.2-alpha.2, 1.1)
 EtherAudio-Brand-Kit/      brand kit (read-only for builders): brand-guide.md (usage rules for the app), app-icon-1024.png (1024 x 1024 RGBA master, transparent outside the tile), AppIcon.appiconset/ (10 macOS sizes, iconutil names, plus Contents.json), wordmark.svg, horizontal-lockup.svg, braided-signal.png (reference only, unused)
 crates/ea-core/            library: shm layout, clock math, rings, RTP, L24/L16, SDP (+ EtherAudio metadata, Dante i= labels), SAP, PTP, mach IPC (macOS)
 crates/ea-engine/          binary `etheraudiod`, plus ui/ (web UI, embedded with include_str!/include_bytes!)
@@ -816,7 +816,7 @@ Status (`GET /api/v1/status`):
 
 ```json
 {
-  "version": "0.0.2-alpha.1", "hostname": "foh-mac", "device_name": "foh-mac", "node_id": "3f9c2a1b7d4e6f80",
+  "version": "0.0.2-alpha.2", "hostname": "foh-mac", "device_name": "foh-mac", "node_id": "3f9c2a1b7d4e6f80",
   "node_id_conflict": null,
   "interface": "en0", "ip": "192.168.1.20", "interface_error": null, "interface_wireless": false,
   "engine_state": 2, "sample_rate": 48000,
@@ -1070,7 +1070,7 @@ New option `EA_WARNINGS_AS_ERRORS` (default OFF) adds `-Werror` to `EA_WARNINGS`
 - Polls `/api/v1/status` every 2 s while the menu or the routing window is open, otherwise every 10 s (enough for the icon), with the requests and decoding on a utility-QoS queue (efficiency cores); shows a warning symbol when the engine is unreachable. Decoding stays lenient (unknown and missing fields fall back to defaults; the new fields are decoded, `first_channel` is optional, a 0.0.1 status still decodes).
 - Status item image: `StatusIconTemplate.png` / `@2x` (template image, 12.9) from Resources when present, else the current SF Symbol. A lock badge is not drawn on the icon; the lock shows in the menu.
 - Menu, top to bottom:
-  - "EtherAudio {version}" (disabled; "EtherAudio 0.0.2-alpha.1" on this branch), status lines (engine, clock, driver), plus: `Device: 64 outputs, 64 inputs` (with "(restarting…)" while `restart_pending`), `Receive buffer: 5 ms (apps see 6.0 ms in, 6.0 ms out)`, `Routes: 22 receiving, 2 waiting for source` (only when there are routes; the `out_of_time`, `no_audio`, `waiting` and `error` counts only when nonzero, as "2 out of time", "1 no audio", "2 waiting for source", "1 error"), a line "Routing is locked" when `routing_locked`, a warning line when `node_id_conflict` is set ("Another Mac uses this Mac's EtherAudio identity. See Settings."), and a warning line when `driver.connected` and not `driver.in_sync` for 15 s: "Audio device has not picked up the change".
+  - "EtherAudio {version}" (disabled; "EtherAudio 0.0.2-alpha.2" on this branch), status lines (engine, clock, driver), plus: `Device: 64 outputs, 64 inputs` (with "(restarting…)" while `restart_pending`), `Receive buffer: 5 ms (apps see 6.0 ms in, 6.0 ms out)`, `Routes: 22 receiving, 2 waiting for source` (only when there are routes; the `out_of_time`, `no_audio`, `waiting` and `error` counts only when nonzero, as "2 out of time", "1 no audio", "2 waiting for source", "1 error"), a line "Routing is locked" when `routing_locked`, a warning line when `node_id_conflict` is set ("Another Mac uses this Mac's EtherAudio identity. See Settings."), and a warning line when `driver.connected` and not `driver.in_sync` for 15 s: "Audio device has not picked up the change".
   - "Open Routing…" (⌘R, opens the window at `#receive`), "Send from this Mac…" (opens `#send`).
   - "Lock Routing" (check mark when locked): toggles `PUT /api/v1/lock`. Unlocking needs no confirmation; locking none either.
   - "Presets" submenu: one item per preset (`GET /api/v1/presets`, fetched when the menu opens), then separator, "Save Current Routing as Preset…" (NSAlert with a text field; `POST /api/v1/presets`; on 409 asks "Replace preset Sunday?" and resends with `replace: true`). Choosing a preset runs a dry run and shows "Load preset Sunday? 12 routes change, 3 are removed, 2 sources are missing." [Load] [Cancel], then applies (423 shown as an alert).
@@ -1083,7 +1083,7 @@ New option `EA_WARNINGS_AS_ERRORS` (default OFF) adds `-Werror` to `EA_WARNINGS`
 
 ## 11. Packaging
 
-- `macos/packaging/build.sh`: builds the engine universal binary (cargo, two targets + lipo), the driver (cmake, which also builds `DeviceIcon.icns`, 9.1), the app (swiftc, two arches + lipo; `build-app.sh` copies the PNGs of `EtherAudio-Brand-Kit/AppIcon.appiconset` into a temporary `AppIcon.iconset` directory, runs `iconutil -c icns` on it, and copies `AppIcon.icns` and `StatusIconTemplate*.png` into the bundle's Resources; Info.plist sets `CFBundleIconFile` = `AppIcon`), stages `/Library/Audio/Plug-Ins/HAL/EtherAudio.driver`, `/Applications/EtherAudio.app`, `/Library/Application Support/EtherAudio/etheraudiod`, `/Library/LaunchDaemons/...plist`, signs (`SIGN_ID` env: Developer ID Application identity; default ad-hoc `-`), builds `EtherAudio-0.0.2-alpha.1.pkg` (package identifier `church.thebarn.etheraudio.pkg`) with pkgbuild + productbuild (`INSTALLER_SIGN_ID` optional), notarizes and staples when `NOTARY_PROFILE` is set (`xcrun notarytool submit --keychain-profile`).
+- `macos/packaging/build.sh`: builds the engine universal binary (cargo, two targets + lipo), the driver (cmake, which also builds `DeviceIcon.icns`, 9.1), the app (swiftc, two arches + lipo; `build-app.sh` copies the PNGs of `EtherAudio-Brand-Kit/AppIcon.appiconset` into a temporary `AppIcon.iconset` directory, runs `iconutil -c icns` on it, and copies `AppIcon.icns` and `StatusIconTemplate*.png` into the bundle's Resources; Info.plist sets `CFBundleIconFile` = `AppIcon`), stages `/Library/Audio/Plug-Ins/HAL/EtherAudio.driver`, `/Applications/EtherAudio.app`, `/Library/Application Support/EtherAudio/etheraudiod`, `/Library/LaunchDaemons/...plist`, signs (`SIGN_ID` env: Developer ID Application identity; default ad-hoc `-`), builds `EtherAudio-0.0.2-alpha.2.pkg` (package identifier `church.thebarn.etheraudio.pkg`) with pkgbuild + productbuild (`INSTALLER_SIGN_ID` optional), notarizes and staples when `NOTARY_PROFILE` is set (`xcrun notarytool submit --keychain-profile`).
 - postinstall: `launchctl bootout` old daemon if loaded, `launchctl bootstrap system <plist>`, `killall coreaudiod` (not `launchctl kickstart`, blocked since macOS 14.4). The engine migrates a 0.0.1 config on its first start (7.2).
 - `install-dev.sh`: same result without a pkg (sudo), for test builds (no quarantine flag).
 - `uninstall.sh`: removes all installed files (config backups included only with `--purge`, as today for the config), boots out the daemon, restarts coreaudiod.

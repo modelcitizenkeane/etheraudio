@@ -131,7 +131,7 @@ the upgrade). Keep a Terminal open in the `etheraudio` folder.
   ```
 
   Pass: `etheraudio version` and `curl -s http://127.0.0.1:47800/api/v1/status | head -c 60`
-  both show `0.0.2-alpha.1`.
+  both show `0.0.2-alpha.2`.
 
 - [ ] The old config was migrated and backed up:
 
@@ -175,7 +175,7 @@ the upgrade). Keep a Terminal open in the `etheraudio` folder.
       the generic one).
 - [ ] `/Applications/EtherAudio.app` shows the EtherAudio icon in Finder and
       in "About EtherAudio" (menu bar menu), which reads "EtherAudio",
-      "0.0.2-alpha.1" and mentions The Barn Church and MPL-2.0.
+      "0.0.2-alpha.2" and mentions The Barn Church and MPL-2.0.
 - [ ] The menu bar icon is the braid (a figure eight lying down), not a
       waveform or a warning triangle. Check it in a light and a dark menu
       bar (System Settings > Appearance: Light, then Dark) and when the menu
@@ -416,7 +416,7 @@ service.
   `etheraudio sends`), `etheraudio device channels 64 64 --prune --yes`,
   then put the A2 loop back (`etheraudio route map "<send name>" 9 --count 8`,
   with the name of this Mac's default send from `etheraudio sends`).
-- [ ] Memory lock and efficiency cores (new in 0.0.2-alpha.1). The engine
+- [ ] Memory lock and efficiency cores (new in 0.0.2-alpha.2). The engine
       locks the shared audio region in RAM and runs its non-audio threads at
       the utility QoS class:
 
@@ -681,7 +681,7 @@ Open Terminal and run these one at a time.
   ```
 
   Pass: JSON that includes `"version":"` and the version you built
-  (0.0.1, or 0.0.2-alpha.1 for the 0.0.2 branch). If it fails: send
+  (0.0.1, or 0.0.2-alpha.2 for the 0.0.2 branch). If it fails: send
   `/Library/Logs/EtherAudio/etheraudiod.log`.
 
 - [ ] Build the CLI (the installer does not include it yet):

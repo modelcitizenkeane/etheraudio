@@ -2,6 +2,24 @@
 
 Versions follow `MAJOR.MINOR.PATCH` with `-alpha.N` or `-beta.N` for pre-releases. `main` holds the latest tested release; development happens on version branches.
 
+## 0.0.2-alpha.2 (development alpha, branch `v0.0.2`)
+
+First 0.0.2 build after real Mac testing (Mac mini, M4, macOS 27.0.1). Not for service machines.
+
+Tested on the Mac (0.0.2-alpha.1, Part A of docs/FIRST-MAC-TEST.md):
+- Driver builds with the macOS 27 SDK under warnings-as-errors, zero warnings; ctest 3/3. App 984 checks, icons 53, packaging tests all pass.
+- Upgrade over 0.0.1 migrated 4 sends and 32 routes with names and addresses intact; driver connected and in sync; audio region locked in RAM.
+- Channel counts change without restarting Core Audio (128 x 32 in 2.2 s, 64 x 64 in 4.7 s). Receive buffer changes the latency Core Audio reports. 32-channel group routing 1:1, fan-out, appending channels, presets and the routing lock all work.
+- Stress: 1,024 channels each way across 4 engines with 0 lost / 0 late; 64 x 64 clean with every core busy; 55,449 API requests with no server error; 17 kinds of malformed packet handled; 50 channel-count changes all resynced in under 3.4 s.
+- CPU at 64 x 64 on an idle M4: 20 to 25% of one core (about 28% less than 0.0.1 under the same load, still about 3 times the target). Most of it is waking idle cores 1,000+ times a second; on a busy Mac the same load measured 6.2%.
+
+Changed since alpha.1:
+- New setting `allow_local_listeners` (default off): multicast loopback on every send, so other audio apps on the same Mac can receive EtherAudio's streams. macOS delivers multicast to other local processes only this way. Fixes the two-engine test on macOS.
+- The load test measures engine CPU on macOS.
+- Checklist A8: read lost/late before running `sample`, which itself causes late packets.
+
+Known, planned for 0.0.3: fewer wake-ups (CPU target), heavy routing churn disturbing other streams, memory growth under churn, lost counter inflated by a misbehaving sender, a list view as an alternative to the grid.
+
 ## 0.0.2-alpha.1 (development alpha, branch `v0.0.2`)
 
 Ready for testing on a Mac (docs/FIRST-MAC-TEST.md, Part A). Not for service machines. Built and tested on Linux only so far; the driver and the menu bar app have not yet run on a Mac in this version.

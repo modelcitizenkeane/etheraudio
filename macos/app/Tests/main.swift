@@ -704,7 +704,7 @@ test("single instance: three copies hand over to the oldest") {
 /// every line of the menu has something to show.
 let v2StatusJSON = """
 {
-  "version": "0.0.2-alpha.1", "hostname": "foh-mac", "device_name": "foh-mac", "node_id": "3f9c2a1b7d4e6f80",
+  "version": "0.0.2-alpha.2", "hostname": "foh-mac", "device_name": "foh-mac", "node_id": "3f9c2a1b7d4e6f80",
   "node_id_conflict": null,
   "interface": "en0", "ip": "192.168.1.20", "interface_error": null, "interface_wireless": false,
   "engine_state": 2, "sample_rate": 48000,
@@ -736,7 +736,7 @@ let v2StatusJSON = """
 
 test("decodes the 0.0.2 status") {
     let s = try decode(v2StatusJSON)
-    checkEqual(s.version, "0.0.2-alpha.1")
+    checkEqual(s.version, "0.0.2-alpha.2")
     checkEqual(s.deviceName, "foh-mac")
     checkEqual(s.nodeId, "3f9c2a1b7d4e6f80")
     checkEqual(s.nodeIdConflict, nil)
@@ -834,7 +834,7 @@ test("present the 0.0.2 status") {
     checkEqual(p.health, .ok)
     checkEqual(p.symbolName, StatusPresenter.okSymbol)
     checkEqual(p.lines, [
-        "Engine: running · v0.0.2-alpha.1 · up 12s",
+        "Engine: running · v0.0.2-alpha.2 · up 12s",
         "Clock: PTP locked · GM 00-1D-C1-FF-FE-12-34-56 · offset 120 ns",
         "Driver: running",
         "Network: en0 · 192.168.1.20",
@@ -855,7 +855,7 @@ test("present restart pending, lock, identity conflict, Wi-Fi and not in sync") 
     let p = StatusPresenter.present(.online(s, at: Date()), deviceNotInSync: true)
     checkEqual(p.health, .ok, "these are shown as text, not as a warning icon")
     checkEqual(p.lines, [
-        "Engine: running · v0.0.2-alpha.1 · up 12s",
+        "Engine: running · v0.0.2-alpha.2 · up 12s",
         "Clock: PTP locked · GM 00-1D-C1-FF-FE-12-34-56 · offset 120 ns",
         "Driver: running",
         "Network: en0 · 192.168.1.20 (Wi-Fi)",

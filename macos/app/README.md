@@ -14,7 +14,7 @@ is closed.
 - Swift 5.9+, AppKit and WebKit only. No third-party packages and no Xcode
   project: `build-app.sh` compiles with `swiftc`.
 - macOS 15.0 or later, universal binary (arm64 + x86_64).
-- Bundle id `church.thebarn.etheraudio.app`, version `0.0.2-alpha.1` (the
+- Bundle id `church.thebarn.etheraudio.app`, version `0.0.2-alpha.2` (the
   workspace version; `CFBundleVersion` `0.0.2`), `LSUIElement` (no Dock
   icon), installed as `/Applications/EtherAudio.app`. App icon `AppIcon.icns`
   (built from the brand kit by `build-app.sh`).

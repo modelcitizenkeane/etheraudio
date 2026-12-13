@@ -13,7 +13,7 @@ x86_64-apple-darwin`) and CMake.
 
 | File | Purpose |
 | --- | --- |
-| `build.sh` | builds engine, driver and app, stages, signs, makes `dist/EtherAudio-<version>.pkg` (version from `Cargo.toml`, e.g. `0.0.2-alpha.1`) |
+| `build.sh` | builds engine, driver and app, stages, signs, makes `dist/EtherAudio-<version>.pkg` (version from `Cargo.toml`, e.g. `0.0.2-alpha.2`) |
 | `install-dev.sh` | installs the staged build without a pkg (developer machines) |
 | `uninstall.sh` | removes EtherAudio (also installed to `/Library/Application Support/EtherAudio/uninstall.sh`) |
 | `church.thebarn.etheraudio.engine.plist` | launchd daemon for `etheraudiod` |
@@ -45,7 +45,7 @@ Steps: `cargo build --release` for both Apple targets + `lipo`; CMake
 configure/build of `macos/driver` into `macos/driver/build` (universal,
 deployment target 15.0); `macos/app/build-app.sh`; staging into `dist/root.noindex`;
 `codesign`; `pkgbuild` (scripts, every bundle non-relocatable) and
-`productbuild`. Output: `dist/EtherAudio-0.0.2-alpha.1.pkg` on the 0.0.2
+`productbuild`. Output: `dist/EtherAudio-0.0.2-alpha.2.pkg` on the 0.0.2
 branch. The version is read from `Cargo.toml` (`[workspace.package]
 version`); `build.sh` stops if the app's or the driver's
 `CFBundleShortVersionString` differs. Installer receipts use the numeric
@@ -102,14 +102,14 @@ cleanly on a system other than macOS.
 Gatekeeper blocks any pkg that is not notarized (unsigned, or signed with a
 Developer ID Installer identity but not notarized) when it carries the
 quarantine flag. AirDrop, web browsers and mail add that flag. Double-clicking
-it then shows "EtherAudio-0.0.2-alpha.1.pkg" Not Opened with only Done and Move to
+it then shows "EtherAudio-0.0.2-alpha.2.pkg" Not Opened with only Done and Move to
 Trash. Since macOS 15 (Sequoia), Control-click > Open no longer bypasses
 this. Use one of these, as an administrator on the target Mac:
 
 1. **Command line (simplest):** in Terminal, in the folder with the pkg:
 
    ```sh
-   sudo installer -pkg EtherAudio-0.0.2-alpha.1.pkg -target /
+   sudo installer -pkg EtherAudio-0.0.2-alpha.2.pkg -target /
    ```
 
    The `installer` tool installs without the Gatekeeper prompt.
@@ -117,7 +117,7 @@ this. Use one of these, as an administrator on the target Mac:
 2. **Remove the quarantine flag, then double-click:**
 
    ```sh
-   xattr -d com.apple.quarantine EtherAudio-0.0.2-alpha.1.pkg
+   xattr -d com.apple.quarantine EtherAudio-0.0.2-alpha.2.pkg
    ```
 
    ("No such xattr" means the file was not quarantined; just open it.)
@@ -125,13 +125,13 @@ this. Use one of these, as an administrator on the target Mac:
 3. **System Settings:** double-click the pkg and click Done in the "Not
    Opened" dialog. Then open System Settings > Privacy & Security, scroll to
    the Security section, click **Open Anyway** next to the message about
-   EtherAudio-0.0.2-alpha.1.pkg and authenticate. The button appears only after a
+   EtherAudio-0.0.2-alpha.2.pkg and authenticate. The button appears only after a
    blocked attempt and only for a limited time; if it is gone, double-click
    the pkg again.
 
 4. **Copy it by USB stick** (Finder copy from the stick): this normally adds
    no quarantine flag, so the pkg opens with a double-click. Check with
-   `xattr -l EtherAudio-0.0.2-alpha.1.pkg` if in doubt.
+   `xattr -l EtherAudio-0.0.2-alpha.2.pkg` if in doubt.
 
 Files installed by the pkg are not quarantined, so the ad-hoc signed app and
 engine then run. Whether coreaudiod loads an ad-hoc signed HAL plug-in on

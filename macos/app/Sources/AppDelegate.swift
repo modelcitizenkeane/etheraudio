@@ -6,8 +6,8 @@
 // poller and the routing window (docs/SPEC.md section 10).
 //
 // Menu layout:
-//   EtherAudio 0.0.2-alpha.1              (disabled header)
-//   Engine: running · v0.0.2-alpha.1 · …  (disabled status lines, updated live:
+//   EtherAudio 0.0.2-alpha.2              (disabled header)
+//   Engine: running · v0.0.2-alpha.2 · …  (disabled status lines, updated live:
 //   Clock: …                               engine, clock, driver, network,
 //   Driver: …                              device size, receive buffer,
 //   Device: 64 outputs, 64 inputs          sending, routes, lock, warnings)
@@ -43,9 +43,9 @@ import AppKit
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// App version from Info.plist (CFBundleShortVersionString), e.g.
-    /// "0.0.2-alpha.1".
+    /// "0.0.2-alpha.2".
     static var appVersion: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.2-alpha.1"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.2-alpha.2"
     }
 
     private let client = StatusClient()
