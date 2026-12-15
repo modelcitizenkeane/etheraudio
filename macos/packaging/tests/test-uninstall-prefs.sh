@@ -4,11 +4,14 @@
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
 # Regression test for uninstall.sh's forget_app_prefs (used by --purge): it
-# must delete the app's preferences domain as the user logged in at the
-# console (not as root, which $USER/$UID name under sudo), do nothing when
-# nobody is logged in, and never fail under set -e. Runs anywhere with bash
-# (no macOS tools): the function is extracted from uninstall.sh and
-# evaluated with stand-ins for stat, id and launchctl.
+# must delete the app's preferences domains, current
+# (org.fnlm.etheraudio.app) and from before the identifier rename
+# (church.thebarn.etheraudio.app), and their routing window data folders, as
+# the user logged in at the console (not as root, which $USER/$UID name
+# under sudo), do nothing when nobody is logged in, and never fail under
+# set -e. Runs anywhere with bash (no macOS tools): the function and the
+# APP_IDS line are extracted from uninstall.sh and evaluated with stand-ins
+# for stat, id and launchctl.
 #
 # Usage: macos/packaging/tests/test-uninstall-prefs.sh
 
@@ -22,6 +25,9 @@ UNINSTALL_SH="$HERE/../uninstall.sh"
 func="$(sed -n '/^forget_app_prefs() {$/,/^}$/p' "$UNINSTALL_SH")"
 [ -n "$func" ] || { echo "FAIL: forget_app_prefs not found in uninstall.sh" >&2; exit 1; }
 eval "$func"
+ids_line="$(grep '^APP_IDS=' "$UNINSTALL_SH")"
+[ -n "$ids_line" ] || { echo "FAIL: APP_IDS not found in uninstall.sh" >&2; exit 1; }
+eval "$ids_line"
 
 # --purge must call it.
 grep -q '^    forget_app_prefs$' "$UNINSTALL_SH" \
@@ -93,9 +99,18 @@ contains() { case "$1" in *"$2"*) echo yes ;; *) echo no ;; esac; }
 lacks() { case "$1" in *"$2"*) echo no ;; *) echo yes ;; esac; }
 
 run alice 501 0
-expect "console user" "$(contains "$OUT" "launchctl asuser 501 sudo -u alice defaults delete church.thebarn.etheraudio.app;")" \
+expect "console user" "$(contains "$OUT" "launchctl asuser 501 sudo -u alice defaults delete org.fnlm.etheraudio.app;")" \
     "expected defaults delete as alice"
-expect "console user message" "$(contains "$OUT" "deleted the app preferences of alice")" "missing message"
+expect "console user, old domain" "$(contains "$OUT" "launchctl asuser 501 sudo -u alice defaults delete church.thebarn.etheraudio.app;")" \
+    "expected defaults delete of the domain from before the rename"
+expect "console user message" "$(contains "$OUT" "deleted the app preferences of alice (org.fnlm.etheraudio.app)")" "missing message"
+expect "console user message, old" "$(contains "$OUT" "deleted the app preferences of alice (church.thebarn.etheraudio.app)")" "missing message"
+for app_id in org.fnlm.etheraudio.app church.thebarn.etheraudio.app; do
+    expect "web data $app_id" "$(contains "$OUT" "launchctl asuser 501 sudo -H -u alice /bin/sh -c")" \
+        "expected the web data to be removed as alice"
+    expect "web data $app_id" "$(contains "$OUT" "/Library/WebKit/\$1\" \"\$HOME/Library/Caches/\$1\" \"\$HOME/Library/HTTPStorages/\$1\" sh $app_id;")" \
+        "expected WebKit, Caches and HTTPStorages of $app_id"
+done
 
 run alice 501 1
 expect "domain absent" "$(contains "$OUT" "launchctl asuser 501")" "expected an attempt"

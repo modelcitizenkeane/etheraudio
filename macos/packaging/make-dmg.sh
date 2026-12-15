@@ -28,7 +28,7 @@
 #
 # Usage: macos/packaging/make-dmg.sh --pkg PKG --version VERSION --output DMG [options]
 #   --pkg PATH        the installer pkg to put on the image
-#   --version V       full version, e.g. 0.0.2-alpha.2 (volume name and Read Me)
+#   --version V       full version, e.g. 0.0.2-alpha.5 (volume name and Read Me)
 #   --output PATH     the disk image to write (replaced if it exists)
 #   --icon PATH       optional .icns for the volume icon (build.sh passes the app's AppIcon.icns)
 #   --notarized       the pkg is notarized (build.sh passes it when NOTARY_PROFILE is set):

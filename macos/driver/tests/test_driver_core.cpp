@@ -1347,6 +1347,33 @@ void TestPlaybackWriterNearFutureStaleTimestamp()
         CHECK_EQ_U64(r4.header()->play_written_until.load(), pwuBefore);
         CHECK_EQ_U64(SentNonZeroFrames(r4, 2, vf, pwuBefore), pwuBefore - vf);
     }
+    // ...nor is a timeline that starts just after M(now) but inside what
+    // the engine may already have sent (vf <= M(now) + 36: packet
+    // [S, S+48) leaves at S + EA_TX_PATH_FRAMES)...
+    {
+        FakeRegion r5;
+        StartIO(r5);
+        PlaybackWriter p5;
+        p5.Reset();
+        const uint64_t m = eng.MediaAtU64(now);
+        const uint64_t vf = m + kTxSentAheadFrames;
+        CHECK(kTxSentAheadFrames == 36);
+        CHECK(p5.Write(r5.header(), r5.playRing(), r5.play, mapping, clk, now, double(vf - o2), loud.data(), n));
+        CHECK_EQ_U64(r5.header()->play_valid_from.load(), vf);
+        CHECK(PlayWriteTimePlausible(vf - n, m));
+        CHECK(p5.Write(r5.header(), r5.playRing(), r5.play, mapping, clk, now, double(vf - n - o2), loud.data(), n));
+        CHECK_EQ_U64(r5.header()->play_valid_from.load(), vf);
+        CHECK_EQ_U64(r5.header()->play_written_until.load(), vf + n);
+        // One frame later it has not started: the stray write replaces it.
+        FakeRegion r6;
+        StartIO(r6);
+        PlaybackWriter p6;
+        p6.Reset();
+        CHECK(p6.Write(r6.header(), r6.playRing(), r6.play, mapping, clk, now, double(vf + 1 - o2), loud.data(), n));
+        CHECK_EQ_U64(r6.header()->play_valid_from.load(), vf + 1);
+        CHECK(p6.Write(r6.header(), r6.playRing(), r6.play, mapping, clk, now, double(vf + 1 - n - o2), loud.data(), n));
+        CHECK_EQ_U64(r6.header()->play_valid_from.load(), vf + 1 - n);
+    }
     // ...nor by a write that overlaps a future timeline's start.
     {
         FakeRegion r3;
@@ -1402,7 +1429,7 @@ void TestShmReplyStatus()
     static_assert(EA_SHM_STATUS_BAD_VERSION == 2, "SPEC 4");
     static_assert(EA_MSG_ID_REQUEST == 0x45410001, "SPEC 4");
     static_assert(EA_MSG_ID_REPLY == 0x45410002, "SPEC 4");
-    CHECK(std::strcmp(EA_MACH_SERVICE, "church.thebarn.etheraudio.engine.shm") == 0);
+    CHECK(std::strcmp(EA_MACH_SERVICE, "org.fnlm.etheraudio.engine.shm") == 0);
 
     CHECK(ClassifyShmReply(0, EA_SHM_VERSION, true) == ShmReplyVerdict::Ok);
     // ok without a right, or with the wrong shm_version: malformed.

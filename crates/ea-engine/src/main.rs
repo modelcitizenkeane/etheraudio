@@ -7,8 +7,8 @@
 //! Start-up: parse arguments, load (or create) the config, pick the network
 //! interface, create the shared memory region, publish a free-running clock
 //! anchor, open the PTP and SAP sockets, bind the API, then start the
-//! threads (ptp, tx, rx, sap, heartbeat, api; plus the Mach server on
-//! macOS). SIGINT/SIGTERM trigger a clean shutdown: SAP deletions are sent,
+//! threads (ptp, tx, rx, sap, heartbeat, api, netwatch, netguard; plus the
+//! Mach server on macOS). SIGINT/SIGTERM trigger a clean shutdown: SAP deletions are sent,
 //! `engine_state` is set to 0 and the POSIX shm name is removed.
 
 mod api;
@@ -18,10 +18,16 @@ mod config;
 mod engine;
 mod engine_shm;
 mod heartbeat;
+mod igmp;
+mod igmp_sock;
 mod migrate;
 mod natsort;
 mod net;
+mod netcheck;
+mod netguard;
 mod netif;
+mod netinfo;
+mod qos;
 mod rcu;
 mod routing;
 mod rx;
@@ -35,14 +41,14 @@ mod tx;
 mod views;
 
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use ea_core::hostclock;
-use ea_core::ptp::{ClockIdentity, PtpConfig, PtpRole};
+use ea_core::ptp::{ClockIdentity, PtpConfig};
 use ea_core::shm::{ENGINE_STATE_FREERUN, ENGINE_STATE_STOPPED};
 
-use crate::clock::{ClockShared, ClockStatus, MediaClock, PtpSockets, PtpThreadCtx};
+use crate::clock::{ClockShared, ClockStatus, MediaClock, PtpPorts, PtpSockets, PtpThreadCtx};
 use crate::engine::{Engine, EngineInfo, READER_RX, READER_TX};
 use crate::engine_shm::EngineShm;
 
@@ -225,35 +231,42 @@ fn run(args: args::Args) -> Result<(), String> {
     ptp_cfg.domain = cfg.ptp.domain;
     ptp_cfg.priority1 = cfg.ptp.priority1;
     ptp_cfg.priority2 = cfg.ptp.priority2;
-    let ptp_sockets = if args.no_ptp {
+    let cfg_unicast_replies = cfg.ptp.unicast_replies;
+    let cfg_qos = cfg.qos_profile();
+    let ptp_ports = match args.test_ptp_ports {
+        Some((event, general)) => {
+            log::warn!(
+                "PTP uses test ports UDP {event}/{general} (--test-ptp-ports, for testing only)"
+            );
+            PtpPorts { event, general }
+        }
+        None => PtpPorts::STANDARD,
+    };
+    let (ptp_sockets, ptp_error) = if args.no_ptp {
         log::info!("PTP disabled (--no-ptp): free-running clock");
-        None
+        (
+            None,
+            Some("it was turned off when EtherAudio started (--no-ptp).".to_owned()),
+        )
     } else {
-        match PtpSockets::open(ip) {
-            Ok(s) => Some(s),
+        match PtpSockets::open(ip, ptp_ports, cfg_qos) {
+            Ok(s) => (Some(s), None),
             Err(e) => {
                 log::warn!(
-                    "PTP disabled: cannot open UDP 319/320 on {ip}: {e} (binding ports below 1024 \
-                     needs root on Linux); free-running clock"
+                    "PTP off for now: cannot open {e} on {ip}; free-running clock, retrying \
+                     every {} s",
+                    clock::PTP_RETRY_NS / 1_000_000_000
                 );
-                None
+                (None, Some(e.reason()))
             }
         }
     };
     let ptp_enabled = ptp_sockets.is_some();
-    let clock_shared = Arc::new(ClockShared {
-        status: Mutex::new(ClockStatus {
-            mode: ptp_cfg.mode,
-            ptp_enabled,
-            role: PtpRole::Listening,
-            locked: false,
-            gm_identity: clock_identity,
-            offset_ns: 0,
-            mean_path_delay_ns: 0,
-            epoch: 0,
-        }),
-        pending: Mutex::new(None),
-    });
+    let clock_shared = Arc::new(ClockShared::new(ClockStatus::initial(
+        ptp_cfg.mode,
+        clock_identity,
+        ptp_error.clone(),
+    )));
 
     let info = EngineInfo {
         hostname,
@@ -285,7 +298,12 @@ fn run(args: args::Args) -> Result<(), String> {
     let api_bound = server.server_addr().to_ip().unwrap_or(api_addr);
     let api_port = api_bound.port();
     let sap_socket = match sap::open_socket(ip) {
-        Ok(s) => Some(s),
+        Ok(s) => {
+            // It joined 239.255.255.255: kept alive by the membership
+            // refresh (SPEC 7.9).
+            engine.sap_open.store(true, Ordering::Relaxed);
+            Some(s)
+        }
         Err(e) => {
             log::warn!("SAP disabled: cannot open 239.255.255.255:9875 on {ip}: {e}");
             None
@@ -297,7 +315,11 @@ fn run(args: args::Args) -> Result<(), String> {
     let ptp_ctx = PtpThreadCtx {
         shared: clock_shared,
         sockets: ptp_sockets,
+        open: (!args.no_ptp).then_some((ip, ptp_ports)),
+        ptp_error,
         base_config: ptp_cfg,
+        unicast_replies: cfg_unicast_replies,
+        qos: cfg_qos,
         realtime_offset_ns: realtime_offset,
         clock: media_clock,
     };
@@ -347,6 +369,10 @@ fn run(args: args::Args) -> Result<(), String> {
         watch_interface(&e, &current, started_wanted)
     })?);
 
+    // Backup IGMP querier and membership refresh (SPEC 7.9).
+    let e = Arc::clone(&engine);
+    threads.push(spawn_utility("ea-netguard", move || netguard::run(&e))?);
+
     log::info!(
         "etheraudiod {} running: interface {} ({ip}), API http://{api_bound}/, {} \
          (instance {:016x}, {}), clock identity {clock_identity}, PTP {}",
@@ -359,7 +385,13 @@ fn run(args: args::Args) -> Result<(), String> {
         } else {
             "not locked in RAM"
         },
-        if ptp_enabled { "on" } else { "off" },
+        if ptp_enabled {
+            "on"
+        } else if args.no_ptp {
+            "off"
+        } else {
+            "off (retrying)"
+        },
     );
 
     let sig = wait_for_signal(&signals);
@@ -380,8 +412,9 @@ fn run(args: args::Args) -> Result<(), String> {
     engine.shm.unlink();
     engine.reclaim();
     log::info!(
-        "rt: tx max wake {} us, rx max wake {} us",
+        "rt: tx max wake {} us, tx max wake lateness {} us, rx max wake {} us",
         tx::MAX_WAKE_NS.load(Ordering::Relaxed) / 1000,
+        tx::MAX_WAKE_LATE_NS.load(Ordering::Relaxed) / 1000,
         rx::MAX_WAKE_NS.load(Ordering::Relaxed) / 1000
     );
     log::info!("stopped");

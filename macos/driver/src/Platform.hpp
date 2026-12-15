@@ -14,7 +14,7 @@
 namespace etheraudio {
 
 /// Logging subsystem; see docs/BUILDING-macOS.md for `log stream` usage.
-constexpr const char* kLogSubsystem = "church.thebarn.etheraudio.driver";
+constexpr const char* kLogSubsystem = "org.fnlm.etheraudio.driver";
 
 /// The driver's os_log handle. Thread-safe; never call on the IO thread
 /// (os_log may allocate and the first call initialises a function-local

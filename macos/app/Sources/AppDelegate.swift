@@ -6,10 +6,10 @@
 // poller and the routing window (docs/SPEC.md section 10).
 //
 // Menu layout:
-//   EtherAudio 0.0.2-alpha.2              (disabled header)
-//   Engine: running · v0.0.2-alpha.2 · …  (disabled status lines, updated live:
-//   Clock: …                               engine, clock, driver, network,
-//   Driver: …                              device size, receive buffer,
+//   EtherAudio 0.0.2-alpha.5              (disabled header)
+//   Engine: running · v0.0.2-alpha.5 · …  (disabled status lines, updated live:
+//   Clock: …                               engine, clock, clock warnings, driver, network,
+//   Driver: …                              network warnings, device size, receive buffer,
 //   Device: 64 outputs, 64 inputs          sending, routes, lock, warnings)
 //   Receive buffer: 5 ms (apps see …)
 //   Routes: 22 receiving, …
@@ -43,9 +43,9 @@ import AppKit
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// App version from Info.plist (CFBundleShortVersionString), e.g.
-    /// "0.0.2-alpha.2".
+    /// "0.0.2-alpha.5".
     static var appVersion: String {
-        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.2-alpha.2"
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.2-alpha.5"
     }
 
     private let client = StatusClient()
@@ -105,10 +105,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // One copy at a time: if another EtherAudio.app (any path, same
         // bundle id) was launched earlier, switch to it and quit before
         // adding a second menu bar icon (SingleInstancePolicy.swift).
-        if SingleInstanceGuard.handOverToRunningCopy() {
+        if SingleInstanceGuard.handOverToRunningCopy(
+            launchedAsLoginItem: SingleInstanceGuard.launchedAsLoginItem()) {
             NSApp.terminate(nil)
             return
         }
+        // Once: settings, Open at Login choice and routing window data of
+        // the bundle id used before the rename (LegacyMigration.swift).
+        // Before anything below reads user defaults.
+        LegacyMigration.runAtLaunch(bundleID: Bundle.main.bundleIdentifier)
         DistributedNotificationCenter.default().addObserver(
             self, selector: #selector(reopenRequested(_:)),
             name: Notification.Name(SingleInstancePolicy.reopenNotificationName), object: nil)

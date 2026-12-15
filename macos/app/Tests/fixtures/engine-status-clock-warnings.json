@@ -1,0 +1,153 @@
+{
+  "_http_status": 200,
+  "allow_local_listeners": false,
+  "channels_configured": {
+    "inputs": 64,
+    "outputs": 64
+  },
+  "channels_play": 64,
+  "channels_rec": 64,
+  "clock": {
+    "delay_missing": true,
+    "epoch": 0,
+    "foreign_masters": [
+      {
+        "clock_class": 6,
+        "gm_identity": "02-50-54-FF-FE-51-4D-01",
+        "ip": "127.0.0.1",
+        "port_identity": "02-50-54-FF-FE-51-4D-01/1",
+        "priority1": 100,
+        "priority2": 128,
+        "qualified": true
+      }
+    ],
+    "freq_ppm": 9.444,
+    "gm_identity": "02-50-54-FF-FE-51-4D-01",
+    "identity": "5A-D3-34-E3-B3-1C-DA-FF",
+    "locked": true,
+    "master_ip": "127.0.0.1",
+    "mean_path_delay_ns": 0,
+    "media_steps": 0,
+    "mode": "auto",
+    "offset_ns": 3296,
+    "other_leader": null,
+    "ptp": {
+      "delay_rejected": 0,
+      "delay_samples": 0,
+      "master_changes": 1,
+      "outliers_ignored": 0,
+      "rx_announce": 21,
+      "rx_delay_req": 0,
+      "rx_delay_resp": 0,
+      "rx_follow_up": 168,
+      "rx_sync": 168,
+      "steps": 0,
+      "sync_samples": 160,
+      "tx_delay_req": 20,
+      "tx_sync": 0,
+      "unmatched_delay_resp": 0
+    },
+    "ptp_enabled": true,
+    "ptp_error": null,
+    "role": "follower",
+    "sync_lost": false,
+    "warnings": [
+      "Following the network clock leader, but no delay measurement yet. The leader does not answer this Mac's delay requests, so the clock follows its rate but may run behind it by the network delay."
+    ]
+  },
+  "config_revision": "b5156cd624905f8a-0",
+  "device_name": "capture-mac",
+  "discovered_dropped": 0,
+  "driver": {
+    "channels_play": 0,
+    "channels_rec": 0,
+    "connected": false,
+    "in_sync": false,
+    "io_running": false,
+    "play_latency_frames": 0,
+    "rec_latency_frames": 0,
+    "updating": false
+  },
+  "engine_state": 2,
+  "hostname": "ACEs-Mac-mini",
+  "igmp": {
+    "last_send_error": null,
+    "link": {
+      "active": null,
+      "duplex": null,
+      "mtu": 16384,
+      "speed_mbps": null
+    },
+    "multicast_audio": false,
+    "querier": {
+      "cannot_confirm": false,
+      "interval_s": 60,
+      "last_query_s_ago": null,
+      "listen_left_s": null,
+      "mode": "auto",
+      "off_reason": "loopback",
+      "other": null,
+      "other_querier_seen": null,
+      "querier_for_s": null,
+      "queries_sent": 0,
+      "state": "off",
+      "text": "Not used on the loopback interface."
+    },
+    "queries_heard": 0,
+    "raw_socket": "unavailable",
+    "raw_socket_error": "EtherAudio cannot send IGMP messages here: it needs to run as the system service (raw network access needs administrator rights).",
+    "refresh": {
+      "groups": [
+        "224.0.1.129",
+        "239.255.255.255"
+      ],
+      "interval_s": 60,
+      "last_refresh_s_ago": null,
+      "reports_sent": 0,
+      "state": "loopback",
+      "text": "Not used on the loopback interface."
+    },
+    "reports_heard": 0,
+    "router_alert": false,
+    "send_errors": 0
+  },
+  "interface": "lo0",
+  "interface_error": null,
+  "interface_wireless": false,
+  "ip": "127.0.0.1",
+  "latency": {
+    "input_frames": 240,
+    "output_frames": 240,
+    "safety_offset_frames": 48
+  },
+  "network_check": {
+    "checked_s_ago": 0,
+    "qos": "aes67",
+    "querier": "off",
+    "refresh": "loopback",
+    "state": "checked",
+    "warnings": [],
+    "worst": "info"
+  },
+  "node_id": "be0f8a962c93726e",
+  "node_id_conflict": null,
+  "playout_latency_ms": 5.0,
+  "restart_pending": false,
+  "routes": {
+    "connecting": 0,
+    "error": 0,
+    "no_audio": 0,
+    "out_of_time": 0,
+    "receiving": 0,
+    "total": 0,
+    "waiting": 0
+  },
+  "routing_locked": false,
+  "rx": [],
+  "rx_latency_ms": 5.0,
+  "sample_rate": 48000,
+  "tx": [],
+  "tx_bandwidth_mbps": -0.0,
+  "uptime_s": 21,
+  "version": "0.0.2-alpha.5"
+}

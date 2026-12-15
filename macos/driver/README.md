@@ -78,8 +78,13 @@ ctest --test-dir build/driver-tests --output-on-failure
 ```
 
 On Linux only the tests are built. On macOS the same commands also build the
-driver bundle, with `DeviceIcon.icns` made by `iconutil` from
-`EtherAudio-Brand-Kit/AppIcon.appiconset` when that directory exists.
+driver bundle, with `DeviceIcon.icns` made from `EtherAudio-Icon-Package/`
+by `cmake/make-device-icon.cmake`: with Xcode 26 or later, `actool`
+compiles `EtherAudio.icon` (the rounded macOS icon, the same as the app's
+`AppIcon.icns`); with only the command line tools, `iconutil` makes it from
+`AppIcon.appiconset` (a square icon) and a note says so. `-DEA_ACTOOL=`
+(empty) forces the fallback. Two tests, `driver_device_icon_fallback` and
+(with `actool`) `driver_device_icon_actool`, run the script on its own.
 
 Warnings: EtherAudio's own targets build with `-Wall -Wextra -Wshadow`;
 `-DEA_WARNINGS_AS_ERRORS=ON` adds `-Werror` to them (not to libASPL).

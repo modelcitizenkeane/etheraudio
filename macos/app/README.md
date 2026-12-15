@@ -14,10 +14,12 @@ is closed.
 - Swift 5.9+, AppKit and WebKit only. No third-party packages and no Xcode
   project: `build-app.sh` compiles with `swiftc`.
 - macOS 15.0 or later, universal binary (arm64 + x86_64).
-- Bundle id `church.thebarn.etheraudio.app`, version `0.0.2-alpha.2` (the
+- Bundle id `org.fnlm.etheraudio.app`, version `0.0.2-alpha.5` (the
   workspace version; `CFBundleVersion` `0.0.2`), `LSUIElement` (no Dock
-  icon), installed as `/Applications/EtherAudio.app`. App icon `AppIcon.icns`
-  (built from the brand kit by `build-app.sh`).
+  icon), installed as `/Applications/EtherAudio.app`. App icon from
+  `EtherAudio-Icon-Package/EtherAudio.icon`, compiled by `build-app.sh` with
+  `actool` into `Assets.car` and `AppIcon.icns` (with only the command line
+  tools: `AppIcon.icns` from the icon set with `iconutil`).
 
 ## What it does
 
@@ -26,7 +28,12 @@ is closed.
   running copy opens its routing window) and quits, so a build folder copy
   such as `~/etheraudio/dist/root/Applications/EtherAudio.app` never adds a
   second menu bar icon. Of two copies started at the same moment, the one
-  launched first stays (`SingleInstancePolicy.swift`).
+  launched first stays (`SingleInstancePolicy.swift`). A copy that macOS
+  starts as a login item while another runs quits without opening the
+  routing window.
+- On its first launch after the identifier rename of 0.0.2-alpha.5, moves
+  its preferences and the routing page's saved data from the bundle id it
+  had before, once (`LegacyMigration.swift`, docs/SPEC.md 11).
 - Adds a status item with the brand's braid as a template image
   (`Resources/StatusIconTemplate.png` and `@2x`, made by
   `Resources/make-icons.py`; it follows light/dark menu bars), or the
@@ -103,11 +110,13 @@ is closed.
 | `Sources/APIClient.swift` | API calls for the control menus (lock, presets, channels, receive buffer), request bodies and answers (unit tested) |
 | `Sources/MenuModel.swift` | pure logic of the control menus: presets, check marks, alert texts, the 15 s sync watch (unit tested) |
 | `Sources/LoginItemController.swift`, `LoginItemPolicy.swift` | Open at Login (SMAppService); the policy is unit tested |
+| `Sources/LegacyMigration.swift` | one-time move of preferences and routing window data from the bundle id before the rename; unit tested |
 | `Sources/SingleInstanceGuard.swift`, `SingleInstancePolicy.swift` | one copy at a time (NSRunningApplication); the policy is unit tested |
 | `Resources/` | menu bar template images and `make-icons.py` |
-| `Tests/fixtures/`, `Tests/capture-fixtures.sh` | JSON captured from a real engine, decoded by the tests; the script refreshes it |
+| `Tests/fixtures/`, `Tests/capture-fixtures.sh`, `Tests/capture-clock-fixture.sh`, `Tests/capture-network-fixture.sh` | JSON captured from a real engine, decoded by the tests; the scripts refresh it (the second one the clock warning capture, on loopback with test PTP ports; the third one a network check warning, a loopback stream that stops) |
 | `Info.plist` | bundle metadata |
 | `build-app.sh` | builds `EtherAudio.app` |
+| `make-readme-icon.sh` | makes `docs/images/app-icon-256.png`, the rounded README icon, from actool's `AppIcon.icns` (run by hand when the icon package changes; Xcode 26 or later) |
 | `Tests/main.swift`, `run-tests.sh` | unit tests for the Foundation-only code (`run-tests.sh` also checks for em dashes and runs `Tests/test_icons.py`) |
 
 ## Build
@@ -206,7 +215,7 @@ The AppKit/WebKit files need macOS to compile.
   says "Engine not running (check Login Items > Allow in the Background)".
   Switch it back on; if the menu does not show the engine running within
   about 10 seconds, run
-  `sudo launchctl kickstart -k system/church.thebarn.etheraudio.engine`.
+  `sudo launchctl kickstart -k system/org.fnlm.etheraudio.engine`.
   EtherAudio (this app) is listed on the same page under Open at Login.
   0.0.1 had no app icon, so its entries show a blank icon; 0.0.2 has
   `AppIcon.icns`.

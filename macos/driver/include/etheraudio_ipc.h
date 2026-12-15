@@ -29,7 +29,7 @@
  * structs further down are Apple only. */
 
 /** launchd Mach service name of the engine's shm server. */
-#define EA_MACH_SERVICE "church.thebarn.etheraudio.engine.shm"
+#define EA_MACH_SERVICE "org.fnlm.etheraudio.engine.shm"
 /** msgh_id of ea_shm_request_t. */
 #define EA_MSG_ID_REQUEST 0x45410001
 /** msgh_id of ea_shm_reply_t. */

@@ -12,18 +12,27 @@
 #   EtherAudio.app/Contents/PkgInfo
 #   EtherAudio.app/Contents/MacOS/EtherAudio
 #   EtherAudio.app/Contents/Resources/LICENSE.txt
-#   EtherAudio.app/Contents/Resources/AppIcon.icns         (docs/SPEC.md 12.9)
+#   EtherAudio.app/Contents/Resources/Assets.car           (docs/SPEC.md 12.9)
+#   EtherAudio.app/Contents/Resources/AppIcon.icns
 #   EtherAudio.app/Contents/Resources/StatusIconTemplate.png, @2x.png
 #
-# AppIcon.icns is made with `iconutil -c icns` from the brand kit's
-# EtherAudio-Brand-Kit/AppIcon.appiconset: its PNGs (already named as
-# iconutil expects) are copied into a temporary AppIcon.iconset directory,
-# without Contents.json. The PNGs are never resized or edited. Without the
-# brand kit the app is built without an icon (a warning is printed).
+# The app icon comes from the icon package, EtherAudio-Icon-Package/. With
+# Xcode 26 or later, actool compiles the Icon Composer file EtherAudio.icon
+# (an unchanged copy named AppIcon.icon) for macOS 15 and later: Assets.car,
+# read through CFBundleIconName, and AppIcon.icns with the rounded macOS
+# shape for whatever reads the file directly (CFBundleIconFile). Both keys
+# come from the partial Info.plist actool writes. Without actool (command
+# line tools only), or when actool cannot read the .icon file, AppIcon.icns
+# is made with `iconutil -c icns` from AppIcon.appiconset (its PNGs, already
+# named as iconutil expects, copied into a temporary AppIcon.iconset without
+# Contents.json) and a note says the icon is then a square without the
+# rounded shape. The PNGs are never resized or edited. Without the icon
+# package the app is built without an icon (a warning is printed).
 # The status item template images come from Resources/ (made by
 # Resources/make-icons.py and committed).
 #
-# Requires macOS 15+ with the Xcode command line tools (Swift 5.9+).
+# Requires macOS 15+ with the Xcode command line tools (Swift 5.9+); Xcode
+# 26 or later for the layered app icon.
 #
 # Usage: macos/app/build-app.sh [options]
 #   --output DIR     where to put EtherAudio.app (default: macos/app/build)
@@ -35,6 +44,8 @@
 #   -h, --help       show this help
 #
 # Environment: SWIFTC overrides the compiler (default: xcrun swiftc).
+#   ACTOOL overrides the asset catalog compiler (default: xcrun --find
+#   actool); ACTOOL=none skips it and makes the iconutil fallback icon.
 
 set -euo pipefail
 
@@ -63,6 +74,10 @@ warn() {
     echo "build-app: warning: $*" >&2
 }
 
+note() {
+    echo "build-app: note: $*" >&2
+}
+
 # stage_iconset SRC DST: copies the PNGs of the asset catalog icon set SRC
 # (AppIcon.appiconset) into a fresh iconutil input directory DST
 # (AppIcon.iconset), leaving out Contents.json and anything else. Prints the
@@ -77,6 +92,55 @@ stage_iconset() {
         count=$((count + 1))
     done
     echo "$count"
+}
+
+# find_actool: prints the path of Apple's asset catalog compiler, or nothing
+# when there is none (only the command line tools are installed). ACTOOL
+# overrides the search; ACTOOL=none means "no actool".
+find_actool() {
+    if [ -n "${ACTOOL:-}" ]; then
+        [ "$ACTOOL" = "none" ] || echo "$ACTOOL"
+        return 0
+    fi
+    xcrun --find actool 2>/dev/null || true
+}
+
+# compile_icon ACTOOL ICON NAME WORK MIN_MACOS: compiles the Icon Composer
+# file ICON (a .icon folder) with ACTOOL as the app icon NAME for MIN_MACOS
+# and later. ICON is copied unchanged to WORK/src/NAME.icon (actool names
+# the icon after the file); the results are WORK/out/Assets.car,
+# WORK/out/NAME.icns and WORK/partial.plist (CFBundleIconFile,
+# CFBundleIconName). All paths are made absolute: actool runs as a
+# background service that does not resolve relative paths against this
+# shell's directory. Returns non-zero, with actool's messages on stderr, when
+# any of the three results is missing (an Xcode older than 26 cannot read
+# .icon files). Tested by macos/packaging/tests/test-app-build.sh.
+compile_icon() {
+    local actool="$1" icon="$2" name="$3" work="$4" min="$5" log rc=0
+    case "$icon" in /*) ;; *) icon="$PWD/$icon" ;; esac
+    case "$work" in /*) ;; *) work="$PWD/$work" ;; esac
+    [ -d "$icon" ] || { echo "$icon not found" >&2; return 1; }
+    rm -rf "$work"
+    mkdir -p "$work/src" "$work/out" || return 1
+    cp -R "$icon" "$work/src/$name.icon" || return 1
+    log="$("$actool" "$work/src/$name.icon" \
+        --compile "$work/out" \
+        --app-icon "$name" \
+        --standalone-icon-behavior all \
+        --platform macosx \
+        --minimum-deployment-target "$min" \
+        --output-partial-info-plist "$work/partial.plist" \
+        --output-format human-readable-text \
+        --errors --warnings 2>&1)" || rc=$?
+    if [ "$rc" -ne 0 ] \
+        || [ ! -s "$work/out/Assets.car" ] \
+        || [ ! -s "$work/out/$name.icns" ] \
+        || [ "$(plutil -extract CFBundleIconName raw "$work/partial.plist" 2>/dev/null)" != "$name" ]; then
+        printf '%s\n' "$log" | grep -v '^/\* com.apple.actool' >&2 || true
+        return 1
+    fi
+    printf '%s\n' "$log" | grep -iE ': (warning|error):' >&2 || true
+    return 0
 }
 
 while [ $# -gt 0 ]; do
@@ -200,19 +264,46 @@ if [ -f "$REPO_ROOT/LICENSE" ]; then
     cp "$REPO_ROOT/LICENSE" "$APP_BUNDLE/Contents/Resources/LICENSE.txt"
 fi
 
-# App icon from the brand kit (SPEC 11, 12.9).
-ICONSET_SRC="$REPO_ROOT/EtherAudio-Brand-Kit/AppIcon.appiconset"
-if [ -d "$ICONSET_SRC" ]; then
-    command -v iconutil >/dev/null 2>&1 || die "iconutil not found (it ships with macOS)"
-    ICONSET_TMP="$OBJ_DIR/AppIcon.iconset"
-    n_icons="$(stage_iconset "$ICONSET_SRC" "$ICONSET_TMP")" \
-        || die "could not copy the icon set into $ICONSET_TMP"
-    [ "$n_icons" -eq 10 ] || warn "$ICONSET_SRC has $n_icons PNGs, expected 10"
-    iconutil -c icns -o "$APP_BUNDLE/Contents/Resources/AppIcon.icns" "$ICONSET_TMP" \
-        || die "iconutil could not build AppIcon.icns from $ICONSET_SRC"
-    echo "--> AppIcon.icns from $n_icons PNGs"
-else
-    warn "$ICONSET_SRC not found; building without an app icon"
+# App icon from the icon package (SPEC 11, 12.9).
+ICON_PKG="$REPO_ROOT/EtherAudio-Icon-Package"
+ICON_SRC="$ICON_PKG/EtherAudio.icon"
+ICONSET_SRC="$ICON_PKG/AppIcon.appiconset"
+RES_DIR="$APP_BUNDLE/Contents/Resources"
+icon_done=0
+if [ -d "$ICON_SRC" ]; then
+    ACTOOL_PATH="$(find_actool)"
+    if [ -z "$ACTOOL_PATH" ]; then
+        note "actool not found (Xcode is not installed, only the command line tools)."
+        note "AppIcon.icns is made with iconutil from AppIcon.appiconset: a square without"
+        note "the rounded macOS shape. Install Xcode 26 or later for the layered icon."
+    elif compile_icon "$ACTOOL_PATH" "$ICON_SRC" AppIcon "$OBJ_DIR/icon" "$MIN_MACOS"; then
+        cp "$OBJ_DIR/icon/out/Assets.car" "$OBJ_DIR/icon/out/AppIcon.icns" "$RES_DIR/"
+        for key in CFBundleIconFile CFBundleIconName; do
+            value="$(plutil -extract "$key" raw "$OBJ_DIR/icon/partial.plist" 2>/dev/null)" || continue
+            plutil -replace "$key" -string "$value" "$APP_BUNDLE/Contents/Info.plist" \
+                || die "could not set $key in Info.plist"
+        done
+        icon_done=1
+        echo "--> Assets.car and AppIcon.icns from EtherAudio.icon (actool, macOS $MIN_MACOS and later)"
+    else
+        note "actool could not compile $ICON_SRC (Xcode 26 or later is needed for"
+        note ".icon files). AppIcon.icns is made with iconutil from AppIcon.appiconset:"
+        note "a square without the rounded macOS shape."
+    fi
+fi
+if [ "$icon_done" -eq 0 ]; then
+    if [ -d "$ICONSET_SRC" ]; then
+        command -v iconutil >/dev/null 2>&1 || die "iconutil not found (it ships with macOS)"
+        ICONSET_TMP="$OBJ_DIR/AppIcon.iconset"
+        n_icons="$(stage_iconset "$ICONSET_SRC" "$ICONSET_TMP")" \
+            || die "could not copy the icon set into $ICONSET_TMP"
+        [ "$n_icons" -eq 10 ] || warn "$ICONSET_SRC has $n_icons PNGs, expected 10"
+        iconutil -c icns -o "$RES_DIR/AppIcon.icns" "$ICONSET_TMP" \
+            || die "iconutil could not build AppIcon.icns from $ICONSET_SRC"
+        echo "--> AppIcon.icns from $n_icons PNGs (iconutil fallback)"
+    else
+        warn "$ICON_PKG not found; building without an app icon"
+    fi
 fi
 
 # Menu bar template images (Resources/make-icons.py).

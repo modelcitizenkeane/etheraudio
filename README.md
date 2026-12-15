@@ -1,4 +1,4 @@
-<p align="center"><img src="EtherAudio-Brand-Kit/AppIcon.appiconset/icon_128x128@2x.png" width="128" height="128" alt="EtherAudio icon"></p>
+<p align="center"><img src="docs/images/app-icon-256.png" width="128" height="128" alt="EtherAudio icon"></p>
 
 <h1 align="center">EtherAudio</h1>
 
@@ -9,7 +9,7 @@
 | Channel | Where | Version | State |
 | --- | --- | --- | --- |
 | Latest tested release | `main` branch, tag `v0.0.1-alpha.1` | 0.0.1-alpha.1 | **Alpha.** Builds, installs and passes audio on a Mac mini (Apple silicon, macOS 27.0.1). Not yet used in a service. |
-| Development | `v0.0.2` branch | 0.0.2-alpha.2 (development alpha) | **Tested on a Mac mini (M4, macOS 27)**: installs over 0.0.1, routing, channel counts, latency, presets and lock pass; stress tests clean; overnight soak results pending. **Do not install on a service machine yet.** CPU is above target (planned for 0.0.3). See `CHANGELOG.md`. |
+| Development | `v0.0.2` branch | 0.0.2-alpha.5 (development alpha) | **Clock and send-timing fixes after the first test with Dante gear**, the `etheraudio` command in the installer, and **network protection for ordinary switches and adapters**: a backup IGMP querier and membership refresh keep multicast audio flowing through switches with IGMP snooping but no querier, an optional Dante priority markings profile, and a network check (adapter, link, querier, firewall, clock and receive health) with plain fixes in the routing page, menu bar and `etheraudio network`. New identifiers (`org.fnlm.etheraudio`): after upgrading, choose EtherAudio again once in each app that used it. Tested on a Mac mini (M4, macOS 27) on loopback; **to be checked on a real network and with Dante gear** (`docs/FIRST-MAC-TEST.md`, A8c and A10). **Do not install on a service machine yet.** CPU is above target (planned for 0.0.3). See `CHANGELOG.md`. |
 
 Rules for this repository:
 
@@ -39,9 +39,11 @@ Follow [`docs/FIRST-MAC-TEST.md`](docs/FIRST-MAC-TEST.md). It covers the tools, 
 - [`docs/BUILDING-macOS.md`](docs/BUILDING-macOS.md): building and troubleshooting the driver.
 - [`docs/NETWORK-SETUP.md`](docs/NETWORK-SETUP.md): network setup for church audio: adapter, switch settings, clock rules, symptoms.
 - [`macos/packaging/README.md`](macos/packaging/README.md): installer and download disk image, signing, uninstall.
-- [`EtherAudio-Brand-Kit/brand-guide.md`](EtherAudio-Brand-Kit/brand-guide.md): how the brand is used in the app.
+- [`EtherAudio-Icon-Package/brand-guide.md`](EtherAudio-Icon-Package/brand-guide.md): the icon package and how the brand is used in the app.
 - [`CHANGELOG.md`](CHANGELOG.md): what changed in each release.
 
 ## License
 
-Mozilla Public License 2.0. See [`LICENSE`](LICENSE).
+Copyright © 2026 Friday Night Light Ministries, Inc.
+
+EtherAudio is given away freely so churches and ministries everywhere can use it, share it and improve it. It is free and open source under the Mozilla Public License 2.0: anyone may use, copy, change and redistribute it, including in their own products, and changes to EtherAudio's own files stay open under the same license. See [`LICENSE`](LICENSE) and [`NOTICE`](NOTICE).

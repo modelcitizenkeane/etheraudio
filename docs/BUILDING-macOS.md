@@ -13,20 +13,22 @@ fix common problems. The engine, the app and the installer are built by
 calls the same CMake commands shown here.
 
 Versions in this guide: EtherAudio 0.0.2 (development builds say
-`0.0.2-alpha.2`), macOS 15 (Sequoia) or later, Apple silicon or Intel.
+`0.0.2-alpha.5`), macOS 15 (Sequoia) or later, Apple silicon or Intel.
 
 What changed for builders in 0.0.2:
 
 - **One version string.** The version comes from `Cargo.toml`
   (`[workspace.package] version`). CMake reads it for the driver, `build.sh`
-  reads it for the pkg name (`EtherAudio-0.0.2-alpha.2.pkg`) and checks that
+  reads it for the pkg name (`EtherAudio-0.0.2-alpha.5.pkg`) and checks that
   the app's `Info.plist` carries the same value
   (`macos/packaging/tests/test-versions.sh` checks it on any machine).
-- **Icons** come from the brand kit, `EtherAudio-Brand-Kit/AppIcon.appiconset`
-  (finished PNGs, never resized or edited). The driver build makes
-  `DeviceIcon.icns` (shown by Audio MIDI Setup) and the app build makes
-  `AppIcon.icns`, both with `iconutil -c icns`, which ships with macOS. See
-  "Icons" below.
+- **Icons** come from the icon package, `EtherAudio-Icon-Package/` (as
+  delivered, never resized or edited). With Xcode 26 or later, Apple's
+  `actool` compiles its Icon Composer file `EtherAudio.icon` into the app's
+  `Assets.car` and `AppIcon.icns` and the driver's `DeviceIcon.icns` (shown
+  by Audio MIDI Setup), with the rounded macOS shape. With only the command
+  line tools, both builds fall back to `iconutil -c icns` on
+  `AppIcon.appiconset`, which gives a square icon. See "Icons" below.
 - **Warnings.** libASPL's own warnings are silenced (CMake policy CMP0175
   for the fetched project and `-Wno-reorder-init-list` on the libASPL target
   only). Our sources must stay warning-free; `EA_WARNINGS_AS_ERRORS=ON`
@@ -49,8 +51,13 @@ What changed for builders in 0.0.2:
    xcode-select -p          # e.g. /Library/Developer/CommandLineTools
    ```
 
-   A full Xcode also works. If you have several, choose one with
-   `sudo xcode-select -s /Applications/Xcode.app`.
+   A full Xcode also works, and **Xcode 26 or later is needed for the
+   layered app and device icon**: only Xcode has `actool`, which compiles
+   the Icon Composer file. With the command line tools alone everything
+   builds, but the icons fall back to a square without the rounded macOS
+   shape (the build prints a note). Build releases with Xcode. If you have
+   several, choose one with `sudo xcode-select -s /Applications/Xcode.app`
+   (`xcrun --find actool` must then print a path).
 
 2. **CMake 3.20 or later**:
 
@@ -141,6 +148,7 @@ cargo test -p ea-core mach_ipc
 | `EA_DRIVER_TRACE` | `OFF` | Build with libASPL tracing, which logs every HAL call. Very verbose. Debugging only. |
 | `EA_DRIVER_BUILD_TESTS` | `ON` | Build the unit tests. |
 | `EA_LIBASPL_TAG` | `v3.1.2` | The libASPL tag to fetch. Do not change it casually: the driver is checked against this exact API. |
+| `EA_ACTOOL` | `xcrun --find actool` | The `actool` for the device icon. Empty (`-DEA_ACTOOL=`) makes the `iconutil` fallback icon. |
 
 A clean build prints no warnings from libASPL. If you see warnings that
 mention files under `_deps/libaspl-src`, your CMake predates policy
@@ -153,17 +161,26 @@ Use the default generator (Unix Makefiles) or Ninja (`-G Ninja`). The
 
 ### Icons
 
-Both icons come from `EtherAudio-Brand-Kit/AppIcon.appiconset` (10 PNGs from
-16 to 1024 px, already named the way `iconutil` expects, plus
-`Contents.json`, which is left out):
+The icons come from `EtherAudio-Icon-Package/` (see its `brand-guide.md`).
+Its square master is full-bleed (no rounded tile, no margins), as Apple's
+Icon Composer expects: the rounded shape is made by macOS or by `actool`,
+never by hand.
 
 | Icon | Made by | Where it ends up |
 | --- | --- | --- |
-| `DeviceIcon.icns` | the driver's CMake build (copies the PNGs into `build/DeviceIcon.iconset`, runs `iconutil -c icns`) | `EtherAudio.driver/Contents/Resources/`, shown by Audio MIDI Setup for the EtherAudio device |
-| `AppIcon.icns` | `macos/app/build-app.sh` (same steps in `build.noindex/obj/AppIcon.iconset`) | `EtherAudio.app/Contents/Resources/`, `CFBundleIconFile` = `AppIcon`: Finder, About panel |
+| `Assets.car`, `AppIcon.icns` | `macos/app/build-app.sh`: `xcrun actool` on a copy of `EtherAudio.icon` named `AppIcon.icon` (`--app-icon AppIcon --standalone-icon-behavior all --platform macosx --minimum-deployment-target 15.0 --output-partial-info-plist`), in `build.noindex/obj/icon` | `EtherAudio.app/Contents/Resources/`, with `CFBundleIconName` and `CFBundleIconFile` = `AppIcon` from the partial Info.plist: Finder, Dock, About panel. `AppIcon.icns` has all 10 sizes with the rounded tile, margins and shadow |
+| `DeviceIcon.icns` | the driver's CMake build (`cmake/make-device-icon.cmake` runs the same `actool` command in `build/DeviceIcon.work` and keeps the `.icns`) | `EtherAudio.driver/Contents/Resources/`, shown by Audio MIDI Setup for the EtherAudio device |
 | `StatusIconTemplate.png`, `@2x` | committed in `macos/app/Resources/` (made by `make-icons.py` with Pillow; run it only when the design changes) | the menu bar icon (a template image: macOS tints it for light and dark menu bars) |
 
-Without the brand kit both builds still succeed, with a warning, and the
+Without `actool` (command line tools only, or an Xcode older than 26, which
+cannot read `.icon` files) both builds print a note and make the `.icns`
+with `iconutil -c icns` from `AppIcon.appiconset` instead (its 10 PNGs are
+already named the way `iconutil` expects; `Contents.json` is left out). The
+app then has no `Assets.car` and no `CFBundleIconName`, and the icon is a
+square with sharp corners. `ACTOOL=none macos/app/build-app.sh` and
+`-DEA_ACTOOL=` make that fallback on purpose.
+
+Without the icon package both builds still succeed, with a warning, and the
 bundles have no icon. Check the result with
 `ls macos/driver/build/EtherAudio.driver/Contents/Resources/` and
 `ls dist/build.noindex/EtherAudio.app/Contents/Resources/`.
@@ -189,6 +206,7 @@ Linux before every hand-over):
 
 ```sh
 macos/packaging/tests/run-all.sh       # bash -n, shellcheck (if installed), version, icon and script tests
+                                       # (on a Mac also an arm64 test build of the app, with and without actool)
 macos/app/run-tests.sh                 # Swift unit tests, needs swiftc; icon checks need Pillow
 ```
 
@@ -197,12 +215,20 @@ so the icon checks find Pillow (Prerequisites, item 5).
 
 `macos/app/Tests/capture-fixtures.sh` refreshes the JSON the Swift tests
 decode from a real engine (`cargo build -p ea-engine` first).
+`macos/app/Tests/capture-clock-fixture.sh` refreshes the clock warning
+capture: an engine following `tools/ptp-leader-sim`, both on loopback with
+test ports, so it is safe next to an installed EtherAudio (`cargo build -p
+ea-engine -p ptp-leader-sim` first).
+`macos/app/Tests/capture-network-fixture.sh` refreshes the network
+warning capture: a loopback engine (API port 47913, no PTP) receiving a
+stream added by SDP that stops after 2 s (`cargo build -p ea-engine`
+first).
 
 ## 3. Install for testing
 
 The driver gets audio only when the engine `etheraudiod` runs under launchd,
 because it receives the shared memory through the launchd Mach service
-`church.thebarn.etheraudio.engine.shm`. The simplest complete developer
+`org.fnlm.etheraudio.engine.shm`. The simplest complete developer
 install is:
 
 ```sh
@@ -266,18 +292,18 @@ the driver: `sudo rm -rf /Library/Audio/Plug-Ins/HAL/EtherAudio.driver && sudo k
 ## 4. Logs
 
 The driver logs to the unified log, subsystem
-`church.thebarn.etheraudio.driver`. It logs only from non-real-time threads:
+`org.fnlm.etheraudio.driver`. It logs only from non-real-time threads:
 start and stop of IO, engine connect and reconnect, and errors.
 
 ```sh
 # live
-log stream --level info --predicate 'subsystem == "church.thebarn.etheraudio.driver"'
+log stream --level info --predicate 'subsystem == "org.fnlm.etheraudio.driver"'
 # last 30 minutes
-log show --last 30m --info --predicate 'subsystem == "church.thebarn.etheraudio.driver"'
+log show --last 30m --info --predicate 'subsystem == "org.fnlm.etheraudio.driver"'
 ```
 
 In **Console.app**, start streaming (or open the log archive) and search
-`subsystem:church.thebarn.etheraudio.driver`. On current macOS versions,
+`subsystem:org.fnlm.etheraudio.driver`. On current macOS versions,
 third-party HAL plug-ins run in a separate helper process. On macOS 27 its
 log lines show the sender `com.apple.audio.Core-Audio-Driver-Service.helper`
 with the tag `(EtherAudio)`; Activity Monitor may list it as
@@ -292,7 +318,7 @@ Typical driver messages:
 
 | Message | Meaning |
 | --- | --- |
-| `driver: EtherAudio 0.0.2-alpha.2 initialised: 64 outputs x 64 inputs, input latency 240, output latency 240 frames, icon file://…` | The HAL loaded and initialised the plug-in with the stored size and latencies. `icon` is empty when the bundle has no `DeviceIcon.icns`. |
+| `driver: EtherAudio 0.0.2-alpha.5 initialised: 64 outputs x 64 inputs, input latency 240, output latency 240 frames, icon file://…` | The HAL loaded and initialised the plug-in with the stored size and latencies. `icon` is empty when the bundle has no `DeviceIcon.icns`. |
 | `engine link: connected to engine region, instance …, 64 outputs x 64 inputs, … bytes` | Shared memory is mapped. Audio can flow. |
 | `device: requesting 128 outputs x 32 inputs, … (now 64 x 64)` | The engine's settings differ from the device; the driver asked Core Audio for a configuration change. |
 | `device: now 128 outputs x 32 inputs, input latency …` | Core Audio applied the change. Apps see a new stream format. |
@@ -326,7 +352,7 @@ Engine logs are in `/Library/Logs/EtherAudio/etheraudiod.log`.
 **The device appears, but there is silence or nothing reaches the network**
 
 1. Is the engine running under launchd?
-   `sudo launchctl print system/church.thebarn.etheraudio.engine | head -20`.
+   `sudo launchctl print system/org.fnlm.etheraudio.engine | head -20`.
    An engine started by hand from a terminal cannot check in the Mach
    service, so the driver never connects. It free-runs: input is silent and
    output is discarded. Use `install-dev.sh`.
@@ -335,10 +361,10 @@ Engine logs are in `/Library/Logs/EtherAudio/etheraudiod.log`.
    > General > Login Items (Login Items & Extensions on some versions), in
    the Allow in the Background (Background App Activity) list, and launchd
    does not run it. Switch it on; if the engine does not start within about
-   10 seconds, `sudo launchctl kickstart -k system/church.thebarn.etheraudio.engine`.
+   10 seconds, `sudo launchctl kickstart -k system/org.fnlm.etheraudio.engine`.
 2. Look for `engine link:` messages in the driver log (see above).
    - `service not found`: the daemon plist is not loaded, or its
-     `MachServices` key does not contain `church.thebarn.etheraudio.engine.shm`.
+     `MachServices` key does not contain `org.fnlm.etheraudio.engine.shm`.
    - `no reply from engine`: the engine is hung or still starting. Check its
      log.
    - `engine not ready`: the engine answered before it finished setting up
@@ -349,7 +375,7 @@ Engine logs are in `/Library/Logs/EtherAudio/etheraudiod.log`.
    - `malformed reply`: the engine's reply broke the protocol (for example
      an error status with a memory entry attached). Reinstall both from the
      same build.
-   - A sandbox denial (`deny(1) mach-lookup church.thebarn.etheraudio.engine.shm`)
+   - A sandbox denial (`deny(1) mach-lookup org.fnlm.etheraudio.engine.shm`)
      means the driver's Info.plist lacks `AudioServerPlugIn_MachServices`.
      Rebuild from this tree.
 3. Is a TX stream configured and enabled? Check `etheraudio status` or the

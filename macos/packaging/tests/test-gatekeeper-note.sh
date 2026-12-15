@@ -46,13 +46,13 @@ expect_absent() {
     esac
 }
 
-PKG="/some/dist/EtherAudio-0.0.2-alpha.2.pkg"
+PKG="/some/dist/EtherAudio-0.0.2-alpha.5.pkg"
 DEV_APP="Developer ID Application: Example (ABCDE12345)"
 DEV_INST="Developer ID Installer: Example (ABCDE12345)"
 
 procedure_present() {
-    expect_contains "$1" "$2" "sudo installer -pkg EtherAudio-0.0.2-alpha.2.pkg -target /"
-    expect_contains "$1" "$2" "xattr -d com.apple.quarantine EtherAudio-0.0.2-alpha.2.pkg"
+    expect_contains "$1" "$2" "sudo installer -pkg EtherAudio-0.0.2-alpha.5.pkg -target /"
+    expect_contains "$1" "$2" "xattr -d com.apple.quarantine EtherAudio-0.0.2-alpha.5.pkg"
     expect_contains "$1" "$2" "Privacy & Security > Open Anyway"
     expect_contains "$1" "$2" "Installing on other Macs"
     expect_absent "$1" "$2" "/some/dist"
@@ -102,9 +102,9 @@ origin=Developer ID Application: Example (ABCDE12345)"
 expect_accept "signed, not notarized" 1 "dist/EtherAudio-1.0.0.pkg: accepted
 source=Developer ID
 origin=Developer ID Installer: Example (ABCDE12345)"
-expect_accept "unsigned pkg" 1 "dist/EtherAudio-0.0.2-alpha.2.pkg: rejected
+expect_accept "unsigned pkg" 1 "dist/EtherAudio-0.0.2-alpha.5.pkg: rejected
 source=no usable signature"
-expect_accept "ad-hoc dmg" 1 "dist/EtherAudio-0.0.2-alpha.2.dmg: rejected"
+expect_accept "ad-hoc dmg" 1 "dist/EtherAudio-0.0.2-alpha.5.dmg: rejected"
 expect_accept "rejected but notarized source" 1 "x.dmg: rejected
 source=Notarized Developer ID"
 expect_accept "no output" 1 ""

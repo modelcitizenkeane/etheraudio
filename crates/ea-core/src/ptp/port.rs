@@ -8,7 +8,10 @@
 //!
 //! The engine's PTP thread (normal priority, *not* real-time) owns the UDP
 //! sockets (event 319 and general 320, joined to 224.0.1.129, `IP_TOS` 0xB8,
-//! TTL 1) and does, in a loop:
+//! TTL 1; plus, with config `ptp.unicast_replies`, the same two ports bound
+//! to the interface address, which get unicast replies whatever the bind
+//! order of other programs, SPEC 6) and
+//! does, in a loop:
 //!
 //! 1. For each datagram on port 319: `port.on_event_message(bytes, rx_host_ns)`.
 //!    `rx_host_ns` is the kernel receive timestamp converted to host
@@ -162,8 +165,16 @@ pub struct PtpStats {
     pub delay_samples: u64,
     /// Path delay samples rejected as implausible.
     pub delay_rejected: u64,
+    /// Delay_Resp from our master, addressed to us, that matched no
+    /// outstanding Delay_Req (too late, duplicate or unknown sequence id).
+    pub unmatched_delay_resp: u64,
     /// Clock steps (each increments the epoch).
     pub steps: u64,
+    /// Offset samples over the step threshold that were ignored as
+    /// outliers: runs shorter than `step_confirm` that ended with a normal
+    /// sample (a run that leads to a step is not counted). Counted when the
+    /// run ends. Shown per hour by the network check (SPEC 7.9).
+    pub outliers_ignored: u64,
     /// Times a new master was selected.
     pub master_changes: u64,
 }
@@ -181,6 +192,26 @@ const LISTEN_INTERVALS: u64 = 4;
 pub const AUTO_MIN_LISTEN_NS: u64 = 8_000_000_000;
 /// Maximum Delay_Req rate.
 const MAX_DELAY_REQ_PER_S: usize = 8;
+/// Delay_Req interval until the master's logMinDelayReqInterval is learned
+/// from an accepted Delay_Resp (SPEC 6): at most one per second.
+const INITIAL_DELAY_REQ_INTERVAL_NS: u64 = 1_000_000_000;
+/// Outstanding Delay_Reqs kept for matching Delay_Resps.
+const DREQ_TABLE_LEN: usize = 8;
+/// A follower that has had Sync samples for this long without a path delay
+/// runs the servo with path delay 0 (SPEC 6).
+pub const NO_DELAY_GRACE_NS: u64 = 2_000_000_000;
+/// [`PtpPort::delay_missing`] is reported after following for this long.
+pub const DELAY_MISSING_REPORT_NS: u64 = 5_000_000_000;
+/// Time constant of the long-window average frequency used in holdover.
+const HOLDOVER_TAU_NS: f64 = 32.0e9;
+/// The holdover average is used only after this much locked time.
+const HOLDOVER_MIN_NS: u64 = 10_000_000_000;
+/// Until then, holdover uses the master's rate fitted from the raw Sync
+/// samples ([`RateFit`]) once they span this long.
+const RATE_FIT_MIN_NS: u64 = 2_000_000_000;
+/// A Sync sample this far (ns) off the fitted line means the master's time
+/// jumped: the fit starts again from that sample.
+const RATE_FIT_JUMP_NS: f64 = 10.0e6;
 /// Upper bound on the value returned by `next_deadline` relative to now.
 const MAX_TICK_NS: u64 = 250_000_000;
 
@@ -244,9 +275,75 @@ struct SyncSample {
     h2: u64,
 }
 
+/// Least-squares line through the Sync samples from the current master:
+/// master time t1 against host receive time h2. Its slope is the master's
+/// rate against the host clock, measured directly, so it does not depend
+/// on the servo having locked or on our own clock steps. With software
+/// timestamps (50 to 100 us of jitter) it is within a few ppm after a few
+/// seconds, where the servo's instantaneous output can be hundreds of ppm
+/// off (SPEC 6, holdover).
+#[derive(Clone, Copy, Debug, Default)]
+struct RateFit {
+    t1_0: i128,
+    h2_0: u64,
+    /// Sums over the samples of x = h2 - h2_0 and y = (t1 - t1_0) - x (ns).
+    n: f64,
+    sx: f64,
+    sy: f64,
+    sxx: f64,
+    sxy: f64,
+    span_ns: u64,
+}
+
+impl RateFit {
+    fn add(&mut self, t1: i128, h2: u64) {
+        if self.n == 0.0 {
+            self.t1_0 = t1;
+            self.h2_0 = h2;
+        }
+        let x = h2 as i128 - self.h2_0 as i128;
+        let y = ((t1 - self.t1_0) - x) as f64;
+        let x = x as f64;
+        if let Some((a, b)) = self.line() {
+            if (y - (a + b * x)).abs() > RATE_FIT_JUMP_NS {
+                *self = RateFit::default();
+                self.add(t1, h2);
+                return;
+            }
+        }
+        self.n += 1.0;
+        self.sx += x;
+        self.sy += y;
+        self.sxx += x * x;
+        self.sxy += x * y;
+        self.span_ns = self.span_ns.max(h2.saturating_sub(self.h2_0));
+    }
+
+    /// (intercept, slope) of y against x, with two or more distinct x.
+    fn line(&self) -> Option<(f64, f64)> {
+        let d = self.n * self.sxx - self.sx * self.sx;
+        if self.n < 2.0 || d <= 0.0 {
+            return None;
+        }
+        let b = (self.n * self.sxy - self.sx * self.sy) / d;
+        Some(((self.sy - b * self.sx) / self.n, b))
+    }
+
+    /// The master's rate against the host clock, once the samples span
+    /// [`RATE_FIT_MIN_NS`].
+    fn ratio(&self) -> Option<f64> {
+        if self.span_ns < RATE_FIT_MIN_NS {
+            return None;
+        }
+        self.line().map(|(_, b)| 1.0 + b)
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct PendingDelayReq {
     seq: u16,
+    /// Host time the Delay_Req was queued (for expiry of the table entry).
+    queued: u64,
     sync: SyncSample,
     h3: Option<u64>,
     t4: Option<i128>,
@@ -272,19 +369,45 @@ pub struct PtpPort {
     pending_fu: Option<PendingFollowUp>,
     last_sync: Option<SyncSample>,
     last_sync_sample_host: Option<u64>,
+    /// Host time of the first Sync sample from the current master.
+    first_sync_host: Option<u64>,
+    /// The servo runs without a path delay (none measured within
+    /// [`NO_DELAY_GRACE_NS`]).
+    no_delay_servo: bool,
+    /// Consecutive samples above the step threshold while waiting for a
+    /// first path delay (a step needs `servo.step_confirm` of them).
+    coarse_big: u32,
+    /// Servo samples over the step threshold in a row, not yet counted as
+    /// ignored outliers.
+    big_run: u32,
     sync_interval_ns: u64,
-    pending_dreq: Option<PendingDelayReq>,
+    /// The clock runs at the holdover rate because Syncs are missing.
+    holdover: bool,
+    /// No Sync for the Sync timeout (reported and logged once per loss).
+    sync_lost: bool,
+    /// Long-window average of the locked servo frequency, and how much
+    /// locked time it covers.
+    freq_avg: f64,
+    freq_avg_ns: u64,
+    /// The master's rate fitted from raw Sync samples (holdover before the
+    /// locked average is ready).
+    rate_fit: RateFit,
+    dreq_table: [Option<PendingDelayReq>; DREQ_TABLE_LEN],
+    dreq_table_next: usize,
     dreq_history: [u64; MAX_DELAY_REQ_PER_S],
     dreq_history_len: usize,
     dreq_history_next: usize,
     dreq_seq: u16,
-    master_log_min_dreq: i8,
+    /// The master's logMinDelayReqInterval, once a Delay_Resp carried one.
+    master_log_min_dreq: Option<i8>,
     // Leader state.
     next_announce: u64,
     next_sync: u64,
     announce_seq: u16,
     sync_seq: u16,
     pending_sync_tx: Option<u16>,
+    /// Leader mode: a better foreign master was reported (logged once).
+    leader_conflict_reported: bool,
     // Common.
     outgoing: VecDeque<Outgoing>,
     stats: PtpStats,
@@ -319,18 +442,29 @@ impl PtpPort {
             pending_fu: None,
             last_sync: None,
             last_sync_sample_host: None,
+            first_sync_host: None,
+            no_delay_servo: false,
+            coarse_big: 0,
+            big_run: 0,
             sync_interval_ns: DEFAULT_SYNC_INTERVAL_NS,
-            pending_dreq: None,
+            holdover: false,
+            sync_lost: false,
+            freq_avg: 0.0,
+            freq_avg_ns: 0,
+            rate_fit: RateFit::default(),
+            dreq_table: [None; DREQ_TABLE_LEN],
+            dreq_table_next: 0,
             dreq_history: [0; MAX_DELAY_REQ_PER_S],
             dreq_history_len: 0,
             dreq_history_next: 0,
             dreq_seq: 0,
-            master_log_min_dreq: -3,
+            master_log_min_dreq: None,
             next_announce: now_host_ns,
             next_sync: now_host_ns,
             announce_seq: 0,
             sync_seq: 0,
             pending_sync_tx: None,
+            leader_conflict_reported: false,
             outgoing: VecDeque::with_capacity(8),
             stats: PtpStats::default(),
             now: now_host_ns,
@@ -361,18 +495,7 @@ impl PtpPort {
         self.state_decision(now_host_ns);
         match self.role {
             PtpRole::Leader => self.leader_tick(now_host_ns),
-            PtpRole::Follower => {
-                let timeout = (16 * self.sync_interval_ns).max(2 * NS_PER_S as u64);
-                if let Some(t) = self.last_sync_sample_host {
-                    if self.servo.locked() && now_host_ns.saturating_sub(t) > timeout {
-                        log::warn!(
-                            "ptp: no Sync from master for {} ms, unlocked",
-                            timeout / 1_000_000
-                        );
-                        self.servo.unlock();
-                    }
-                }
-            }
+            PtpRole::Follower => self.follower_tick(now_host_ns),
             PtpRole::Listening => {}
         }
     }
@@ -407,10 +530,12 @@ impl PtpPort {
                 }
             }
             MessageType::DelayReq => {
-                if let Some(p) = self.pending_dreq.as_mut() {
-                    if p.seq == seq_id && p.h3.is_none() {
-                        p.h3 = Some(tx_host_ns);
-                        self.try_complete_delay();
+                if let Some(i) = self.find_dreq(seq_id) {
+                    if let Some(p) = self.dreq_table[i].as_mut() {
+                        if p.h3.is_none() {
+                            p.h3 = Some(tx_host_ns);
+                            self.try_complete_delay(i);
+                        }
                     }
                 }
             }
@@ -553,12 +678,123 @@ impl PtpPort {
         self.stats
     }
 
+    /// Rate of the PTP clock against the host clock, in ppm: while following,
+    /// the holdover rate once there is one (the long-window average, or the
+    /// rate fitted from the Sync samples; the servo's instantaneous output
+    /// carries the noise of one Sync sample); else the clock's current rate.
+    pub fn freq_ppm(&self) -> f64 {
+        let ratio = match self.holdover_ratio() {
+            Some(r) if self.role == PtpRole::Follower => r,
+            _ => self.clock.ratio,
+        };
+        (ratio - 1.0) * 1e6
+    }
+
+    /// Following a master for at least [`DELAY_MISSING_REPORT_NS`] without
+    /// any accepted Delay_Resp: the clock follows the master's rate, but its
+    /// phase is off by the (unknown) path delay.
+    pub fn delay_missing(&self) -> bool {
+        self.role == PtpRole::Follower
+            && self.mean_path_delay.is_none()
+            && self.now.saturating_sub(self.listening_since) >= DELAY_MISSING_REPORT_NS
+    }
+
+    /// Following, but no Sync from the master for the Sync timeout
+    /// (max(2 s, 16 sync intervals)); the clock holds over.
+    pub fn sync_lost(&self) -> bool {
+        self.role == PtpRole::Follower && self.sync_lost
+    }
+
+    /// The clock runs at the long-window average rate because Syncs are
+    /// missing (two and a half sync intervals or more).
+    pub fn in_holdover(&self) -> bool {
+        self.role == PtpRole::Follower && self.holdover
+    }
+
+    /// Leader mode only: a qualified foreign master whose dataset beats
+    /// ours, so there are two leaders on the domain (SPEC 6).
+    pub fn leader_conflict(&self) -> Option<&ForeignMaster> {
+        if self.cfg.mode != PtpMode::Leader || self.role != PtpRole::Leader {
+            return None;
+        }
+        let me = self.port_identity;
+        let d0 = self.local_dataset();
+        self.foreign
+            .best(self.now, me)
+            .filter(|fm| compare_datasets(&fm.dataset(me), &d0).a_wins())
+    }
+
     // --------------------------------------------------------------- internal
 
     fn note_time(&mut self, t: u64) {
         if t > self.now {
             self.now = t;
         }
+    }
+
+    fn local_dataset(&self) -> BmcaDataset {
+        BmcaDataset::local(
+            self.cfg.priority1,
+            self.cfg.clock_quality,
+            self.cfg.priority2,
+            self.port_identity,
+        )
+    }
+
+    /// Follower timers: holdover after missing Syncs, Sync timeout.
+    fn follower_tick(&mut self, now: u64) {
+        let timeout = (16 * self.sync_interval_ns).max(2 * NS_PER_S as u64);
+        // Since the last Sync sample, or since we started following.
+        let since = now.saturating_sub(self.last_sync_sample_host.unwrap_or(self.listening_since));
+        if self.last_sync_sample_host.is_some()
+            && !self.holdover
+            && since > 2 * self.sync_interval_ns + self.sync_interval_ns / 2
+        {
+            // Two Syncs missing: the servo's last output carries the
+            // proportional term of one noisy sample, so run at the
+            // long-window average instead until Syncs return.
+            self.holdover = true;
+            if let Some(r) = self.holdover_ratio() {
+                self.clock.set_ratio(now, r);
+            }
+        }
+        if !self.sync_lost && since > timeout {
+            self.sync_lost = true;
+            match self.last_sync_sample_host {
+                Some(_) => log::warn!(
+                    "ptp: no Sync from master for {} ms, unlocked; holding over at {:+.3} ppm",
+                    timeout / 1_000_000,
+                    self.freq_ppm()
+                ),
+                None => log::warn!(
+                    "ptp: following master {} but no Sync received for {} ms",
+                    self.parent
+                        .map(|p| p.port_identity.to_string())
+                        .unwrap_or_default(),
+                    timeout / 1_000_000
+                ),
+            }
+            self.servo.unlock();
+        }
+    }
+
+    /// The holdover rate: 1 + the long-window average frequency, once it
+    /// covers enough locked time; before that (the first lock time plus
+    /// 10 s after every master change) the master's rate fitted from the
+    /// raw Sync samples, once they span 2 s.
+    fn holdover_ratio(&self) -> Option<f64> {
+        if self.freq_avg_ns >= HOLDOVER_MIN_NS {
+            return Some(1.0 + self.freq_avg);
+        }
+        self.rate_fit.ratio()
+    }
+
+    /// Adds one locked servo output, held for `dt_ns`, to the average: a
+    /// running mean until it covers [`HOLDOVER_TAU_NS`], then an EWMA.
+    fn update_freq_avg(&mut self, freq: f64, dt_ns: u64) {
+        self.freq_avg_ns = self.freq_avg_ns.saturating_add(dt_ns);
+        let w = (dt_ns as f64 / (self.freq_avg_ns as f64).min(HOLDOVER_TAU_NS)).min(1.0);
+        self.freq_avg += w * (freq - self.freq_avg);
     }
 
     fn listen_period(&self) -> u64 {
@@ -732,6 +968,8 @@ impl PtpPort {
             .unwrap_or(DEFAULT_SYNC_INTERVAL_NS);
         let sample = SyncSample { t1, h2 };
         self.last_sync = Some(sample);
+        let first = *self.first_sync_host.get_or_insert(h2);
+        self.rate_fit.add(t1, h2);
 
         let t2 = self.clock.ptp_at(h2);
         let offset = t2 - t1 - self.mean_path_delay.unwrap_or(0) as i128;
@@ -739,18 +977,65 @@ impl PtpPort {
         self.last_offset = offset;
         self.stats.sync_samples += 1;
 
-        if self.mean_path_delay.is_none() {
-            // No path delay yet: only a coarse step, no slewing or lock.
+        if self.mean_path_delay.is_none()
+            && !self.no_delay_servo
+            && h2.saturating_sub(first) >= NO_DELAY_GRACE_NS
+        {
+            // The master has not answered (or we could not match) any
+            // Delay_Req. Without the servo the clock would run at the host
+            // crystal's rate and step every 1 ms of drift; with path delay 0
+            // it follows the master's rate and is only off in phase by the
+            // one-way delay.
+            self.no_delay_servo = true;
+            log::warn!(
+                "ptp: no delay measurement from master {} after {} s ({} Delay_Req sent, {} \
+                 Delay_Resp unmatched); following its rate with path delay 0",
+                self.parent
+                    .map(|p| p.port_identity.to_string())
+                    .unwrap_or_default(),
+                NO_DELAY_GRACE_NS / NS_PER_S as u64,
+                self.stats.tx_delay_req,
+                self.stats.unmatched_delay_resp
+            );
+        }
+        if self.mean_path_delay.is_none() && !self.no_delay_servo {
+            // Waiting for a first path delay: only a coarse step, no
+            // slewing or lock.
             if offset.unsigned_abs() > self.cfg.servo.step_threshold_ns.unsigned_abs() {
-                self.step_clock(now, offset);
+                self.coarse_big = self.coarse_big.saturating_add(1);
+                if self.coarse_big >= self.cfg.servo.step_confirm.max(1) {
+                    self.coarse_big = 0;
+                    self.step_clock(now, offset);
+                }
+            } else {
+                self.stats.outliers_ignored += u64::from(self.coarse_big);
+                self.coarse_big = 0;
             }
         } else {
+            let big = offset.unsigned_abs() > self.cfg.servo.step_threshold_ns.unsigned_abs();
             match self.servo.sample(offset, self.sync_interval_ns) {
-                ServoOutput::Step { offset_ns } => self.step_clock(now, offset_ns),
-                ServoOutput::Adjust { freq } => self.clock.set_ratio(now, 1.0 + freq),
+                ServoOutput::Step { offset_ns } => {
+                    self.big_run = 0;
+                    self.step_clock(now, offset_ns)
+                }
+                ServoOutput::Adjust { freq } => {
+                    if big {
+                        // Held by the servo: an outlier unless a step follows.
+                        self.big_run = self.big_run.saturating_add(1);
+                    } else {
+                        self.stats.outliers_ignored += u64::from(self.big_run);
+                        self.big_run = 0;
+                    }
+                    self.clock.set_ratio(now, 1.0 + freq);
+                    if self.servo.locked() {
+                        self.update_freq_avg(freq, self.sync_interval_ns);
+                    }
+                }
             }
         }
         self.last_sync_sample_host = Some(now);
+        self.holdover = false;
+        self.sync_lost = false;
         self.maybe_send_delay_req(now);
     }
 
@@ -774,8 +1059,13 @@ impl PtpPort {
                 return false;
             }
         }
-        // Honour a slower logMinDelayReqInterval from the master (10 % slack).
-        if let Some(min) = log_interval_ns(self.master_log_min_dreq) {
+        // Honour a slower logMinDelayReqInterval from the master (10 %
+        // slack); until one is learned, at most one per second.
+        let min = match self.master_log_min_dreq {
+            Some(l) => log_interval_ns(l),
+            None => Some(INITIAL_DELAY_REQ_INTERVAL_NS),
+        };
+        if let Some(min) = min {
             if min > NS_PER_S as u64 / MAX_DELAY_REQ_PER_S as u64 && self.dreq_history_len > 0 {
                 let last = self.dreq_history
                     [(self.dreq_history_next + MAX_DELAY_REQ_PER_S - 1) % MAX_DELAY_REQ_PER_S];
@@ -814,12 +1104,14 @@ impl PtpPort {
             true,
         );
         self.stats.tx_delay_req += 1;
-        self.pending_dreq = Some(PendingDelayReq {
+        self.dreq_table[self.dreq_table_next] = Some(PendingDelayReq {
             seq,
+            queued: now,
             sync,
             h3: None,
             t4: None,
         });
+        self.dreq_table_next = (self.dreq_table_next + 1) % DREQ_TABLE_LEN;
         self.dreq_history[self.dreq_history_next] = now;
         self.dreq_history_next = (self.dreq_history_next + 1) % MAX_DELAY_REQ_PER_S;
         self.dreq_history_len = (self.dreq_history_len + 1).min(MAX_DELAY_REQ_PER_S);
@@ -830,29 +1122,43 @@ impl PtpPort {
             self.stats.rx_ignored += 1;
             return;
         }
-        let Some(p) = self.pending_dreq.as_mut() else {
+        let Some(i) = self.find_dreq(h.sequence_id) else {
+            self.stats.unmatched_delay_resp += 1;
             return;
         };
-        if p.seq != h.sequence_id || p.t4.is_some() {
+        let Some(p) = self.dreq_table[i].as_mut() else {
+            return;
+        };
+        if p.t4.is_some() {
+            self.stats.unmatched_delay_resp += 1;
             return;
         }
         p.t4 = Some(recv.to_ns() - h.correction.ns() as i128);
         if log_interval_ns(h.log_message_interval).is_some() {
-            self.master_log_min_dreq = h.log_message_interval;
+            self.master_log_min_dreq = Some(h.log_message_interval);
         }
-        self.try_complete_delay();
+        self.try_complete_delay(i);
+    }
+
+    /// Index of the outstanding Delay_Req with sequence id `seq`. Entries
+    /// older than 8 s are not matched (the id may have been reused).
+    fn find_dreq(&self, seq: u16) -> Option<usize> {
+        let now = self.now;
+        self.dreq_table.iter().position(|e| {
+            e.is_some_and(|p| p.seq == seq && now.saturating_sub(p.queued) < 8 * NS_PER_S as u64)
+        })
     }
 
     /// meanPathDelay = ((t4 − t1) − (t3 − t2)) / 2, with the local interval
     /// t3 − t2 taken from host timestamps scaled by the current rate. This is
     /// independent of the clock's phase, so steps or slews between the Sync
     /// and the Delay_Req do not corrupt the measurement.
-    fn try_complete_delay(&mut self) {
-        let Some(p) = self.pending_dreq else { return };
+    fn try_complete_delay(&mut self, i: usize) {
+        let Some(p) = self.dreq_table[i] else { return };
         let (Some(h3), Some(t4)) = (p.h3, p.t4) else {
             return;
         };
-        self.pending_dreq = None;
+        self.dreq_table[i] = None;
         let local = (h3 as i128 - p.sync.h2 as i128) as f64 * self.clock.ratio;
         let delay = ((t4 - p.sync.t1) as f64 - local) / 2.0;
         // Also rejects NaN.
@@ -986,15 +1292,35 @@ impl PtpPort {
             if self.role != PtpRole::Leader {
                 self.become_leader(now);
             }
+            let conflict = self.leader_conflict().map(|fm| {
+                (
+                    fm.announce.gm_identity,
+                    fm.announce.gm_priority1,
+                    fm.announce.gm_clock_quality.clock_class,
+                    fm.src_ip,
+                )
+            });
+            match conflict {
+                Some((gm, p1, class, ip)) if !self.leader_conflict_reported => {
+                    self.leader_conflict_reported = true;
+                    log::warn!(
+                        "ptp: clock role is leader, but a better clock leader is on the \
+                         network: {gm} (priority1 {p1}, class {class}, {}); there are now two \
+                         leaders. Set the clock role to automatic.",
+                        ip.map(|i| i.to_string())
+                            .unwrap_or_else(|| "address unknown".into())
+                    );
+                }
+                None if self.leader_conflict_reported => {
+                    self.leader_conflict_reported = false;
+                    log::info!("ptp: the other clock leader is gone");
+                }
+                _ => {}
+            }
             return;
         }
         let me = self.port_identity;
-        let d0 = BmcaDataset::local(
-            self.cfg.priority1,
-            self.cfg.clock_quality,
-            self.cfg.priority2,
-            me,
-        );
+        let d0 = self.local_dataset();
         let best = self.foreign.best(now, me).map(|fm| {
             (
                 fm.port_identity,
@@ -1049,11 +1375,24 @@ impl PtpPort {
         self.pending_fu = None;
         self.last_sync = None;
         self.last_sync_sample_host = None;
-        self.pending_dreq = None;
-        self.master_log_min_dreq = -3;
+        self.first_sync_host = None;
+        self.no_delay_servo = false;
+        self.coarse_big = 0;
+        self.big_run = 0;
+        self.holdover = false;
+        self.sync_lost = false;
+        self.dreq_table = [None; DREQ_TABLE_LEN];
+        self.master_log_min_dreq = None;
     }
 
     fn enter_listening(&mut self, now: u64) {
+        // Losing the master: keep running at the long-window average rate
+        // rather than the servo's last (noisy) output.
+        if self.role == PtpRole::Follower {
+            if let Some(r) = self.holdover_ratio() {
+                self.clock.set_ratio(now, r);
+            }
+        }
         self.parent = None;
         self.reset_follower_state();
         self.pending_sync_tx = None;
@@ -1068,6 +1407,10 @@ impl PtpPort {
             parent.gm_identity
         );
         self.reset_follower_state();
+        // The average and the fit belong to the previous master's rate.
+        self.freq_avg = 0.0;
+        self.freq_avg_ns = 0;
+        self.rate_fit = RateFit::default();
         self.pending_sync_tx = None;
         self.parent = Some(parent);
         self.role = PtpRole::Follower;
@@ -1080,6 +1423,12 @@ impl PtpPort {
             "ptp: becoming leader as {}",
             self.port_identity.clock_identity
         );
+        if self.role == PtpRole::Follower {
+            if let Some(r) = self.holdover_ratio() {
+                self.clock.set_ratio(now, r);
+            }
+        }
+        self.leader_conflict_reported = false;
         self.parent = None;
         self.reset_follower_state();
         self.role = PtpRole::Leader;
@@ -1445,9 +1794,174 @@ mod tests {
         assert_eq!(p.role(), PtpRole::Listening);
     }
 
+    /// A leader-mode port forwarding its messages to `p` (with Delay_Resp
+    /// answered) for `dur` from `t0`; `deliver` filters what reaches `p`.
+    fn run_pair(
+        gm: &mut PtpPort,
+        p: &mut PtpPort,
+        t0: u64,
+        dur: u64,
+        mut deliver: impl FnMut(&PtpPort, MessageType) -> bool,
+    ) {
+        let mut t = t0;
+        while t < t0 + dur {
+            gm.on_tick(t);
+            while let Some(o) = gm.pop_outgoing() {
+                if o.want_tx_timestamp {
+                    gm.on_tx_timestamp(o.seq_id, o.msg_type, t);
+                }
+                if deliver(p, o.msg_type) {
+                    match o.port {
+                        UdpPort::Event => p.on_event_message(&o.bytes, t + 100_000),
+                        UdpPort::General => {
+                            p.on_general_message(&o.bytes, t + 100_000, Ipv4Addr::new(10, 0, 0, 9))
+                        }
+                    }
+                }
+            }
+            p.on_tick(t);
+            while let Some(o) = p.pop_outgoing() {
+                if o.want_tx_timestamp {
+                    p.on_tx_timestamp(o.seq_id, o.msg_type, t);
+                }
+                if o.port == UdpPort::Event {
+                    gm.on_event_message(&o.bytes, t + 100_000);
+                }
+            }
+            t += MS;
+        }
+    }
+
+    fn gm_port(priority1: u8) -> PtpPort {
+        let mut c = PtpConfig::new(cid(9), 0);
+        c.mode = PtpMode::Leader;
+        c.priority1 = priority1;
+        PtpPort::new(c, 0)
+    }
+
+    /// Fix 4: the Sync timeout no longer depends on lock. A follower that
+    /// got only three Syncs (never locked) reports the loss and holds over.
+    #[test]
+    fn sync_timeout_reported_without_lock() {
+        let mut gm = gm_port(100);
+        let mut p = PtpPort::new(PtpConfig::new(cid(1), 0), 0);
+        run_pair(&mut gm, &mut p, 0, 6 * S, |p, t| match t {
+            MessageType::Sync | MessageType::FollowUp => p.stats().sync_samples < 3,
+            _ => true,
+        });
+        assert_eq!(p.role(), PtpRole::Follower);
+        assert_eq!(p.stats().sync_samples, 3);
+        assert!(!p.time_map().locked);
+        assert!(p.sync_lost());
+        assert!(p.in_holdover());
+        // Syncs come back: the loss is cleared.
+        run_pair(&mut gm, &mut p, 6 * S, S, |_, _| true);
+        assert!(!p.sync_lost());
+        assert!(!p.in_holdover());
+    }
+
+    /// A follower that hears Announces but never a Sync reports it too.
+    #[test]
+    fn sync_timeout_reported_when_no_sync_ever() {
+        let mut gm = gm_port(100);
+        let mut p = PtpPort::new(PtpConfig::new(cid(1), 0), 0);
+        run_pair(&mut gm, &mut p, 0, 7 * S, |_, t| t == MessageType::Announce);
+        assert_eq!(p.role(), PtpRole::Follower);
+        assert!(p.sync_lost());
+        assert!(p.delay_missing());
+    }
+
+    /// Fix 6: in leader mode, a better qualified foreign master is reported
+    /// (two leaders on the network); a worse one is not.
+    #[test]
+    fn leader_mode_reports_better_foreign_master() {
+        for (gm_priority, expect) in [(100u8, true), (255, false)] {
+            let mut gm = gm_port(gm_priority);
+            let mut c = PtpConfig::new(cid(1), 0);
+            c.mode = PtpMode::Leader;
+            let mut p = PtpPort::new(c, 0);
+            assert!(p.leader_conflict().is_none());
+            run_pair(&mut gm, &mut p, 0, 3 * S, |_, _| true);
+            assert_eq!(p.role(), PtpRole::Leader);
+            assert_eq!(
+                p.leader_conflict().is_some(),
+                expect,
+                "priority1 {gm_priority}"
+            );
+            if expect {
+                let fm = p.leader_conflict().unwrap();
+                assert_eq!(fm.announce.gm_identity, cid(9));
+                assert_eq!(fm.src_ip, Some(Ipv4Addr::new(10, 0, 0, 9)));
+            }
+            // The other leader goes away: announce timeout clears it.
+            for k in 0..50 {
+                p.on_tick(3 * S + k * 100 * MS);
+            }
+            assert!(p.leader_conflict().is_none());
+        }
+        // Automatic mode follows instead: never a conflict.
+        let mut gm = gm_port(100);
+        let mut p = PtpPort::new(PtpConfig::new(cid(1), 0), 0);
+        run_pair(&mut gm, &mut p, 0, 3 * S, |_, _| true);
+        assert_eq!(p.role(), PtpRole::Follower);
+        assert!(p.leader_conflict().is_none());
+    }
+
+    /// A Delay_Resp from the master for a sequence id we never sent is
+    /// counted as unmatched, not silently dropped.
+    #[test]
+    fn unmatched_delay_resp_counted() {
+        let mut gm = gm_port(100);
+        let mut p = PtpPort::new(PtpConfig::new(cid(1), 0), 0);
+        run_pair(&mut gm, &mut p, 0, 3 * S, |_, _| true);
+        assert_eq!(p.role(), PtpRole::Follower);
+        let before = p.stats().unmatched_delay_resp;
+        let h = Header::new(MessageType::DelayResp, 0, gm.port_identity(), 60_000, -3);
+        let m = Message {
+            header: h,
+            body: Body::DelayResp {
+                receive_timestamp: PtpTime::ZERO,
+                requesting_port_identity: p.port_identity(),
+            },
+        };
+        p.on_general_message(&m.to_vec(), 3 * S, Ipv4Addr::new(10, 0, 0, 9));
+        assert_eq!(p.stats().unmatched_delay_resp, before + 1);
+    }
+
     #[test]
     fn advance_skips_when_late() {
         assert_eq!(advance(100, 10, 105), 110);
         assert_eq!(advance(100, 10, 150), 160);
+    }
+
+    #[test]
+    fn rate_fit_measures_the_master_rate_and_restarts_on_a_jump() {
+        let mut fit = RateFit::default();
+        let t0: i128 = 1_765_000_000_000_000_000;
+        let h0 = 5_000_000_000u64;
+        let ratio = 1.0 + 40e-6;
+        // 8 Syncs per second with +-50 us of alternating jitter.
+        let sample = |k: u64, jump: i128| {
+            let h = h0 + k * 125_000_000;
+            let j = if k % 2 == 0 { 50_000 } else { -50_000 };
+            let t1 = t0 + ((k * 125_000_000) as f64 * ratio) as i128 + j + jump;
+            (t1, h)
+        };
+        for k in 0..16 {
+            let (t1, h) = sample(k, 0);
+            fit.add(t1, h);
+        }
+        assert_eq!(fit.ratio(), None, "under 2 s of samples");
+        for k in 16..80 {
+            let (t1, h) = sample(k, 0);
+            fit.add(t1, h);
+        }
+        let r = fit.ratio().unwrap();
+        assert!(((r - ratio) * 1e6).abs() < 2.0, "{} ppm", (r - 1.0) * 1e6);
+        // The master's time jumps by 100 ms: the fit starts again.
+        let (t1, h) = sample(80, 100_000_000);
+        fit.add(t1, h);
+        assert_eq!(fit.ratio(), None);
+        assert_eq!(fit.n, 1.0);
     }
 }

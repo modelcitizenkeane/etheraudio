@@ -55,6 +55,8 @@
   <div class="banner info" id="b-restart" role="status" hidden>EtherAudio is restarting to change the channel count. This takes a few seconds.</div>
   <div class="banner ok" id="b-done" role="status" hidden><span id="b-done-msg"></span> <button class="link" type="button" id="b-done-x">Dismiss</button></div>
   <div class="banner warn" id="b-iface" role="status" hidden><strong>Network:</strong> <span id="b-iface-msg"></span></div>
+  <div class="banner warn" id="b-clock" role="status" hidden></div>
+  <div class="banner warn" id="b-net" role="status" hidden></div>
   <div class="banner warn" id="b-wifi" role="status" hidden>This Mac sends and receives audio over Wi-Fi. Use a wired connection for more than a few channels.</div>
   <div class="banner warn" id="b-conflict" role="status" hidden><strong>Another Mac uses this Mac's EtherAudio identity</strong> (<span id="b-conflict-msg"></span>). One of them was probably copied from the other. <a href="#settings" id="b-conflict-go">Make a new identity in Settings</a>.</div>
   <div class="banner warn" id="b-sync" role="status" hidden>The audio device has not picked up the change yet. If this stays, choose "Restart Core Audio" in the EtherAudio menu bar menu.</div>
@@ -210,11 +212,31 @@
       <label class="f"><span>Clock role</span><select id="set-ptp">
         <option value="auto">Automatic (follow a leader, lead if none)</option>
         <option value="follower">Always follow</option>
-        <option value="leader">Always lead</option>
+        <option value="leader">Always lead (only when every device is EtherAudio)</option>
       </select></label>
       <button class="btn" type="submit">Save</button>
     </div>
     <dl class="facts" id="set-clock"></dl>
+    <p class="err" role="alert" hidden></p>
+  </form>
+
+  <form class="card set" id="set-np" novalidate>
+    <h2>Network protection</h2>
+    <div class="row">
+      <label class="f"><span>Priority markings</span><select id="set-qos">
+        <option value="aes67">AES67 (default)</option>
+        <option value="dante">Dante</option>
+        <option value="dante_cs7">Dante, clock events CS7</option>
+      </select></label>
+      <label class="f"><span>Backup IGMP querier</span><select id="set-igq">
+        <option value="auto">Automatic (when the network has none)</option>
+        <option value="on">Always</option>
+        <option value="off">Off</option>
+      </select></label>
+      <button class="btn" type="submit">Save</button>
+    </div>
+    <label class="switch"><input type="checkbox" role="switch" id="set-igr"> <span>Keep multicast subscriptions alive</span></label>
+    <p class="hint">Leave this at AES67 unless your switch is set up for Dante. Dante devices with current firmware use the AES67 markings in AES67 mode. The Dante settings mark audio DSCP 46, for a switch that gives DSCP 46 top priority. The querier and the refresh keep multicast audio flowing through switches that have IGMP snooping but no querier. Applied at once.</p>
     <p class="err" role="alert" hidden></p>
   </form>
 
@@ -268,6 +290,11 @@
       <thead><tr><th scope="col">Stream</th><th scope="col">Inputs</th><th scope="col">State</th><th scope="col" class="num">Packets</th><th scope="col" class="num">Written</th><th scope="col" class="num">Lost</th><th scope="col" class="num">Late</th><th scope="col" class="num">Early</th><th scope="col" class="num">Malformed</th><th scope="col" class="num">Ignored</th></tr></thead>
       <tbody></tbody></table></div>
     <p class="empty" id="st-rx-empty" hidden>Nothing is being received.</p>
+  </div>
+  <div class="card">
+    <h2>Network check</h2>
+    <dl class="facts" id="st-net"></dl>
+    <dl class="facts" id="st-find"></dl>
   </div>
   <div class="card">
     <h2>Engine</h2>

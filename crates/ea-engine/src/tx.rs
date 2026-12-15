@@ -2,17 +2,34 @@
 // License, v. 2.0. If a copy of the MPL was not distributed with this
 // file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
-//! The real-time transmit thread (SPEC 3.1, 5, 7).
+//! The real-time transmit thread (SPEC 3.1, 3.4, 5, 7).
 //!
-//! Every 1 ms (absolute deadline) the thread reads the media clock from
-//! shared memory and, for every enabled transmit stream, sends each packet
-//! of 48 frames `[S, S+48)` whose last sample is in the past
-//! (`M_now >= S + 48`). Only frames inside the play window
-//! ([`ShmHeader::play_window`], SPEC 3.1) are sent as audio: frames the
-//! driver's current play timeline wrote, on the clock epoch the engine is
-//! using, not older than `play_written_until − EA_PLAY_VALID_FRAMES`.
-//! Everything else, and everything while `driver_state != 1`, is silence.
-//! After copying a packet's frames the window is re-checked
+//! Packets are 48 frames `[S, S+48)` with `S` a multiple of 48 and RTP
+//! timestamp `S`. Packet `S` leaves at media time `S + TX_SEND_LEAD_FRAMES`
+//! (0.25 ms after its first frame), so its *send age* (send time minus the
+//! media time of its timestamp) is the same for every packet at any clock
+//! rate. That is safe because the driver writes play audio ahead of time:
+//! Core Audio delivers output at least the device safety offset
+//! (`EA_IO_SAFETY_FRAMES`, 48 frames) before it is due, so all 48 frames of
+//! a packet are in the play ring by media time `S − 1` (SPEC 3.4). The
+//! thread wakes on the media clock, at the host time the current anchor
+//! gives for the next send instant ([`next_wake_host_ns`]), not on a fixed
+//! host-time grid, which would make the send age slide through a whole
+//! packet whenever the media clock runs off the host clock (following a
+//! PTP leader).
+//!
+//! A packet the driver has written only partly at its send time (the
+//! driver is writing it right now, later than Core Audio promises) waits
+//! one wake and leaves a packet later, whole, instead of with a gap
+//! ([`send_now`]); a packet sent one wake or more after its send instant
+//! counts as `late_sends` (SPEC 7.7).
+//!
+//! Only frames inside the play window ([`ShmHeader::play_window`],
+//! SPEC 3.1) are sent as audio: frames the driver's current play timeline
+//! wrote, on the clock epoch the engine is using, not older than
+//! `play_written_until − EA_PLAY_VALID_FRAMES`. Everything else, and
+//! everything while `driver_state != 1`, is silence. After copying a
+//! packet's frames the window is re-checked
 //! ([`ShmHeader::play_window_intact`]); if the driver started a new play
 //! timeline meanwhile, or wrote so far ahead that the copied ring slots may
 //! hold a later lap, the packet is sent silent.
@@ -21,9 +38,9 @@
 //! so the engine cannot erase frames the driver wrote for later.
 //!
 //! REAL-TIME: the loop does not allocate, lock, log or block other than
-//! the periodic absolute sleep and a non-blocking `send` on a socket the
-//! control plane connected to the destination. The packet buffer
-//! lives on the stack; the stream table is read through RCU.
+//! the absolute sleep until the next send instant and a non-blocking
+//! `send` on a socket the control plane connected to the destination. The
+//! packet buffer lives on the stack; the stream table is read through RCU.
 
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -32,7 +49,9 @@ use ea_core::hostclock;
 use ea_core::l24;
 use ea_core::ring::Ring;
 use ea_core::rtp::{self, RtpHeader, AES67_PAYLOAD_TYPE, RTP_HEADER_LEN};
-use ea_core::shm::{PlayWindow, ShmHeader, SEQLOCK_RT_MAX_RETRIES};
+use ea_core::shm::{
+    PlayWindow, ShmHeader, EA_IO_SAFETY_FRAMES, EA_TX_PATH_FRAMES, SEQLOCK_RT_MAX_RETRIES,
+};
 
 use crate::config::MAX_TX_CHANNELS;
 use crate::rcu::RcuReader;
@@ -43,8 +62,23 @@ use crate::streams::{StreamTable, TxEntry, TX_FRAMES_PER_PACKET};
 /// per wake (RT-safe).
 pub static MAX_WAKE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Tx thread period.
+/// Largest lateness of a tx wake against its target host time (ns), for
+/// the same report. One atomic `fetch_max` per wake (RT-safe).
+pub static MAX_WAKE_LATE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Nominal tx thread period (one packet). Also the wake interval while no
+/// clock is published yet.
 pub const TX_PERIOD_NS: u64 = 1_000_000;
+/// Packet `S` is sent at media time `S + TX_SEND_LEAD_FRAMES` (SPEC 3.4,
+/// `EA_TX_PATH_FRAMES`: 12 frames, 0.25 ms).
+pub const TX_SEND_LEAD_FRAMES: u64 = EA_TX_PATH_FRAMES as u64;
+// Every frame of packet S is in the play ring by its send time: the frame
+// S + 47 is written by S + 47 − EA_IO_SAFETY_FRAMES (Core Audio's safety
+// offset), which must not be after S + TX_SEND_LEAD_FRAMES.
+const _: () = assert!(TX_FRAMES_PER_PACKET <= EA_IO_SAFETY_FRAMES as u64 + TX_SEND_LEAD_FRAMES + 1);
+/// Shortest sleep between two wakes, so that a nonsensical anchor can
+/// never make the thread spin.
+const MIN_WAKE_GAP_NS: u64 = 20_000;
 /// At most this many packets per stream per wake (catch-up after a stall).
 pub const MAX_PACKETS_PER_WAKE: u32 = 8;
 /// If a stream is further behind than this many packets it skips ahead.
@@ -123,6 +157,42 @@ pub fn classify(window: &PlayWindow, s: u64, n: u64, lo: u64, hi: u64) -> Packet
     }
 }
 
+/// The next send instant after `m_now` on the media clock: the smallest
+/// `k × 48 + TX_SEND_LEAD_FRAMES` greater than `m_now`. Pure.
+pub fn next_send_media(m_now: u64) -> u64 {
+    let n = TX_FRAMES_PER_PACKET;
+    let lead = TX_SEND_LEAD_FRAMES;
+    if m_now < lead {
+        lead
+    } else {
+        ((m_now - lead) / n + 1) * n + lead
+    }
+}
+
+/// Host time of the next tx wake: the next send instant after `m_now`
+/// through `anchor` (so the wakes follow the media clock at any rate), at
+/// least [`MIN_WAKE_GAP_NS`] and at most two periods after `now`. Pure.
+pub fn next_wake_host_ns(anchor: &ClockAnchor, m_now: u64, now: u64) -> u64 {
+    // +1 ns: `host_at` rounds to the nearest ns, and M(wake) must not fall
+    // just short of the send instant.
+    let target = anchor.host_at(next_send_media(m_now)).saturating_add(1);
+    target.clamp(
+        now.saturating_add(MIN_WAKE_GAP_NS),
+        now.saturating_add(2 * TX_PERIOD_NS),
+    )
+}
+
+/// True if packet `[s, s+n)` may leave at its send instant. False only
+/// while the current play timeline has written part of it but not all
+/// (the driver is writing it right now, later than Core Audio's safety
+/// offset promises): it then waits one wake and leaves whole, instead of
+/// now with a gap. A packet the driver has not reached at all leaves at
+/// once (an underrun, or silence before a timeline starts). Pure.
+#[inline]
+pub fn send_now(window: &PlayWindow, s: u64, n: u64) -> bool {
+    window.is_empty() || window.hi <= s || window.hi >= s + n
+}
+
 /// Builds the RTP packet for media samples `[s, s+48)` of stream `e` into
 /// `buf` and returns `(length, fill)`. RT-safe (no allocation).
 pub fn build_tx_packet(
@@ -173,11 +243,14 @@ pub fn build_tx_packet(
     (len, fill)
 }
 
-/// Sends every due packet of one stream. RT-safe.
+/// Sends every due packet of one stream at media time `m_now`: packet `S`
+/// is due at `S + TX_SEND_LEAD_FRAMES` (unless [`send_now`] holds it for
+/// one wake) and always goes at `S + 48 + TX_SEND_LEAD_FRAMES`. RT-safe.
 pub fn service_stream(e: &TxEntry, play: &PlaySource<'_>, m_now: u64, epoch: u32, buf: &mut [u8]) {
     let rt = &e.rt;
     let c = &rt.counters;
     let n = TX_FRAMES_PER_PACKET;
+    let lead = TX_SEND_LEAD_FRAMES;
     // Start of the packet currently being "filled" by the media clock.
     let current = m_now / n * n;
     let mut next = rt.next_sample.load(Relaxed);
@@ -186,19 +259,31 @@ pub fn service_stream(e: &TxEntry, play: &PlaySource<'_>, m_now: u64, epoch: u32
         || next > current + n
         || current.saturating_sub(next) > MAX_BEHIND_PACKETS * n;
     if restart {
-        if next != 0 && rt.epoch.load(Relaxed) == epoch && current > next {
-            c.skipped.fetch_add((current - next) / n, Relaxed);
+        // Begin with the first packet whose send instant has not passed,
+        // so even the first packet has the steady send age.
+        let first = if m_now - current <= lead {
+            current
+        } else {
+            current + n
+        };
+        if next != 0 && rt.epoch.load(Relaxed) == epoch && first > next {
+            c.skipped.fetch_add((first - next) / n, Relaxed);
         }
-        // Begin with the packet that completes next.
-        next = current;
+        next = first;
         rt.epoch.store(epoch, Relaxed);
     }
     // Due packets are usually one per wake; the counters are added once per
     // wake, not per packet, and only the send itself sits between packets.
     let mut seq = rt.seq.load(Relaxed) as u16;
-    let (mut packets, mut bytes, mut errors) = (0u64, 0u64, 0u64);
+    let (mut packets, mut bytes, mut errors, mut late) = (0u64, 0u64, 0u64, 0u64);
     let mut sent = 0;
-    while next + n <= m_now && sent < MAX_PACKETS_PER_WAKE {
+    while next + lead <= m_now && sent < MAX_PACKETS_PER_WAKE {
+        // One wake or more past its send instant: it goes whatever the
+        // window says.
+        let overdue = next + n + lead <= m_now;
+        if !overdue && !send_now(&play.window, next, n) {
+            break;
+        }
         let (len, fill) = build_tx_packet(e, play, next, seq, buf);
         if len > 0 {
             match e.sock.send(&buf[..len], &e.dest) {
@@ -217,6 +302,9 @@ pub fn service_stream(e: &TxEntry, play: &PlaySource<'_>, m_now: u64, epoch: u32
                     c.underruns.fetch_add(1, Relaxed);
                 }
             }
+            if overdue {
+                late += 1;
+            }
         }
         seq = seq.wrapping_add(1);
         next += n;
@@ -230,6 +318,9 @@ pub fn service_stream(e: &TxEntry, play: &PlaySource<'_>, m_now: u64, epoch: u32
         }
         if errors > 0 {
             c.send_errors.fetch_add(errors, Relaxed);
+        }
+        if late > 0 {
+            c.late_sends.fetch_add(late, Relaxed);
         }
     }
     rt.next_sample.store(next, Relaxed);
@@ -251,22 +342,19 @@ pub fn run(
     }
     let mut buf = [0u8; TX_BUF_LEN];
     let mut last_anchor: Option<ClockAnchor> = None;
-    let mut deadline = hostclock::host_ns() + TX_PERIOD_NS;
+    let mut wake = hostclock::host_ns() + TX_PERIOD_NS;
 
     // ---- REAL-TIME LOOP: no allocation, locks, logging ----
     while !shutdown.load(Relaxed) {
-        hostclock::sleep_until_host_ns(deadline);
+        hostclock::sleep_until_host_ns(wake);
         let now = hostclock::host_ns();
-        deadline += TX_PERIOD_NS;
-        if now > deadline + 10 * TX_PERIOD_NS {
-            // We stalled badly; do not try to catch up on wakes.
-            deadline = now + TX_PERIOD_NS;
-        }
+        MAX_WAKE_LATE_NS.fetch_max(now.saturating_sub(wake), Relaxed);
         if let Some(a) = header.read_clock(SEQLOCK_RT_MAX_RETRIES) {
             last_anchor = Some(a);
         }
         let Some(anchor) = last_anchor else {
             reader.quiescent();
+            wake = now + TX_PERIOD_NS;
             continue;
         };
         let m_now = anchor.media_at_u64(now);
@@ -283,6 +371,10 @@ pub fn run(
         }
         reader.quiescent();
         MAX_WAKE_NS.fetch_max(hostclock::host_ns().saturating_sub(now), Relaxed);
+        // The next send instant, through the anchor read at this wake (a
+        // stall never queues up wakes: this is always the next instant
+        // after now, and service_stream catches up the packets).
+        wake = next_wake_host_ns(&anchor, m_now, now);
     }
 }
 
@@ -291,6 +383,7 @@ mod tests {
     use super::*;
     use crate::streams::{tx_dest, TxRuntime};
     use crate::testutil::TestShm;
+    use ea_core::clock::NOMINAL_NS_PER_SAMPLE;
     use ea_core::ring::OwnedRing;
     use ea_core::shm::{
         DRIVER_STATE_IDLE, DRIVER_STATE_IO_RUNNING, EA_MAX_IO_FRAMES, EA_PLAY_VALID_FRAMES,
@@ -305,7 +398,7 @@ mod tests {
         for (j, s) in slots.iter_mut().enumerate().take(channels) {
             *s = (first_ch + j) as i16;
         }
-        let rt = Arc::new(TxRuntime::new(Ipv4Addr::LOCALHOST).unwrap());
+        let rt = Arc::new(TxRuntime::new(Ipv4Addr::LOCALHOST, crate::net::RTP_IP_TOS).unwrap());
         let sock = rt
             .prepare(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port), false)
             .unwrap();
@@ -374,6 +467,264 @@ mod tests {
             .play_ring()
             .fill_with(t, n as usize, 0, 64, |_, _| v);
         shm.view.header().publish_play_written_until(t + n);
+    }
+
+    #[test]
+    fn send_instants_follow_the_media_grid() {
+        let lead = TX_SEND_LEAD_FRAMES;
+        assert_eq!(lead, 12);
+        assert_eq!(next_send_media(0), lead);
+        assert_eq!(next_send_media(lead - 1), lead);
+        assert_eq!(next_send_media(lead), 48 + lead);
+        let s = 48 * 1_000_000u64;
+        assert_eq!(next_send_media(s), s + lead);
+        assert_eq!(next_send_media(s + lead - 1), s + lead);
+        assert_eq!(next_send_media(s + lead), s + 48 + lead);
+        assert_eq!(next_send_media(s + 47), s + 48 + lead);
+        // The wake is the anchor's host time of that instant, at any rate.
+        for ppm in [-1000.0, -10.0, 0.0, 10.0, 1000.0] {
+            let a = ClockAnchor::new(
+                7_000_000_000,
+                s,
+                NOMINAL_NS_PER_SAMPLE / (1.0 + ppm * 1e-6),
+                3,
+            );
+            let now = a.host_at(s + 30);
+            let w = next_wake_host_ns(&a, a.media_at_u64(now), now);
+            assert_eq!(a.media_at_u64(w), s + 48 + lead, "ppm {ppm}");
+            assert_eq!(a.media_at_u64(w - 2), s + 48 + lead - 1, "ppm {ppm}");
+        }
+        // Never a busy loop, never a long sleep, whatever the anchor says.
+        let a = ClockAnchor::new(1_000_000_000, s, 1e-3, 0);
+        let now = 2_000_000_000;
+        assert_eq!(
+            next_wake_host_ns(&a, a.media_at_u64(now), now),
+            now + MIN_WAKE_GAP_NS
+        );
+        let a = ClockAnchor::new(1_000_000_000, s, 1e9, 0);
+        assert_eq!(
+            next_wake_host_ns(&a, a.media_at_u64(now), now),
+            now + 2 * TX_PERIOD_NS
+        );
+    }
+
+    /// Send age statistics of a simulated tx thread, in ns of media time.
+    #[derive(Debug)]
+    struct AgeStats {
+        packets: u64,
+        min_ns: f64,
+        max_ns: f64,
+        mean_ns: f64,
+    }
+
+    /// Runs `service_stream` for `secs` simulated seconds against an
+    /// anchor `ppm` off this Mac's clock, re-published every 100 ms with up
+    /// to ±0.5 ppm of servo noise. Every wake comes a pseudo-random 0 to
+    /// `jitter_ns` late (scheduling latency). The fake driver keeps the play
+    /// ring written 40 ms ahead. `media_grid`: wake as `run` does
+    /// ([`next_wake_host_ns`]); else on a fixed 1 ms host-time grid (the
+    /// schedule up to 0.0.2-alpha.2).
+    fn simulate(ppm: f64, secs: u64, jitter_ns: u64, media_grid: bool) -> AgeStats {
+        let e = entry(0, 1, 9);
+        let owned = OwnedRing::new(16384, 1);
+        let ring = owned.ring();
+        let mut buf = [0u8; TX_BUF_LEN];
+        let rate = |p: f64| NOMINAL_NS_PER_SAMPLE / (1.0 + p * 1e-6);
+        let start = 5_000_000_000u64;
+        let end = start + secs * 1_000_000_000;
+        // A PTP-like media time (TAI 2023 in samples), off the packet grid.
+        let mut anchor = ClockAnchor::new(start, 1_700_000_000 * 48_000 + 17, rate(ppm), 1);
+        let mut next_publish = start + 100_000_000;
+        let mut rng = 0x2545_f491_4f6c_dd1du64;
+        let mut rand = move || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+        let (mut n, mut min, mut max, mut sum) = (0u64, f64::MAX, f64::MIN, 0f64);
+        let mut wake = start + TX_PERIOD_NS;
+        while wake < end {
+            let now = wake + rand() % jitter_ns.max(1);
+            while next_publish <= now {
+                let noise = (rand() % 1001) as f64 / 1000.0 - 0.5;
+                anchor = anchor.rebased(next_publish, rate(ppm + noise));
+                next_publish += 100_000_000;
+            }
+            let m_now = anchor.media_at_u64(now);
+            let play = bare(&ring, win(true, 0, m_now + 1920));
+            let before = e.rt.next_sample.load(Relaxed);
+            service_stream(&e, &play, m_now, 1, &mut buf);
+            let after = e.rt.next_sample.load(Relaxed);
+            if before != 0 {
+                let mut s = before;
+                while s < after {
+                    let age = ((anchor.sample as i128 - s as i128) as f64
+                        + anchor.samples_since_anchor(now))
+                        * NOMINAL_NS_PER_SAMPLE;
+                    n += 1;
+                    min = min.min(age);
+                    max = max.max(age);
+                    sum += age;
+                    s += 48;
+                }
+            }
+            wake = if media_grid {
+                next_wake_host_ns(&anchor, m_now, now)
+            } else {
+                wake + TX_PERIOD_NS
+            };
+        }
+        let c = e.rt.counters.snapshot();
+        assert_eq!(c.skipped, 0, "{c:?}");
+        assert_eq!(c.underruns, 0, "{c:?}");
+        assert_eq!(c.start_silence, 0, "{c:?}");
+        assert_eq!(c.packets + c.send_errors, n, "every packet once: {c:?}");
+        if media_grid {
+            assert_eq!(c.late_sends, 0, "{c:?}");
+        }
+        AgeStats {
+            packets: n,
+            min_ns: min,
+            max_ns: max,
+            mean_ns: sum / n as f64,
+        }
+    }
+
+    /// SPEC 3.4: the send age is the send lead plus the wake latency, the
+    /// same for every packet at any clock rate (fix 5 of the Dante
+    /// diagnosis). Following a leader 10 ppm off this Mac's clock, the old
+    /// fixed host-time schedule swept the send age through a whole packet
+    /// (1 to 2 ms) every 100 s.
+    #[test]
+    fn send_age_is_constant_at_any_clock_rate() {
+        const JITTER_NS: u64 = 100_000;
+        let lead_ns = TX_SEND_LEAD_FRAMES as f64 * NOMINAL_NS_PER_SAMPLE;
+        let target_mean = lead_ns + JITTER_NS as f64 / 2.0;
+        for ppm in [10.0, -10.0] {
+            let st = simulate(ppm, 600, JITTER_NS, true);
+            eprintln!(
+                "media-clock wakes, {ppm:+} ppm, 10 min: {} packets, send age min {:.1} us, \
+                 mean {:.1} us, max {:.1} us, spread {:.1} us",
+                st.packets,
+                st.min_ns / 1e3,
+                st.mean_ns / 1e3,
+                st.max_ns / 1e3,
+                (st.max_ns - st.min_ns) / 1e3
+            );
+            assert!(st.packets > 599 * 1000, "{st:?}");
+            assert!(st.max_ns - st.min_ns < 300_000.0, "spread: {st:?}");
+            assert!(st.min_ns >= lead_ns - 1_000.0, "sent early: {st:?}");
+            assert!(
+                (st.mean_ns - target_mean).abs() < 5_000.0,
+                "mean {} us, want {} us",
+                st.mean_ns / 1e3,
+                target_mean / 1e3
+            );
+            // The old schedule on the same clock: the age sweeps.
+            let old = simulate(ppm, 150, JITTER_NS, false);
+            eprintln!(
+                "fixed 1 ms host grid, {ppm:+} ppm, 150 s: send age min {:.1} us, max {:.1} us, \
+                 spread {:.1} us",
+                old.min_ns / 1e3,
+                old.max_ns / 1e3,
+                (old.max_ns - old.min_ns) / 1e3
+            );
+            assert!(old.max_ns - old.min_ns > 900_000.0, "{old:?}");
+        }
+    }
+
+    #[test]
+    fn first_packet_after_a_restart_has_the_steady_send_age() {
+        let sink = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sink.set_nonblocking(true).unwrap();
+        let e = entry(0, 2, sink.local_addr().unwrap().port());
+        let owned = OwnedRing::new(16384, 64);
+        let ring = owned.ring();
+        let lead = TX_SEND_LEAD_FRAMES;
+        let mut buf = [0u8; TX_BUF_LEN];
+        let c = 48 * 200_000u64;
+        let play = bare(&ring, win(true, 0, c + 4000));
+        // Armed past the send instant of packet c: c is skipped, not sent
+        // up to 1 ms late.
+        service_stream(&e, &play, c + lead + 1, 1, &mut buf);
+        assert_eq!(e.rt.next_sample.load(Relaxed), c + 48);
+        service_stream(&e, &play, c + 48 + lead - 1, 1, &mut buf);
+        assert_eq!(e.rt.counters.packets.load(Relaxed), 0);
+        service_stream(&e, &play, c + 48 + lead, 1, &mut buf);
+        assert_eq!(e.rt.counters.packets.load(Relaxed), 1);
+        // Armed before the send instant: packet c goes at c + lead.
+        let e2 = entry(0, 2, sink.local_addr().unwrap().port());
+        service_stream(&e2, &play, c + 3, 1, &mut buf);
+        assert_eq!(e2.rt.next_sample.load(Relaxed), c);
+        service_stream(&e2, &play, c + lead, 1, &mut buf);
+        assert_eq!(e2.rt.counters.packets.load(Relaxed), 1);
+        assert_eq!(e2.rt.counters.late_sends.load(Relaxed), 0);
+    }
+
+    /// A packet the driver is still writing at its send instant waits one
+    /// wake and leaves whole (counted in `late_sends`); one it has not
+    /// reached at all, or one already a wake overdue, does not wait.
+    #[test]
+    fn partly_written_packet_waits_one_wake() {
+        let sink = UdpSocket::bind("127.0.0.1:0").unwrap();
+        sink.set_nonblocking(true).unwrap();
+        let e = entry(0, 2, sink.local_addr().unwrap().port());
+        let owned = OwnedRing::new(16384, 64);
+        let ring = owned.ring();
+        ring.fill_with(0, 16384, 0, 64, |_, _| 0.5);
+        let lead = TX_SEND_LEAD_FRAMES;
+        let mut buf = [0u8; TX_BUF_LEN];
+        let c = &e.rt.counters;
+        let counts = || {
+            (
+                c.packets.load(Relaxed),
+                c.late_sends.load(Relaxed),
+                c.underruns.load(Relaxed),
+            )
+        };
+        let s = 48 * 100_000u64;
+        let at = |m: u64, written_until: u64| {
+            let mut b = [0u8; TX_BUF_LEN];
+            service_stream(&e, &bare(&ring, win(true, 0, written_until)), m, 1, &mut b);
+        };
+        service_stream(&e, &bare(&ring, win(true, 0, s + 2000)), s + 1, 1, &mut buf);
+        assert_eq!(counts(), (0, 0, 0), "armed");
+        // Send instant of S: the driver has written [.., S + 20) only.
+        at(s + lead, s + 20);
+        assert_eq!(counts(), (0, 0, 0), "S waits");
+        // One wake later S is written: it leaves whole (late), and S + 48
+        // on time.
+        at(s + 48 + lead, s + 200);
+        assert_eq!(counts(), (2, 1, 0));
+        // S + 96 not reached at all: no wait, an underrun now.
+        at(s + 96 + lead, s + 96);
+        assert_eq!(counts(), (3, 1, 1));
+        // S + 144 partly written: waits; a wake later the driver is still
+        // inside it: it goes anyway (overdue) with the frames it has, as an
+        // underrun, and S + 192, not reached at all, goes too.
+        at(s + 144 + lead, s + 150);
+        assert_eq!(counts(), (3, 1, 1));
+        at(s + 192 + lead, s + 150);
+        assert_eq!(counts(), (5, 2, 3));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let mut got = Vec::new();
+        let mut b = [0u8; 2048];
+        while let Ok(n) = sink.recv(&mut b) {
+            let ts = rtp::parse(&b[..n]).unwrap().header.timestamp;
+            got.push((ts, peak_of_packet(&b, n, 2)));
+        }
+        let s32 = s as u32;
+        assert_eq!(
+            got,
+            vec![
+                (s32, 0.5),
+                (s32 + 48, 0.5),
+                (s32 + 96, 0.0),
+                (s32 + 144, 0.5),
+                (s32 + 192, 0.0)
+            ]
+        );
     }
 
     #[test]

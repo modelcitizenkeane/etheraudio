@@ -100,11 +100,11 @@ enum SystemActions {
     }
 
     /// The standard About panel with the app icon: "EtherAudio 0.0.2...",
-    /// The Barn Church, MPL-2.0 (SPEC 10).
+    /// the copyright line, MPL-2.0 (SPEC 10).
     static func showAbout(version: String) {
         NSApp.activate()
         let credits = NSAttributedString(
-            string: "Made for The Barn Church.\nLicensed under the Mozilla Public License 2.0 (MPL-2.0).",
+            string: "Copyright © 2026 Friday Night Light Ministries, Inc.\nFree and open source under the Mozilla Public License 2.0 (MPL-2.0).",
             attributes: [.font: NSFont.systemFont(ofSize: NSFont.smallSystemFontSize),
                          .foregroundColor: NSColor.labelColor])
         NSApp.orderFrontStandardAboutPanel(options: [

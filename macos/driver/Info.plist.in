@@ -58,6 +58,6 @@
 	<key>LSMinimumSystemVersion</key>
 	<string>@CMAKE_OSX_DEPLOYMENT_TARGET@</string>
 	<key>NSHumanReadableCopyright</key>
-	<string>EtherAudio contributors. Licensed under MPL-2.0.</string>
+	<string>Copyright © 2026 Friday Night Light Ministries, Inc. Licensed under MPL-2.0.</string>
 </dict>
 </plist>

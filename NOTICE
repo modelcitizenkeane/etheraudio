@@ -1,0 +1,12 @@
+EtherAudio
+Copyright © 2026 Friday Night Light Ministries, Inc.
+
+EtherAudio is free and open source software, given away so that churches
+and ministries can use it, share it and improve it.
+
+Licensed under the Mozilla Public License, v. 2.0 (see LICENSE, or
+https://mozilla.org/MPL/2.0/). Each source file carries the MPL-2.0 notice.
+
+EtherAudio uses third-party open source components (Rust crates listed in
+Cargo.lock, and libASPL for the Core Audio driver), each under its own
+license; those licenses continue to apply to those components.

@@ -8,7 +8,7 @@
 //!   shared memory, unlinked and recreated at start, unlinked at clean exit.
 //! - macOS default: `mach_vm_allocate`d region with a memory entry served
 //!   to the driver over the launchd Mach service
-//!   `church.thebarn.etheraudio.engine.shm` by the `ea_core::mach_ipc`
+//!   `org.fnlm.etheraudio.engine.shm` by the `ea_core::mach_ipc`
 //!   server thread. If the check-in fails (engine not started by launchd)
 //!   the engine keeps running without driver IPC.
 

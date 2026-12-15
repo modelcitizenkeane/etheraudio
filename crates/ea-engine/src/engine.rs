@@ -32,6 +32,8 @@ use serde_json::Value;
 use crate::clock::{ClockShared, ClockStatus, PtpSettings};
 use crate::config::{self, unix_ms, Channels, Config, RememberedSource};
 use crate::engine_shm::EngineShm;
+use crate::netcheck::RxSample;
+use crate::netguard::{NetGuardInputs, NetGuardShared};
 use crate::netif::{NetInterface, NetifCache};
 use crate::rcu::Rcu;
 use crate::routing::{self, Before, Placement, Plan, RouteState, Sample, SubStatus};
@@ -287,6 +289,10 @@ pub struct Engine {
     /// Network interfaces, refreshed by the netwatch thread; status and
     /// API requests read this instead of enumerating interfaces.
     pub netifs: NetifCache,
+    /// IGMP querier and membership refresh state (ea-netguard, SPEC 7.9).
+    pub netguard: NetGuardShared,
+    /// The SAP socket is open (it joined 239.255.255.255).
+    pub sap_open: AtomicBool,
     /// The running region's counts (fixed for the engine's life).
     pub running: Channels,
     restart: AtomicBool,
@@ -374,6 +380,8 @@ impl Engine {
             routing_dirty: AtomicBool::new(false),
             meters: Meters::new(p as usize, r as usize),
             netifs: NetifCache::default(),
+            netguard: NetGuardShared::default(),
+            sap_open: AtomicBool::new(false),
             running: Channels {
                 outputs: p,
                 inputs: r,
@@ -631,6 +639,7 @@ impl Engine {
         }
 
         // Transmit runtimes: reuse by part id, create sockets otherwise.
+        let audio_tos = new.qos_profile().tos().audio;
         let mut errors: HashMap<String, String> = HashMap::new();
         let mut tx_rts = HashMap::new();
         let old_enabled: HashSet<&str> = ctl
@@ -651,7 +660,7 @@ impl Engine {
                         }
                         tx_rts.insert(st.id.clone(), Arc::clone(rt));
                     }
-                    None if send.enabled => match TxRuntime::new(ip) {
+                    None if send.enabled => match TxRuntime::new(ip, audio_tos) {
                         Ok(rt) => {
                             tx_rts.insert(st.id.clone(), Arc::new(rt));
                         }
@@ -697,12 +706,30 @@ impl Engine {
             .collect();
         ctl.sdp_versions.retain(|id, _| parts.contains(id));
         let cfg = &ctl.config;
-        if old.ptp != cfg.ptp {
+        let qos_changed = old.network.qos != cfg.network.qos;
+        if qos_changed {
+            // Live, no restart (SPEC 7.9): running streams' sockets in
+            // place; TxRuntime keeps the marking for sockets made later.
+            let qos = cfg.qos_profile();
+            for rt in ctl.tx.values() {
+                rt.set_tos(audio_tos);
+            }
+            log::info!(
+                "network: priority markings now {} (audio DSCP {}, clock DSCP {}/{})",
+                qos.as_str(),
+                crate::qos::dscp(qos.tos().audio),
+                crate::qos::dscp(qos.tos().ptp_event),
+                crate::qos::dscp(qos.tos().ptp_general)
+            );
+        }
+        if old.ptp != cfg.ptp || qos_changed {
             *self.clock.pending.lock().unwrap_or_else(|e| e.into_inner()) = Some(PtpSettings {
                 mode: cfg.ptp_mode(),
                 domain: cfg.ptp.domain,
                 priority1: cfg.ptp.priority1,
                 priority2: cfg.ptp.priority2,
+                unicast_replies: cfg.ptp.unicast_replies,
+                qos: cfg.qos_profile(),
             });
         }
         if from_api && old.interface != cfg.interface {
@@ -1046,6 +1073,112 @@ impl Engine {
         self.table.reclaim(hostclock::host_ns());
     }
 
+    /// `IP_TOS` as set on each running send part's socket (getsockopt), by
+    /// part id, for `GET /api/v1/network`: the sockets' setting, not proof
+    /// of what reaches the wire. Control plane only.
+    pub fn audio_socket_tos(&self) -> Vec<(String, Option<u8>)> {
+        let ctl = self.lock();
+        let mut v: Vec<(String, Option<u8>)> = ctl
+            .tx
+            .iter()
+            .map(|(id, rt)| (id.clone(), rt.socket_tos()))
+            .collect();
+        drop(ctl);
+        v.sort_by(|a, b| crate::natsort::cmp(&a.0, &b.0));
+        v
+    }
+
+    /// What the netguard thread needs every second (SPEC 7.9), taken
+    /// under one short lock without copying the configuration: the network
+    /// settings, whether EtherAudio sends multicast audio, and the groups it
+    /// joined (receive groups, PTP, SAP).
+    pub fn netguard_inputs(&self) -> NetGuardInputs {
+        let ptp = self
+            .clock
+            .status
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .ptp_enabled;
+        let ctl = self.lock();
+        let reference = self.reference_clock(ctl.config.ptp.domain);
+        let multicast_tx = ctl.config.sends.iter().filter(|s| s.enabled).any(|s| {
+            s.streams.iter().any(|p| {
+                // An empty dest is an automatic (multicast) address not
+                // saved yet.
+                ctl.tx.contains_key(&p.id)
+                    && p.dest
+                        .parse::<Ipv4Addr>()
+                        .map_or(true, |d| d.is_multicast())
+            })
+        });
+        let mut groups: Vec<Ipv4Addr> = ctl
+            .rx
+            .values()
+            .filter_map(|rt| rt.params.group)
+            .filter(|g| g.is_multicast())
+            .collect();
+        let multicast_rx = !groups.is_empty();
+        if ptp {
+            groups.push(ea_core::ptp::PTP_PRIMARY_MULTICAST);
+        }
+        if self.sap_open.load(Ordering::Relaxed) {
+            groups.push(ea_core::sap::SAP_GROUP);
+        }
+        groups.sort();
+        groups.dedup();
+        // The receive subscriptions, for the network check's stop tracker.
+        let rx = ctl
+            .plan
+            .subs
+            .iter()
+            .filter_map(|sub| {
+                let rt = ctl.rx.get(&sub.id)?;
+                let manual = ctl.catalog.get(&sub.key).is_some_and(|s| s.manual);
+                Some(RxSample {
+                    id: sub.id.clone(),
+                    name: crate::config::name_from_sdp(&sub.sdp.name),
+                    group: rt.params.group.filter(|g| g.is_multicast()),
+                    // Announced now, or added by SDP (never announced).
+                    announced: !sub.stale || manual,
+                    manual,
+                    created_ns: rt.created_host_ns,
+                    last_rx_ns: rt.counters.last_rx_host_ns.load(Ordering::Relaxed),
+                })
+            })
+            .collect();
+        // Routed sources on another clock leader (SPEC 7.4).
+        let mut other_clock_sources: Vec<String> = Vec::new();
+        for r in &ctl.config.routes {
+            let Some(src) = ctl.catalog.get(&r.source) else {
+                continue;
+            };
+            let name = src.display_name().to_owned();
+            if src.present
+                && sources::clock_of(src, reference) == "different"
+                && !other_clock_sources.contains(&name)
+            {
+                other_clock_sources.push(name);
+            }
+        }
+        NetGuardInputs {
+            settings: ctl.config.network.clone(),
+            querier_mode: ctl.config.querier_mode(),
+            multicast_active: multicast_tx || multicast_rx,
+            multicast_rx,
+            groups,
+            rx,
+            other_clock_sources,
+        }
+    }
+
+    /// True if `ip` is another EtherAudio Mac (it announces streams with
+    /// EtherAudio metadata, SPEC 5.1).
+    pub fn is_etheraudio_peer(&self, ip: Ipv4Addr) -> bool {
+        self.discovery.list().iter().any(|d| {
+            !d.local && d.stream.ea.is_some() && (d.sap_origin == ip || d.stream.origin_ip == ip)
+        })
+    }
+
     /// A copy of the clock status.
     pub fn clock_status(&self) -> ClockStatus {
         self.clock
@@ -1291,16 +1424,14 @@ pub(crate) mod tests {
     use super::*;
 
     fn status(role: PtpRole, ptp_enabled: bool, gm: u8) -> ClockStatus {
-        ClockStatus {
-            mode: ea_core::ptp::PtpMode::Auto,
-            ptp_enabled,
-            role,
-            locked: role == PtpRole::Follower,
-            gm_identity: ClockIdentity([gm; 8]),
-            offset_ns: 0,
-            mean_path_delay_ns: 0,
-            epoch: 0,
-        }
+        let mut s = ClockStatus::initial(
+            ea_core::ptp::PtpMode::Auto,
+            ClockIdentity([gm; 8]),
+            (!ptp_enabled).then(|| "test.".to_owned()),
+        );
+        s.role = role;
+        s.locked = role == PtpRole::Follower;
+        s
     }
 
     #[test]
@@ -1407,10 +1538,7 @@ pub(crate) mod tests {
             240,
         )
         .unwrap();
-        let clock = Arc::new(ClockShared {
-            status: Mutex::new(status(PtpRole::Listening, false, 1)),
-            pending: Mutex::new(None),
-        });
+        let clock = Arc::new(ClockShared::new(status(PtpRole::Listening, false, 1)));
         (Engine::new(info, shm, clock), dir)
     }
 

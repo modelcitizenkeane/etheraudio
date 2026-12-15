@@ -101,6 +101,12 @@ pub struct PtpSection {
     pub domain: u8,
     pub priority1: u8,
     pub priority2: u8,
+    /// Also bind the PTP ports on the interface address, so a leader's
+    /// unicast replies reach EtherAudio when another program (Dante Virtual
+    /// Soundcard) bound the wildcard ports first. Off by default: that
+    /// socket then takes all unicast PTP sent to this Mac, including the
+    /// other program's (SPEC 6).
+    pub unicast_replies: bool,
 }
 
 impl Default for PtpSection {
@@ -110,6 +116,31 @@ impl Default for PtpSection {
             domain: 0,
             priority1: 250,
             priority2: 250,
+            unicast_replies: false,
+        }
+    }
+}
+
+/// Network protection section (SPEC 7.1, 7.9).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct NetworkSection {
+    /// Priority markings: `aes67` (default) | `dante` | `dante_cs7`
+    /// ([`crate::qos`]). Applies to every audio and clock socket at once.
+    pub qos: String,
+    /// Backup IGMP querier: `auto` (default) | `off` | `on`.
+    pub igmp_querier: String,
+    /// Send IGMP membership reports for EtherAudio's own groups when no
+    /// querier is heard, so a snooping switch keeps forwarding them.
+    pub igmp_refresh: bool,
+}
+
+impl Default for NetworkSection {
+    fn default() -> Self {
+        NetworkSection {
+            qos: "aes67".into(),
+            igmp_querier: "auto".into(),
+            igmp_refresh: true,
         }
     }
 }
@@ -315,6 +346,9 @@ pub struct Config {
     /// would also be copied into this host's receive path. EtherAudio's own
     /// local routes turn loopback on for the streams they use either way.
     pub allow_local_listeners: bool,
+    /// Network protection (SPEC 7.9). Missing in files written before
+    /// 0.0.2-alpha.5: the defaults apply and the file is not rewritten.
+    pub network: NetworkSection,
     pub next_send_seq: u64,
     pub channel_names: ChannelNames,
     pub sends: Vec<SendConfig>,
@@ -342,6 +376,7 @@ impl Default for Config {
             api: ApiSection::default(),
             routing_locked: false,
             allow_local_listeners: false,
+            network: NetworkSection::default(),
             next_send_seq: 1,
             channel_names: ChannelNames::default(),
             sends: Vec::new(),
@@ -430,6 +465,16 @@ impl Config {
     /// The configured PTP mode (call after [`Config::validate`]).
     pub fn ptp_mode(&self) -> PtpMode {
         PtpMode::parse(&self.ptp.mode).unwrap_or_default()
+    }
+
+    /// `network.qos` (call after [`Config::validate`]).
+    pub fn qos_profile(&self) -> crate::qos::QosProfile {
+        crate::qos::QosProfile::parse(&self.network.qos).unwrap_or_default()
+    }
+
+    /// `network.igmp_querier` (call after [`Config::validate`]).
+    pub fn querier_mode(&self) -> crate::igmp::QuerierMode {
+        crate::igmp::QuerierMode::parse(&self.network.igmp_querier).unwrap_or_default()
     }
 
     /// The API bind address (call after [`Config::validate`]).
@@ -533,6 +578,18 @@ impl Config {
         }
         if self.ptp.domain > 127 {
             return Err(invalid("ptp.domain must be 0..127"));
+        }
+        if crate::qos::QosProfile::parse(&self.network.qos).is_none() {
+            return Err(invalid(crate::qos::parse_error(
+                "network.qos",
+                &self.network.qos,
+            )));
+        }
+        if crate::igmp::QuerierMode::parse(&self.network.igmp_querier).is_none() {
+            return Err(invalid(format!(
+                "network.igmp_querier must be auto, off or on (got {:?})",
+                self.network.igmp_querier
+            )));
         }
         parse_api_bind(&self.api.bind).map_err(invalid)?;
         if self.next_send_seq < 1 {
@@ -1526,6 +1583,64 @@ mod tests {
         assert_eq!(rec_latency_frames(0.1), 12);
         assert_eq!(rec_latency_frames(100.0), 4800);
         assert_eq!(rec_latency_frames(7.5), 360);
+    }
+
+    /// SPEC 7.1, 7.9: the `network` section. A file written before
+    /// 0.0.2-alpha.5 (no `network`) loads with the defaults and is not
+    /// rewritten; bad values and unknown keys are refused.
+    #[test]
+    fn network_section() {
+        let d = NetworkSection::default();
+        assert_eq!(
+            (d.qos.as_str(), d.igmp_querier.as_str(), d.igmp_refresh),
+            ("aes67", "auto", true)
+        );
+        let mut v = serde_json::to_value(base()).unwrap();
+        v.as_object_mut().unwrap().remove("network");
+        let Loaded::V2 {
+            cfg,
+            warnings,
+            changed,
+        } = load_text(&v.to_string(), "studio").unwrap()
+        else {
+            panic!("not v2")
+        };
+        assert!(!changed, "an older file must not be rewritten");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cfg.network, NetworkSection::default());
+        assert_eq!(cfg.querier_mode(), crate::igmp::QuerierMode::Auto);
+        assert_eq!(cfg.qos_profile(), crate::qos::QosProfile::Aes67);
+        let mut c = base();
+        c.network.qos = "ef".into();
+        assert_eq!(
+            c.validate().unwrap_err().to_string(),
+            "network.qos must be aes67, dante or dante_cs7 (got \"ef\")"
+        );
+        for q in ["aes67", "dante", "dante_cs7"] {
+            c.network.qos = q.into();
+            c.validate().unwrap();
+            assert_eq!(c.qos_profile().as_str(), q);
+        }
+        c.network.igmp_querier = "always".into();
+        assert_eq!(
+            c.validate().unwrap_err().to_string(),
+            "network.igmp_querier must be auto, off or on (got \"always\")"
+        );
+        for m in ["auto", "off", "on"] {
+            c.network.igmp_querier = m.into();
+            c.validate().unwrap();
+        }
+        c.network.igmp_refresh = false;
+        let back = parse_strict(&serde_json::to_value(&c).unwrap()).unwrap();
+        assert_eq!(back.network, c.network);
+        assert_eq!(back.querier_mode(), crate::igmp::QuerierMode::On);
+        assert_eq!(back.qos_profile(), crate::qos::QosProfile::DanteCs7);
+        let mut v = serde_json::to_value(&c).unwrap();
+        v["network"]["foo"] = serde_json::json!(1);
+        assert!(parse_strict(&v)
+            .unwrap_err()
+            .to_string()
+            .contains("network.foo"));
     }
 
     #[test]

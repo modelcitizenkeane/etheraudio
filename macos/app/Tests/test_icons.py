@@ -7,9 +7,20 @@
 - Resources/StatusIconTemplate.png (18 x 18) and @2x (36 x 36) are template
   images: RGBA, every pixel black (RGB 0), the shape only in the alpha
   channel, with both transparent and opaque pixels.
-- EtherAudio-Brand-Kit/AppIcon.appiconset has the 10 iconutil sizes, each
-  PNG with the stated pixel size and an alpha channel (transparent outside
-  the tile), and Contents.json lists exactly those files.
+- EtherAudio-Icon-Package/AppIcon.appiconset has the 10 iconutil sizes, each
+  PNG with the stated pixel size and an alpha channel, full-bleed (every
+  pixel opaque: the package leaves the rounded shape to macOS and actool),
+  and Contents.json lists exactly those files.
+- The package has the Icon Composer file EtherAudio.icon (icon.json names
+  layer images that exist in its Assets folder), the transparent foreground
+  and the opaque background layers, the full-bleed 1024 px master, the
+  wordmark, the lockup and brand-guide.md, and none of the files that were
+  not to be imported (brand-guide-old.md, README.md, .DS_Store).
+- The old brand kit, EtherAudio-Brand-Kit/, is gone.
+- docs/images/app-icon-256.png, the README icon (made by
+  make-readme-icon.sh from actool's AppIcon.icns), is 256 x 256 RGBA with
+  transparent corners (the rounded tile, not the full-bleed square) and an
+  opaque centre, and README.md shows it, not a PNG from the icon package.
 
 Needs Python 3 with Pillow; run from run-tests.sh. Exits non-zero on
 failure.
@@ -31,7 +42,11 @@ except ImportError:
 HERE = os.path.dirname(os.path.abspath(__file__))
 APP_DIR = os.path.dirname(HERE)
 REPO = os.path.dirname(os.path.dirname(APP_DIR))
-ICONSET = os.path.join(REPO, "EtherAudio-Brand-Kit", "AppIcon.appiconset")
+PACKAGE = os.path.join(REPO, "EtherAudio-Icon-Package")
+ICONSET = os.path.join(PACKAGE, "AppIcon.appiconset")
+OLD_KIT = os.path.join(REPO, "EtherAudio-Brand-Kit")
+README_ICON = os.path.join(REPO, "docs", "images", "app-icon-256.png")
+README = os.path.join(REPO, "README.md")
 
 # iconutil names and pixel sizes of a complete macOS icon set.
 ICONSET_SIZES = {
@@ -99,16 +114,91 @@ def check_iconset():
               f"{name} has an alpha channel (got {im.mode})")
         alpha = im.convert("RGBA").getchannel("A")
         lo, hi = alpha.getextrema()
-        check(lo == 0 and hi == 255, f"{name} is transparent outside the tile and opaque inside")
+        check(lo == 255 and hi == 255, f"{name} is full-bleed: every pixel opaque (alpha {lo}..{hi})")
     with open(os.path.join(ICONSET, "Contents.json"), encoding="utf-8") as f:
         contents = json.load(f)
     listed = sorted(i.get("filename", "") for i in contents.get("images", []))
     check(listed == sorted(ICONSET_SIZES), f"Contents.json lists the 10 files (got {listed})")
 
 
+def check_package():
+    check(not os.path.exists(OLD_KIT), "the old brand kit EtherAudio-Brand-Kit/ is gone")
+    check(os.path.isdir(PACKAGE), f"{PACKAGE} exists")
+    if not os.path.isdir(PACKAGE):
+        return
+    for name in ("brand-guide.md", "wordmark.svg", "horizontal-lockup.svg",
+                 "braided-foreground.png", "icon-background.png", "app-icon-1024.png",
+                 "EtherAudio.icon/icon.json"):
+        check(os.path.isfile(os.path.join(PACKAGE, name)), f"the icon package has {name}")
+    for name in ("brand-guide-old.md", "README.md", ".DS_Store"):
+        check(not os.path.exists(os.path.join(PACKAGE, name)), f"{name} was not imported")
+    for dirpath, _dirs, files in os.walk(PACKAGE):
+        check(".DS_Store" not in files, f"no .DS_Store in {dirpath}")
+    # Icon Composer file: every layer image named in icon.json is in Assets/.
+    icon_json = os.path.join(PACKAGE, "EtherAudio.icon", "icon.json")
+    if os.path.isfile(icon_json):
+        with open(icon_json, encoding="utf-8") as f:
+            icon = json.load(f)
+        layers = [layer for group in icon.get("groups", []) for layer in group.get("layers", [])]
+        names = [layer.get("image-name", "") for layer in layers]
+        check(names == ["braided-foreground.png"], f"EtherAudio.icon has the braid layer (got {names})")
+        for n in names:
+            check(os.path.isfile(os.path.join(PACKAGE, "EtherAudio.icon", "Assets", n)),
+                  f"EtherAudio.icon/Assets/{n} exists")
+        check("fill" in icon, "EtherAudio.icon has a background fill")
+    # The layers and the master: 1024 px; foreground transparent at the
+    # corners, background and master opaque everywhere.
+    for name, opaque in (("braided-foreground.png", False), ("icon-background.png", True),
+                         ("app-icon-1024.png", True)):
+        path = os.path.join(PACKAGE, name)
+        if not os.path.isfile(path):
+            continue
+        im = Image.open(path)
+        check(im.size == (1024, 1024), f"{name} is 1024 x 1024 (got {im.size})")
+        alpha = im.convert("RGBA").getchannel("A")
+        lo, _hi = alpha.getextrema()
+        if opaque:
+            check(lo == 255, f"{name} is opaque everywhere (full-bleed)")
+        else:
+            check(alpha.getpixel((0, 0)) == 0 and alpha.getpixel((1023, 1023)) == 0,
+                  f"{name} is transparent at the corners")
+    fg = os.path.join(PACKAGE, "braided-foreground.png")
+    fg_icon = os.path.join(PACKAGE, "EtherAudio.icon", "Assets", "braided-foreground.png")
+    if os.path.isfile(fg) and os.path.isfile(fg_icon):
+        with open(fg, "rb") as a, open(fg_icon, "rb") as b:
+            check(a.read() == b.read(), "braided-foreground.png is the same file as the .icon layer")
+    master = os.path.join(PACKAGE, "app-icon-1024.png")
+    biggest = os.path.join(ICONSET, "icon_512x512@2x.png")
+    if os.path.isfile(master) and os.path.isfile(biggest):
+        with open(master, "rb") as a, open(biggest, "rb") as b:
+            check(a.read() == b.read(), "app-icon-1024.png is the icon set's 1024 px file")
+
+
+def check_readme_icon():
+    check(os.path.isfile(README_ICON), "docs/images/app-icon-256.png exists (macos/app/make-readme-icon.sh)")
+    if os.path.isfile(README_ICON):
+        im = Image.open(README_ICON)
+        check(im.size == (256, 256), f"app-icon-256.png is 256 x 256 (got {im.size})")
+        check(im.mode == "RGBA", f"app-icon-256.png is RGBA (got {im.mode})")
+        alpha = im.convert("RGBA").getchannel("A")
+        corners = [alpha.getpixel(p) for p in ((0, 0), (255, 0), (0, 255), (255, 255))]
+        check(corners == [0, 0, 0, 0],
+              f"app-icon-256.png has transparent corners: the rounded icon, not the square (got {corners})")
+        check(alpha.getpixel((128, 128)) == 255, "app-icon-256.png is opaque in the centre")
+    with open(README, encoding="utf-8") as f:
+        first = f.readline()
+    check('src="docs/images/app-icon-256.png"' in first, "README.md shows docs/images/app-icon-256.png at the top")
+    with open(README, encoding="utf-8") as f:
+        text = f.read()
+    check("AppIcon.appiconset/" not in text and "app-icon-1024.png" not in text,
+          "README.md does not show a full-bleed square from the icon package")
+
+
 check_template("StatusIconTemplate.png", 18)
 check_template("StatusIconTemplate@2x.png", 36)
 check_iconset()
+check_package()
+check_readme_icon()
 
 print(f"test_icons: {checks} checks, {len(failures)} failures")
 sys.exit(1 if failures else 0)

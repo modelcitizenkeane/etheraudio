@@ -29,10 +29,10 @@ namespace etheraudio {
 namespace device_config {
 constexpr const char* kName = "EtherAudio";
 constexpr const char* kManufacturer = "EtherAudio";
-constexpr const char* kDeviceUID = "church.thebarn.etheraudio.device";
-constexpr const char* kModelUID = "church.thebarn.etheraudio.model";
-constexpr const char* kAppBundleID = "church.thebarn.etheraudio.app";
-constexpr const char* kDriverBundleID = "church.thebarn.etheraudio.driver";
+constexpr const char* kDeviceUID = "org.fnlm.etheraudio.device";
+constexpr const char* kModelUID = "org.fnlm.etheraudio.model";
+constexpr const char* kAppBundleID = "org.fnlm.etheraudio.app";
+constexpr const char* kDriverBundleID = "org.fnlm.etheraudio.driver";
 /// The workspace version (Cargo.toml), passed in by CMake.
 constexpr const char* kVersion = EA_DRIVER_VERSION;
 } // namespace device_config

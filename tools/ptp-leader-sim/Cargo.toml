@@ -1,0 +1,18 @@
+[package]
+name = "ptp-leader-sim"
+description = "Testing tool: a PTP clock leader with a drifting clock and selectable Delay_Resp behaviour, plus an AES67 send-age receiver"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+publish = false
+
+[[bin]]
+name = "ptp-leader-sim"
+path = "src/main.rs"
+
+[dependencies]
+ea-core = { path = "../../crates/ea-core" }
+libc.workspace = true
+socket2.workspace = true
+serde_json.workspace = true

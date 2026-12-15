@@ -7,18 +7,21 @@
 # and the download dist/EtherAudio-<version>.dmg, a disk image that holds the
 # pkg, "Read Me.txt", "Uninstall EtherAudio.command" and LICENSE.txt
 # (docs/SPEC.md section 11). The version is the workspace version in
-# Cargo.toml ([workspace.package] version, e.g. 0.0.2-alpha.2); the app and
+# Cargo.toml ([workspace.package] version, e.g. 0.0.2-alpha.5); the app and
 # the driver must carry the same CFBundleShortVersionString.
 #
-#   1. engine   cargo build --release (aarch64 + x86_64 apple-darwin), lipo
+#   1. engine   cargo build --release (aarch64 + x86_64 apple-darwin), lipo;
+#               the same for the command-line tool (etheraudio, crate ea-cli)
 #   2. driver   cmake configure/build of macos/driver into macos/driver/build
-#               (also builds DeviceIcon.icns from the brand kit)
+#               (also builds DeviceIcon.icns from the icon package)
 #   3. app      macos/app/build-app.sh (swiftc, arm64 + x86_64, lipo;
-#               AppIcon.icns from the brand kit, menu bar template images)
-#   4. stage    dist/root.noindex/{Applications,Library/...} = the installed layout
+#               Assets.car and AppIcon.icns from the icon package, menu
+#               bar template images)
+#   4. stage    dist/root.noindex/{Applications,Library/...,usr/local/bin} = the
+#               installed layout
 #   5. sign     SIGN_ID (Developer ID Application) or ad-hoc "-"
 #   6. package  pkgbuild (scripts, non-relocatable bundles) + productbuild
-#               (welcome, license and conclusion pages, brand icon background)
+#               (welcome, license and conclusion pages, app icon background)
 #   7. notarize optional: xcrun notarytool submit --wait, xcrun stapler staple,
 #               then spctl must accept the pkg as notarized Developer ID
 #   8. dmg      make-dmg.sh puts the (stapled) pkg on the disk image; codesign
@@ -35,7 +38,8 @@
 #                   makes no pkg and no dmg
 #   --dmg           make the dmg after the pkg (the default; may be given for clarity)
 #   --no-dmg        stop after the pkg (and its notarization), no dmg
-#   --skip-engine   reuse dist/build.noindex/etheraudiod from a previous run
+#   --skip-engine   reuse dist/build.noindex/etheraudiod and dist/build.noindex/etheraudio
+#                   from a previous run
 #   --skip-driver   reuse the driver bundle already in macos/driver/build
 #   --skip-app      reuse dist/build.noindex/EtherAudio.app from a previous run
 #   -h, --help      show this help
@@ -54,12 +58,17 @@
 #   EA_WARNINGS_AS_ERRORS  ON: the driver's own sources (CMake option of the
 #                      same name) and the app's Swift sources are built with
 #                      warnings as errors. Default OFF.
-#   CARGO_TARGET_DIR   honoured when locating the engine binaries.
+#   CARGO_TARGET_DIR   honoured when locating the engine and CLI binaries.
 
 set -euo pipefail
 
-PKG_ID="church.thebarn.etheraudio.pkg"
-LABEL="church.thebarn.etheraudio.engine"
+PKG_ID="org.fnlm.etheraudio.pkg"
+LABEL="org.fnlm.etheraudio.engine"
+# Code signature identifier of the command-line tool. uninstall.sh removes
+# /usr/local/bin/etheraudio only when it carries this identifier (or the
+# pkg receipt lists it and it has no readable signature), so keep the two
+# in step.
+CLI_ID="org.fnlm.etheraudio.cli"
 MIN_MACOS="15.0"
 RUST_TARGETS="aarch64-apple-darwin x86_64-apple-darwin"
 
@@ -97,11 +106,14 @@ REL_SUPPORT="Library/Application Support/EtherAudio"
 REL_ENGINE="$REL_SUPPORT/etheraudiod"
 REL_UNINSTALL="$REL_SUPPORT/uninstall.sh"
 REL_PLIST="Library/LaunchDaemons/$LABEL.plist"
+# The command-line tool. /usr/local/bin is on the default PATH (/etc/paths);
+# the payload creates it when a fresh Mac does not have it yet.
+REL_CLI="usr/local/bin/etheraudio"
 
 # --- Helpers -----------------------------------------------------------------
 
 # workspace_version CARGO_TOML: prints the [workspace.package] version of the
-# workspace manifest (e.g. 0.0.2-alpha.2), the single source of the version
+# workspace manifest (e.g. 0.0.2-alpha.5), the single source of the version
 # string (SPEC 1.1). Fails when the section or the key is missing or the
 # value does not start with N.N.N. Tested by tests/test-versions.sh.
 workspace_version() {
@@ -118,7 +130,7 @@ workspace_version() {
 }
 
 # bundle_version VERSION: the numeric part used as CFBundleVersion
-# ("0.0.2-alpha.2" -> "0.0.2"), as the driver's CMakeLists.txt does.
+# ("0.0.2-alpha.5" -> "0.0.2"), as the driver's CMakeLists.txt does.
 bundle_version() {
     printf '%s\n' "${1%%[!0-9.]*}"
 }
@@ -380,8 +392,9 @@ mkdir -p "$BUILD_DIR"
 # --- 1. Engine -----------------------------------------------------------------
 
 ENGINE_OUT="$BUILD_DIR/etheraudiod"
+CLI_OUT="$BUILD_DIR/etheraudio"
 if [ "$SKIP_ENGINE" -eq 0 ]; then
-    step "Building engine (etheraudiod) for $RUST_TARGETS"
+    step "Building engine (etheraudiod) and command-line tool (etheraudio) for $RUST_TARGETS"
     if command -v rustup >/dev/null 2>&1; then
         installed_targets="$(rustup target list --installed 2>/dev/null || true)"
         for t in $RUST_TARGETS; do
@@ -392,18 +405,25 @@ if [ "$SKIP_ENGINE" -eq 0 ]; then
         done
     fi
     slices=()
+    cli_slices=()
     for t in $RUST_TARGETS; do
         echo "--> cargo build --release --target $t"
         cargo build --manifest-path "$REPO_ROOT/Cargo.toml" --release \
-            -p ea-engine --bin etheraudiod --target "$t"
+            -p ea-engine --bin etheraudiod -p ea-cli --bin etheraudio --target "$t"
         slice="$CARGO_TARGET/$t/release/etheraudiod"
         [ -f "$slice" ] || die "cargo did not produce $slice"
         slices+=("$slice")
+        slice="$CARGO_TARGET/$t/release/etheraudio"
+        [ -f "$slice" ] || die "cargo did not produce $slice"
+        cli_slices+=("$slice")
     done
     lipo -create -output "$ENGINE_OUT" "${slices[@]}"
+    lipo -create -output "$CLI_OUT" "${cli_slices[@]}"
 fi
 [ -f "$ENGINE_OUT" ] || die "$ENGINE_OUT not found (run without --skip-engine)"
 require_archs "$ENGINE_OUT"
+[ -f "$CLI_OUT" ] || die "$CLI_OUT not found (run without --skip-engine)"
+require_archs "$CLI_OUT"
 
 # --- 2. Driver -----------------------------------------------------------------
 
@@ -428,8 +448,8 @@ if [ "$DRIVER_OUT" != "$found_drivers" ]; then
 fi
 DRIVER_ID="$(plist_value "$DRIVER_OUT/Contents/Info.plist" CFBundleIdentifier)"
 DRIVER_EXE="$(plist_value "$DRIVER_OUT/Contents/Info.plist" CFBundleExecutable)"
-[ "$DRIVER_ID" = "church.thebarn.etheraudio.driver" ] \
-    || die "driver CFBundleIdentifier is '$DRIVER_ID', expected church.thebarn.etheraudio.driver"
+[ "$DRIVER_ID" = "org.fnlm.etheraudio.driver" ] \
+    || die "driver CFBundleIdentifier is '$DRIVER_ID', expected org.fnlm.etheraudio.driver"
 [ -n "$DRIVER_EXE" ] && [ -f "$DRIVER_OUT/Contents/MacOS/$DRIVER_EXE" ] \
     || die "driver executable '$DRIVER_EXE' missing in $DRIVER_OUT/Contents/MacOS"
 require_archs "$DRIVER_OUT/Contents/MacOS/$DRIVER_EXE"
@@ -466,13 +486,16 @@ mkdir -p "$ROOT_DIR"
 copy_clean "$DRIVER_OUT" "$ROOT_DIR/$REL_DRIVER"
 copy_clean "$APP_OUT" "$ROOT_DIR/$REL_APP"
 copy_clean "$ENGINE_OUT" "$ROOT_DIR/$REL_ENGINE"
+copy_clean "$CLI_OUT" "$ROOT_DIR/$REL_CLI"
 copy_clean "$PACKAGING_DIR/uninstall.sh" "$ROOT_DIR/$REL_UNINSTALL"
 copy_clean "$PACKAGING_DIR/$LABEL.plist" "$ROOT_DIR/$REL_PLIST"
 
 plutil -lint "$ROOT_DIR/$REL_PLIST" >/dev/null || die "$REL_PLIST is not a valid property list"
-chmod 755 "$ROOT_DIR/$REL_ENGINE" "$ROOT_DIR/$REL_UNINSTALL"
+chmod 755 "$ROOT_DIR/$REL_ENGINE" "$ROOT_DIR/$REL_UNINSTALL" "$ROOT_DIR/$REL_CLI"
 chmod 644 "$ROOT_DIR/$REL_PLIST"
-# Directories as on a stock system (/Applications is root:admin 0775).
+# Directories as on a stock system (/Applications is root:admin 0775;
+# usr, usr/local and usr/local/bin are root:wheel 0755). pkgbuild
+# --ownership recommended makes everything root-owned in the payload.
 find "$ROOT_DIR" -type d -exec chmod 755 {} +
 chmod 775 "$ROOT_DIR/Applications"
 chmod -R go-w "$ROOT_DIR/$REL_DRIVER" "$ROOT_DIR/$REL_APP"
@@ -484,6 +507,7 @@ step "Signing (identity: $SIGN_ID)"
 # Inside-out: standalone binary and bundles; each bundle signature covers its
 # own main executable and Info.plist.
 sign "$ROOT_DIR/$REL_ENGINE" --identifier "$LABEL"
+sign "$ROOT_DIR/$REL_CLI" --identifier "$CLI_ID"
 sign "$ROOT_DIR/$REL_DRIVER"
 sign "$ROOT_DIR/$REL_APP"
 
@@ -542,13 +566,22 @@ cp "$REPO_ROOT/LICENSE" "$RESOURCES_STAGE/LICENSE.txt"
 for page in welcome.html conclusion.html; do
     sed -e "s|@VERSION@|$VERSION|g" "$PACKAGING_DIR/resources/$page" > "$RESOURCES_STAGE/$page"
 done
-# Installer background: the brand kit's 128-point icon and its Retina
-# version, unchanged, in one TIFF (distribution.xml places it bottom left).
+# Installer background: the app's icon at 128 points and its Retina size,
+# in one TIFF (distribution.xml places it bottom left). Both come unchanged
+# out of the app's AppIcon.icns (iconutil -c iconset): with Xcode that is
+# the rounded icon actool made from EtherAudio-Icon-Package/EtherAudio.icon,
+# the same one Finder shows; without it, the iconutil fallback.
+APP_ICNS="$ROOT_DIR/$REL_APP/Contents/Resources/AppIcon.icns"
+[ -f "$APP_ICNS" ] || die "$APP_ICNS not found; the installer background is made from it (is EtherAudio-Icon-Package/ missing?)"
+BG_ICONSET="$BUILD_DIR/background.iconset"
+rm -rf "$BG_ICONSET"
+iconutil -c iconset -o "$BG_ICONSET" "$APP_ICNS" \
+    || die "iconutil could not read $APP_ICNS"
 tiffutil -cathidpicheck \
-    "$REPO_ROOT/EtherAudio-Brand-Kit/AppIcon.appiconset/icon_128x128.png" \
-    "$REPO_ROOT/EtherAudio-Brand-Kit/AppIcon.appiconset/icon_128x128@2x.png" \
+    "$BG_ICONSET/icon_128x128.png" \
+    "$BG_ICONSET/icon_128x128@2x.png" \
     -out "$RESOURCES_STAGE/background.tiff" >/dev/null \
-    || die "tiffutil could not make the installer background from the brand kit"
+    || die "tiffutil could not make the installer background from $APP_ICNS"
 sed -e "s|@VERSION@|$VERSION|g" \
     -e "s|@PKG_VERSION@|$PKG_VERSION|g" \
     -e "s|@PKG_ID@|$PKG_ID|g" \

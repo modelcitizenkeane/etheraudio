@@ -5,7 +5,7 @@
 """Draws the menu bar template images of EtherAudio.app (docs/SPEC.md 12.9).
 
 StatusIconTemplate.png (18 x 18) and StatusIconTemplate@2x.png (36 x 36):
-the braid of the brand kit as a template image, black with alpha only, so
+the braid of the icon package as a template image, black with alpha only, so
 macOS tints it for light and dark menu bars. The braid is a lemniscate (a
 figure eight lying down) drawn as two crossing ribbons: the ribbon that
 passes over at the crossing is drawn last, after a gap has been cut into the

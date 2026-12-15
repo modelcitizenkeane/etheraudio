@@ -1,5 +1,6 @@
 {
   "_http_status": 200,
+  "allow_local_listeners": false,
   "channels_configured": {
     "inputs": 32,
     "outputs": 128
@@ -7,18 +8,45 @@
   "channels_play": 64,
   "channels_rec": 64,
   "clock": {
+    "delay_missing": false,
     "epoch": 0,
-    "gm_identity": "02-FC-00-FF-FE-00-00-01",
-    "identity": "02-FC-00-FF-FE-00-00-01",
+    "foreign_masters": [],
+    "freq_ppm": 0.0,
+    "gm_identity": "E6-F5-39-42-16-50-1E-2D",
+    "identity": "E6-F5-39-42-16-50-1E-2D",
     "locked": false,
+    "master_ip": null,
     "mean_path_delay_ns": 0,
+    "media_steps": 0,
     "mode": "auto",
     "offset_ns": 0,
+    "other_leader": null,
+    "ptp": {
+      "delay_rejected": 0,
+      "delay_samples": 0,
+      "master_changes": 0,
+      "outliers_ignored": 0,
+      "rx_announce": 0,
+      "rx_delay_req": 0,
+      "rx_delay_resp": 0,
+      "rx_follow_up": 0,
+      "rx_sync": 0,
+      "steps": 0,
+      "sync_samples": 0,
+      "tx_delay_req": 0,
+      "tx_sync": 0,
+      "unmatched_delay_resp": 0
+    },
     "ptp_enabled": false,
-    "role": "freerun"
+    "ptp_error": "it was turned off when EtherAudio started (--no-ptp).",
+    "role": "freerun",
+    "sync_lost": false,
+    "warnings": [
+      "PTP is off: it was turned off when EtherAudio started (--no-ptp)."
+    ]
   },
-  "config_revision": "ecc124bbc2dcd02e-9",
-  "device_name": "vm",
+  "config_revision": "dae9425148c5d2d3-9",
+  "device_name": "ACEs-Mac-mini",
   "discovered_dropped": 0,
   "driver": {
     "channels_play": 0,
@@ -31,17 +59,70 @@
     "updating": false
   },
   "engine_state": 1,
-  "hostname": "vm",
-  "interface": "eth0",
+  "hostname": "ACEs-Mac-mini",
+  "igmp": {
+    "last_send_error": null,
+    "link": {
+      "active": null,
+      "duplex": null,
+      "mtu": 16384,
+      "speed_mbps": null
+    },
+    "multicast_audio": true,
+    "querier": {
+      "cannot_confirm": false,
+      "interval_s": 60,
+      "last_query_s_ago": null,
+      "listen_left_s": null,
+      "mode": "auto",
+      "off_reason": "loopback",
+      "other": null,
+      "other_querier_seen": null,
+      "querier_for_s": null,
+      "queries_sent": 0,
+      "state": "off",
+      "text": "Not used on the loopback interface."
+    },
+    "queries_heard": 0,
+    "raw_socket": "unavailable",
+    "raw_socket_error": "EtherAudio cannot send IGMP messages here: it needs to run as the system service (raw network access needs administrator rights).",
+    "refresh": {
+      "groups": [
+        "239.69.1.2",
+        "239.69.1.3",
+        "239.69.1.4",
+        "239.69.1.5",
+        "239.255.255.255"
+      ],
+      "interval_s": 60,
+      "last_refresh_s_ago": null,
+      "reports_sent": 0,
+      "state": "loopback",
+      "text": "Not used on the loopback interface."
+    },
+    "reports_heard": 0,
+    "router_alert": false,
+    "send_errors": 0
+  },
+  "interface": "lo0",
   "interface_error": null,
   "interface_wireless": false,
-  "ip": "192.0.2.2",
+  "ip": "127.0.0.1",
   "latency": {
     "input_frames": 240,
     "output_frames": 240,
     "safety_offset_frames": 48
   },
-  "node_id": "11b29ac0480cef6b",
+  "network_check": {
+    "checked_s_ago": 1,
+    "qos": "aes67",
+    "querier": "off",
+    "refresh": "loopback",
+    "state": "checked",
+    "warnings": [],
+    "worst": "info"
+  },
+  "node_id": "d5858c5e3ed243b7",
   "node_id_conflict": null,
   "playout_latency_ms": 5.0,
   "restart_pending": true,
@@ -61,13 +142,14 @@
   "tx": [
     {
       "bandwidth_mbps": 9.6,
-      "bytes": 4432512,
+      "bytes": 4311456,
       "channels": 8,
-      "dest": "239.69.2.1",
+      "dest": "239.69.1.1",
       "enabled": true,
       "error": null,
       "id": "send-1.1",
-      "name": "vm 1-8",
+      "late_sends": 0,
+      "name": "ACEs-Mac-mini 1-8",
       "outputs": [
         1,
         2,
@@ -78,7 +160,7 @@
         7,
         8
       ],
-      "packets": 3808,
+      "packets": 3704,
       "part": 1,
       "port": 5004,
       "send": "send-1",
@@ -90,12 +172,13 @@
     },
     {
       "bandwidth_mbps": 9.6,
-      "bytes": 4121724,
+      "bytes": 3999504,
       "channels": 8,
-      "dest": "239.69.2.2",
+      "dest": "239.69.1.2",
       "enabled": true,
       "error": null,
       "id": "send-2.1",
+      "late_sends": 0,
       "name": "Stage Mix 1-8",
       "outputs": [
         1,
@@ -107,7 +190,7 @@
         7,
         8
       ],
-      "packets": 3541,
+      "packets": 3436,
       "part": 1,
       "port": 5004,
       "send": "send-2",
@@ -119,12 +202,13 @@
     },
     {
       "bandwidth_mbps": 9.6,
-      "bytes": 4121724,
+      "bytes": 3999504,
       "channels": 8,
-      "dest": "239.69.2.3",
+      "dest": "239.69.1.3",
       "enabled": true,
       "error": null,
       "id": "send-2.2",
+      "late_sends": 0,
       "name": "Stage Mix 9-16",
       "outputs": [
         9,
@@ -136,7 +220,7 @@
         15,
         16
       ],
-      "packets": 3541,
+      "packets": 3436,
       "part": 2,
       "port": 5004,
       "send": "send-2",
@@ -148,12 +232,13 @@
     },
     {
       "bandwidth_mbps": 9.6,
-      "bytes": 4121724,
+      "bytes": 3999504,
       "channels": 8,
-      "dest": "239.69.2.4",
+      "dest": "239.69.1.4",
       "enabled": true,
       "error": null,
       "id": "send-2.3",
+      "late_sends": 0,
       "name": "Stage Mix 17-24",
       "outputs": [
         17,
@@ -165,7 +250,7 @@
         23,
         24
       ],
-      "packets": 3541,
+      "packets": 3436,
       "part": 3,
       "port": 5004,
       "send": "send-2",
@@ -177,12 +262,13 @@
     },
     {
       "bandwidth_mbps": 9.6,
-      "bytes": 4121724,
+      "bytes": 3999504,
       "channels": 8,
-      "dest": "239.69.2.5",
+      "dest": "239.69.1.5",
       "enabled": true,
       "error": null,
       "id": "send-2.4",
+      "late_sends": 0,
       "name": "Stage Mix 25-32",
       "outputs": [
         25,
@@ -194,7 +280,7 @@
         31,
         32
       ],
-      "packets": 3541,
+      "packets": 3436,
       "part": 4,
       "port": 5004,
       "send": "send-2",
@@ -207,5 +293,5 @@
   ],
   "tx_bandwidth_mbps": 48.2,
   "uptime_s": 3,
-  "version": "0.0.2-alpha.2"
+  "version": "0.0.2-alpha.5"
 }

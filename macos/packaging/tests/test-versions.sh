@@ -95,7 +95,7 @@ if workspace_version "$TMP/missing.toml" >/dev/null; then
     failures=$((failures + 1)); echo "FAIL [missing file]: expected failure"
 fi
 
-expect_eq "bundle_version suffix" "$(bundle_version 0.0.2-alpha.2)" "0.0.2"
+expect_eq "bundle_version suffix" "$(bundle_version 0.0.2-alpha.5)" "0.0.2"
 expect_eq "bundle_version plain" "$(bundle_version 1.10.0)" "1.10.0"
 
 # --- The real files ---------------------------------------------------------------
@@ -115,7 +115,7 @@ print(d.get(sys.argv[2], ""))' "$1" "$2"
 expect_eq "app CFBundleShortVersionString" "$(read_plist "$APP_PLIST" CFBundleShortVersionString)" "$VERSION"
 expect_eq "app CFBundleVersion" "$(read_plist "$APP_PLIST" CFBundleVersion)" "$NUMERIC"
 expect_eq "app CFBundleIconFile" "$(read_plist "$APP_PLIST" CFBundleIconFile)" "AppIcon"
-expect_eq "app CFBundleIdentifier" "$(read_plist "$APP_PLIST" CFBundleIdentifier)" "church.thebarn.etheraudio.app"
+expect_eq "app CFBundleIdentifier" "$(read_plist "$APP_PLIST" CFBundleIdentifier)" "org.fnlm.etheraudio.app"
 expect_eq "app LSMinimumSystemVersion" "$(read_plist "$APP_PLIST" LSMinimumSystemVersion)" "15.0"
 expect_eq "app LSUIElement" "$(read_plist "$APP_PLIST" LSUIElement)" "True"
 expect_eq "app local networking" "$(python3 -c 'import plistlib, sys
@@ -124,13 +124,13 @@ with open(sys.argv[1], "rb") as f:
 print(d.get("NSAppTransportSecurity", {}).get("NSAllowsLocalNetworking"))' "$APP_PLIST")" "True"
 
 # The launchd plist parses and is unchanged in substance (SPEC 11).
-LAUNCHD_PLIST="$PACKAGING_DIR/church.thebarn.etheraudio.engine.plist"
+LAUNCHD_PLIST="$PACKAGING_DIR/org.fnlm.etheraudio.engine.plist"
 expect_eq "launchd plist" "$(python3 -c 'import plistlib, sys
 with open(sys.argv[1], "rb") as f:
     d = plistlib.load(f)
 print(d["Label"], d["RunAtLoad"], d["KeepAlive"], d["ThrottleInterval"], d["ProcessType"],
       sorted(d["MachServices"].items()), d["ProgramArguments"][0])' "$LAUNCHD_PLIST")" \
-    "church.thebarn.etheraudio.engine True True 5 Interactive [('church.thebarn.etheraudio.engine.shm', True)] /Library/Application Support/EtherAudio/etheraudiod"
+    "org.fnlm.etheraudio.engine True True 5 Interactive [('org.fnlm.etheraudio.engine.shm', True)] /Library/Application Support/EtherAudio/etheraudiod"
 
 # build.sh names the pkg after the full version and substitutes the
 # distribution file the way the build does. (Literal $ in the patterns.)
@@ -142,7 +142,7 @@ grep -q -- '--version "$PKG_VERSION"' "$BUILD_SH" \
     || { checks=$((checks + 1)); failures=$((failures + 1)); echo "FAIL [pkgbuild version]: build.sh must pass the numeric version to pkgbuild"; }
 sed -e "s|@VERSION@|$VERSION|g" \
     -e "s|@PKG_VERSION@|$NUMERIC|g" \
-    -e "s|@PKG_ID@|church.thebarn.etheraudio.pkg|g" \
+    -e "s|@PKG_ID@|org.fnlm.etheraudio.pkg|g" \
     -e "s|@COMPONENT_PKG@|EtherAudio-component.pkg|g" \
     "$PACKAGING_DIR/distribution.xml" > "$TMP/distribution.xml"
 expect_eq "distribution.xml" "$(python3 -c 'import sys, xml.etree.ElementTree as ET

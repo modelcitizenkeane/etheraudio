@@ -5,16 +5,18 @@
 #
 # Builds and runs the app's unit tests (Foundation-only code: status models,
 # poll result handling, menu text, control menu logic, API requests, Open at
-# Login and single-instance decisions). Works
+# Login, single-instance and legacy data migration decisions). Works
 # on macOS (Xcode command line tools) and on Linux (swift.org toolchain).
 # Set SWIFTC to use a specific compiler.
 #
 # Also checks (docs/SPEC.md 13.8, 13.9):
 #   - no em dash (U+2014) in the app's sources, Info.plist and README;
-#   - the menu bar template images are black with alpha only, and the brand
-#     kit's AppIcon.appiconset has all 10 sizes with alpha
-#     (Tests/test_icons.py; skipped with a message when Python 3 with Pillow
-#     is missing: see docs/BUILDING-macOS.md, Prerequisites, for the venv).
+#   - the menu bar template images are black with alpha only, the icon
+#     package's AppIcon.appiconset has all 10 sizes, full-bleed, the
+#     package has its Icon Composer file and layers, the old brand kit
+#     is gone and the README icon is the rounded one (Tests/test_icons.py; skipped with a message when Python 3
+#     with Pillow is missing: see docs/BUILDING-macOS.md, Prerequisites, for
+#     the venv).
 #
 # The Swift tests also decode JSON captured from a real engine
 # (Tests/fixtures/engine-*.json, refreshed with Tests/capture-fixtures.sh).
@@ -41,6 +43,7 @@ echo "==> Compiling app unit tests"
     "$APP_DIR/Sources/StatusPresenter.swift" \
     "$APP_DIR/Sources/StatusClient.swift" \
     "$APP_DIR/Sources/LoginItemPolicy.swift" \
+    "$APP_DIR/Sources/LegacyMigration.swift" \
     "$APP_DIR/Sources/SingleInstancePolicy.swift" \
     "$APP_DIR/Sources/MenuModel.swift" \
     "$APP_DIR/Sources/APIClient.swift" \

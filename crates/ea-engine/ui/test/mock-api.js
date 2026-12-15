@@ -7,7 +7,9 @@
 // route operations of SPEC 7.5 (set, clear, map, map_host, clear_source,
 // clear_all) with `before`, `mapped`, `notes` and `if_revision`, the send
 // operations the UI uses, presets, lock (423), device size (409 conflicts)
-// and latency. Every request is recorded in `log`.
+// and latency, and the network settings and check of SPEC 7.9 (GET and
+// PUT network, status network_check; `netExtra` overrides parts of GET
+// network). Every request is recorded in `log`.
 
 'use strict';
 
@@ -52,6 +54,8 @@ class MockEngine {
     this.fail = null; // { match: (method, path) => bool, status, body }
     this.statusExtra = {};
     this.wireless = false;
+    this.net = { qos: 'aes67', igmp_querier: 'auto', igmp_refresh: true };
+    this.netExtra = {};
   }
   get rev() { return this.instance + '-' + this.n; }
   bump() { this.n++; }
@@ -105,7 +109,7 @@ class MockEngine {
       const outs = s.slots.slice(i * cps, (i + 1) * cps);
       return { part: st.part, id: st.id, name: st.name || s.name + ' ' + (i * cps + 1) + '-' + (i + 1) * cps, custom_name: !!st.name,
         first: i * cps + 1, channels: outs.length, dest: st.dest, port: st.port, outputs: outs, outputs_text: runs(outs),
-        bandwidth_mbps: r1(mbps(outs.length)), sdp: 'v=0\r\n', packets: 1000, underruns: 0, start_silence: 2, skipped: 0, send_errors: 0, error: null, warning: null };
+        bandwidth_mbps: r1(mbps(outs.length)), sdp: 'v=0\r\n', packets: 1000, underruns: 0, start_silence: 2, skipped: 0, send_errors: 0, late_sends: 0, error: null, warning: null };
     });
     const empty = [];
     s.slots.forEach((x, i) => { if (x == null) empty.push(i + 1); });
@@ -245,7 +249,23 @@ class MockEngine {
       if (method === 'GET' && key === 'device') return [200, this.device()];
       if (method === 'GET' && key === 'channel-names') return [200, this.names];
       if (method === 'GET' && key === 'interfaces') return [200, [{ name: 'lo', ip: '127.0.0.1', up: true, loopback: true, multicast: true, wireless: false, selected: false }, { name: 'en0', ip: '192.168.1.20', up: true, loopback: false, multicast: true, wireless: false, selected: true }]];
-      if (method === 'GET' && key === 'config') return [200, { version: 2, node_id: this.fx.node_id, device_name: this.fx.device_name, channels: { outputs: this.outputs, inputs: this.inputs }, interface: '', rx_latency_ms: this.rx, playout_latency_ms: this.playout, ptp: { mode: 'auto', domain: 0, priority1: 250, priority2: 250 }, api: { bind: '127.0.0.1:47800' }, routing_locked: this.locked }];
+      if (method === 'GET' && key === 'config') return [200, { version: 2, node_id: this.fx.node_id, device_name: this.fx.device_name, channels: { outputs: this.outputs, inputs: this.inputs }, interface: '', rx_latency_ms: this.rx, playout_latency_ms: this.playout, ptp: { mode: 'auto', domain: 0, priority1: 250, priority2: 250 }, network: clone(this.net), api: { bind: '127.0.0.1:47800' }, routing_locked: this.locked }];
+      if (method === 'GET' && key === 'network') return [200, this.network()];
+      if (method === 'PUT' && key === 'network') {
+        // As the engine: any subset, 400 on an unknown key, a bad value or
+        // an empty body; works while routing is locked (not lockable).
+        const keys = Object.keys(body || {}).filter((k) => k !== 'if_revision');
+        if (!keys.length) return [400, { error: 'Give qos, igmp_querier or igmp_refresh.' }];
+        for (const k of keys) {
+          if (!(k in this.net)) return [400, { error: 'unknown field ' + k }];
+          const v = body[k];
+          if (k === 'qos' && !['aes67', 'dante', 'dante_cs7'].includes(v)) return [400, { error: 'qos must be aes67, dante or dante_cs7 (got "' + v + '")' }];
+          if (k === 'igmp_querier' && !['auto', 'on', 'off'].includes(v)) return [400, { error: 'igmp_querier must be auto, off or on (got "' + v + '")' }];
+          if (k === 'igmp_refresh' && typeof v !== 'boolean') return [400, { error: 'network.igmp_refresh must be true or false' }];
+        }
+        for (const k of keys) this.net[k] = body[k];
+        return [200, this.network()];
+      }
       if (method === 'GET' && key === 'discovered') return [200, this.fx.sources.filter((s) => !s.local && s.present).map((s) => ({ id: s.origin_ip + '-1', name: s.name, origin_ip: s.origin_ip, dest: s.streams[0].dest, port: 5004, channels: s.channels, encoding: 'L24', sample_rate: 48000, ptime_ms: 1, local: false, last_seen_s: 3, sdp: 'v=0\r\no=- 1 1 IN IP4 ' + s.origin_ip + '\r\ns=' + s.name + '\r\n', ea: null, source_key: s.key, refclk_gm: '00-1D-C1-FF-FE-12-34-56', channel_labels: [] }))];
       if (method === 'PUT' && key === 'lock') { this.locked = !!body.locked; this.bump(); return [200, { locked: this.locked }]; }
       if (key.startsWith('tx') || key.startsWith('rx')) return [410, { error: 'This endpoint was removed in 0.0.2. Use /api/v1/sends and /api/v1/routes.' }];
@@ -419,6 +439,31 @@ class MockEngine {
     }
   }
 
+  /** GET /api/v1/network as an engine on a USB adapter sends it, with
+   *  `netExtra` merged over the top level. */
+  network() {
+    const Q = { aes67: ['AES67 (default)', 34, 46, 46], dante: ['Dante', 46, 46, 46], dante_cs7: ['Dante, clock events CS7', 46, 56, 46] }[this.net.qos];
+    return Object.assign({
+      settings: clone(this.net),
+      qos: { profile: this.net.qos, label: Q[0], audio_dscp: Q[1], ptp_event_dscp: Q[2], ptp_general_dscp: Q[3], socket_tos: { audio: [{ stream: 'send-1.1', tos: Q[1] << 2 }], ptp_event: Q[2] << 2, ptp_general: Q[3] << 2, ptp_event_unicast: null, ptp_general_unicast: null } },
+      igmp: { raw_socket: 'ok', raw_socket_error: null, router_alert: true, queries_heard: 12, reports_heard: 40, multicast_audio: true, send_errors: 0, last_send_error: null,
+        link: { active: true, speed_mbps: 1000, duplex: 'full', mtu: 1500 },
+        querier: { mode: this.net.igmp_querier, state: 'other_querier', off_reason: null, text: 'Another IGMP querier is active: 192.168.1.1 (IGMPv2).', queries_sent: 0, interval_s: 60, cannot_confirm: false },
+        refresh: { state: 'not_needed', text: 'Not needed: another IGMP querier is active and macOS answers it.', groups: ['239.69.31.1', '239.255.255.255'], reports_sent: 0, last_refresh_s_ago: null, interval_s: 60 } },
+      checked_s_ago: 1,
+      interface: { name: 'en7', ip: '192.168.1.20', kind: 'usb', kind_text: 'USB Ethernet adapter', usb: { vendor: 'Realtek', product: 'USB 10/100/1000 LAN', vendor_id: '0bda', product_id: '8153', speed_mbps: 5000, speed_text: 'USB 3 (5 Gbit/s)', slowest_mbps: 5000, hubs: 0 },
+        driver: 'AppleUserECM', controller: null, link_active: true, speed_mbps: 1000, speed_source: 'media', duplex: 'full', flow_control: false, eee: null, mtu: 1500, wireless: false },
+      traffic: { rx_mbps: 9.6, tx_mbps: 4.8 },
+      firewall: { state: 'on', engine_allowed: true, allow_signed: true, engine_signed: false, checked_s_ago: 30 },
+      ptp: { enabled: true, outliers_ignored: 2, steps: 0, window_min: 60, delay_missing: false, sync_lost: false, other_leader: false, leaders: [], sync_stops: [] },
+      receive: { stops: [] },
+      findings: [
+        { id: 'usb_adapter', severity: 'info', title: 'USB Ethernet adapter: Realtek USB 10/100/1000 LAN (0bda:8153), USB 3 (5 Gbit/s).', fix: 'USB adapters work, but some send packets in bursts. If audio drops out, try a built-in or Thunderbolt Ethernet port, or another adapter.', surface: false },
+        { id: 'qos_profile', severity: 'ok', title: 'Priority markings: ' + Q[0] + ', audio DSCP ' + Q[1] + ', clock DSCP ' + Q[2] + '.', fix: null, surface: false },
+      ],
+    }, this.netExtra);
+  }
+
   /** Finish a pending channel-count restart (as a new engine region would). */
   restart() { this.running = { outputs: this.outputs, inputs: this.inputs }; this.restartPending = false; this.instance = 'beefbeef00000001'; }
 
@@ -437,17 +482,22 @@ class MockEngine {
     const tx = [];
     for (const s of this.sends) for (const st of this.sendJson(s).streams) tx.push(Object.assign({ send: s.id, enabled: s.enabled, bytes: 0 }, st));
     return Object.assign({
-      version: '0.0.2-alpha.2', hostname: 'foh-mac', device_name: this.fx.device_name, node_id: this.fx.node_id, node_id_conflict: null,
+      version: '0.0.2-alpha.5', hostname: 'foh-mac', device_name: this.fx.device_name, node_id: this.fx.node_id, node_id_conflict: null,
       interface: 'en0', ip: '192.168.1.20', interface_error: null, interface_wireless: this.wireless, engine_state: 2, sample_rate: 48000,
       channels_play: this.running.outputs, channels_rec: this.running.inputs, channels_configured: { outputs: this.outputs, inputs: this.inputs },
       restart_pending: this.restartPending, rx_latency_ms: this.rx, playout_latency_ms: this.playout,
       latency: { input_frames: Math.round(this.rx * 48), output_frames: Math.round(this.playout * 48), safety_offset_frames: 48 },
       routing_locked: this.locked, config_revision: this.rev, uptime_s: 754, discovered_dropped: 0,
-      clock: { mode: 'auto', role: 'follower', locked: true, ptp_enabled: true, identity: '00-11-22-FF-FE-33-44-55', gm_identity: '00-1D-C1-FF-FE-12-34-56', offset_ns: 120, mean_path_delay_ns: 4100, epoch: 0 },
+      clock: { mode: 'auto', role: 'follower', locked: true, ptp_enabled: true, ptp_error: null, identity: '00-11-22-FF-FE-33-44-55', gm_identity: '00-1D-C1-FF-FE-12-34-56',
+        master_ip: '192.168.1.31', offset_ns: 120, mean_path_delay_ns: 4100, freq_ppm: 8.2, epoch: 0, media_steps: 0,
+        ptp: { rx_announce: 754, rx_sync: 6032, rx_follow_up: 6032, tx_delay_req: 754, rx_delay_resp: 754, delay_samples: 754, delay_rejected: 0, unmatched_delay_resp: 0, sync_samples: 6032, steps: 0, master_changes: 1, tx_sync: 0, rx_delay_req: 0 },
+        delay_missing: false, sync_lost: false, foreign_masters: [{ port_identity: '00-1D-C1-FF-FE-12-34-56:1', gm_identity: '00-1D-C1-FF-FE-12-34-56', priority1: 100, clock_class: 6, priority2: 128, ip: '192.168.1.31', qualified: true }],
+        other_leader: null, warnings: [] },
       driver: { connected: true, io_running: true, channels_play: this.running.outputs, channels_rec: this.running.inputs, rec_latency_frames: 240, play_latency_frames: 240, updating: false, in_sync: !this.restartPending },
       tx_bandwidth_mbps: this.total(), tx,
       rx: [{ id: 'x#1', source: 'x', part: 1, name: 'Band 1-8', enabled: true, error: null, warning: null, stale: false, channels: 8, inputs: [3, 4, 5], dest: '239.69.31.1', port: 5004, origin_ip: '192.168.1.31', state: 'receiving', packets: 5000, bytes: 0, written: 5000, lost: 0, late: 0, early: 0, malformed: 0, foreign: 0, relocks: 0, receiving: true }],
       routes: counts,
+      network_check: { state: 'checked', warnings: [], worst: 'info', qos: this.net.qos, querier: 'other_querier', refresh: 'not_needed', checked_s_ago: 1 },
     }, this.statusExtra);
   }
 }

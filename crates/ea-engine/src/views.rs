@@ -11,8 +11,10 @@ use std::sync::atomic::Ordering;
 use ea_core::shm::{DRIVER_STATE_IO_RUNNING, EA_SAMPLE_RATE, ENGINE_STALE_NS};
 use serde_json::{json, Map, Value};
 
+use crate::clock::{ClockStatus, ForeignMasterInfo};
 use crate::config::{clean_text, name_from_sdp, SendConfig, RX_LATENCY_MS_MAX, RX_LATENCY_MS_MIN};
 use crate::engine::{Engine, Snapshot};
+use crate::qos::{self, QosProfile};
 use crate::routing::{self, Placement};
 use crate::sends;
 use crate::sources::Source;
@@ -150,6 +152,7 @@ pub fn send_json(snap: &Snapshot, send: &SendConfig) -> Value {
                 "start_silence": stats.start_silence,
                 "skipped": stats.skipped,
                 "send_errors": stats.send_errors,
+                "late_sends": stats.late_sends,
                 "error": snap.tx_errors.get(&st.id),
                 "warning": snap.tx_warnings.get(&st.id),
             })
@@ -445,6 +448,7 @@ pub fn status_json(engine: &Engine, snap: &Snapshot) -> Value {
                 "start_silence": stats.start_silence,
                 "skipped": stats.skipped,
                 "send_errors": stats.send_errors,
+                "late_sends": stats.late_sends,
             }));
         }
     }
@@ -466,7 +470,13 @@ pub fn status_json(engine: &Engine, snap: &Snapshot) -> Value {
             "name": name_from_sdp(&sub.sdp.name),
             "enabled": true,
             "error": sub.error.clone().or_else(|| snap.rx_errors.get(&sub.id).cloned()),
-            "warning": src.and_then(|s| s.warning.clone()),
+            "warning": src.and_then(|s| s.warning.clone()).or_else(|| {
+                // A route warning of this subscription (all its routes
+                // share the counters), e.g. "partly late".
+                inputs
+                    .iter()
+                    .find_map(|i| snap.states.get(i).and_then(|s| s.warning.clone()))
+            }),
             "stale": sub.stale,
             "channels": sub.sdp.channels,
             "inputs": inputs,
@@ -514,6 +524,7 @@ pub fn status_json(engine: &Engine, snap: &Snapshot) -> Value {
         .node_conflict(now)
         .map(|n| json!({ "other_ip": n.other_ip.to_string(), "other_name": n.other_name }));
     let _ = Placement::Waiting { warning: None };
+    let ng = engine.netguard.get();
     json!({
         "version": ea_core::VERSION,
         "hostname": engine.info.hostname,
@@ -538,17 +549,9 @@ pub fn status_json(engine: &Engine, snap: &Snapshot) -> Value {
         "config_revision": snap.config_revision,
         "uptime_s": now.saturating_sub(engine.info.started_host_ns) / 1_000_000_000,
         "discovered_dropped": engine.discovery.dropped(),
-        "clock": {
-            "mode": clock.mode.as_str(),
-            "role": clock.role.api_str(),
-            "locked": clock.locked,
-            "ptp_enabled": clock.ptp_enabled,
-            "identity": engine.info.clock_identity.to_dashed_hex(),
-            "gm_identity": clock.gm_identity.to_dashed_hex(),
-            "offset_ns": clock.offset_ns,
-            "mean_path_delay_ns": clock.mean_path_delay_ns,
-            "epoch": clock.epoch,
-        },
+        "clock": clock_json(&clock, engine.info.clock_identity),
+        "igmp": crate::netguard::igmp_json(&ng, now),
+        "network_check": crate::netguard::status_summary(&ng, now),
         "driver": {
             "connected": d.connected,
             "io_running": d.io_running,
@@ -563,6 +566,59 @@ pub fn status_json(engine: &Engine, snap: &Snapshot) -> Value {
         "tx": tx,
         "rx": rx,
         "routes": counts,
+    })
+}
+
+fn foreign_master_json(f: &ForeignMasterInfo) -> Value {
+    json!({
+        "port_identity": f.port_identity,
+        "gm_identity": f.gm_identity.to_dashed_hex(),
+        "priority1": f.priority1,
+        "clock_class": f.clock_class,
+        "priority2": f.priority2,
+        "ip": f.ip.map(|i| i.to_string()),
+        "qualified": f.qualified,
+    })
+}
+
+/// The `clock` object of `GET /api/v1/status` (SPEC 7.8).
+pub fn clock_json(clock: &ClockStatus, identity: ea_core::ptp::ClockIdentity) -> Value {
+    let p = &clock.stats;
+    json!({
+        "mode": clock.mode.as_str(),
+        "role": clock.role.api_str(),
+        "locked": clock.locked,
+        "ptp_enabled": clock.ptp_enabled,
+        "ptp_error": clock.ptp_error,
+        "identity": identity.to_dashed_hex(),
+        "gm_identity": clock.gm_identity.to_dashed_hex(),
+        "master_ip": clock.master_ip.map(|i| i.to_string()),
+        "offset_ns": clock.offset_ns,
+        "mean_path_delay_ns": clock.mean_path_delay_ns,
+        "freq_ppm": (clock.freq_ppm * 1000.0).round() / 1000.0,
+        "epoch": clock.epoch,
+        "media_steps": clock.media_steps,
+        "ptp": {
+            "rx_announce": p.rx_announce,
+            "rx_sync": p.rx_sync,
+            "rx_follow_up": p.rx_follow_up,
+            "tx_delay_req": p.tx_delay_req,
+            "rx_delay_resp": p.rx_delay_resp,
+            "delay_samples": p.delay_samples,
+            "delay_rejected": p.delay_rejected,
+            "unmatched_delay_resp": p.unmatched_delay_resp,
+            "sync_samples": p.sync_samples,
+            "steps": p.steps,
+            "outliers_ignored": p.outliers_ignored,
+            "master_changes": p.master_changes,
+            "tx_sync": p.tx_sync,
+            "rx_delay_req": p.rx_delay_req,
+        },
+        "delay_missing": clock.delay_missing,
+        "sync_lost": clock.sync_lost,
+        "foreign_masters": clock.foreign_masters.iter().map(foreign_master_json).collect::<Vec<_>>(),
+        "other_leader": clock.leader_conflict.as_ref().map(foreign_master_json),
+        "warnings": clock.warnings(),
     })
 }
 
@@ -590,4 +646,58 @@ pub fn discovered_json(engine: &Engine, snap: &Snapshot) -> Value {
         })
         .collect();
     Value::Array(list)
+}
+
+/// The `qos` object of `GET /api/v1/network` (SPEC 7.8, 7.9): the profile,
+/// its DSCP values, and `socket_tos`, the `IP_TOS` each open socket reports
+/// (getsockopt). `socket_tos` shows the setting reached every socket; only
+/// a capture shows what is on the wire.
+pub fn qos_json(engine: &Engine, profile: QosProfile) -> Value {
+    let t = profile.tos();
+    let ptp = engine.clock.socket_tos();
+    let audio: Vec<Value> = engine
+        .audio_socket_tos()
+        .into_iter()
+        .map(|(id, tos)| json!({ "stream": id, "tos": tos }))
+        .collect();
+    json!({
+        "profile": profile.as_str(),
+        "label": profile.label(),
+        "audio_dscp": qos::dscp(t.audio),
+        "ptp_event_dscp": qos::dscp(t.ptp_event),
+        "ptp_general_dscp": qos::dscp(t.ptp_general),
+        "socket_tos": {
+            "audio": audio,
+            "ptp_event": ptp.event,
+            "ptp_general": ptp.general,
+            "ptp_event_unicast": ptp.event_unicast,
+            "ptp_general_unicast": ptp.general_unicast,
+        },
+    })
+}
+
+/// `GET /api/v1/network` (SPEC 7.8, 7.9): the network settings, the
+/// priority markings, the IGMP querier and refresh state, and the network
+/// check (adapter, link, traffic, firewall, clock timing, receive stops,
+/// findings). Asks the netguard thread for a fresh firewall check.
+pub fn network_json(engine: &Engine) -> Value {
+    let net = engine.config().network;
+    let profile = QosProfile::parse(&net.qos).unwrap_or_default();
+    let now = ea_core::hostclock::host_ns();
+    engine.netguard.want_firewall();
+    let ng = engine.netguard.get();
+    let mut v = json!({
+        "settings": {
+            "qos": net.qos,
+            "igmp_querier": net.igmp_querier,
+            "igmp_refresh": net.igmp_refresh,
+        },
+        "qos": qos_json(engine, profile),
+        "igmp": crate::netguard::igmp_json(&ng, now),
+    });
+    let check = crate::netguard::check_json(&ng, engine.info.ip, now, crate::config::unix_ms());
+    if let (Value::Object(m), Value::Object(c)) = (&mut v, check) {
+        m.extend(c);
+    }
+    v
 }

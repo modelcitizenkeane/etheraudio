@@ -6,7 +6,7 @@
   file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
   launchd daemon for the EtherAudio engine (docs/SPEC.md sections 4 and 11).
-  Installed as /Library/LaunchDaemons/church.thebarn.etheraudio.engine.plist,
+  Installed as /Library/LaunchDaemons/org.fnlm.etheraudio.engine.plist,
   owner root:wheel, mode 0644.
 
   MachServices registers the shared-memory IPC service that the HAL driver
@@ -16,7 +16,7 @@
 <plist version="1.0">
 <dict>
 	<key>Label</key>
-	<string>church.thebarn.etheraudio.engine</string>
+	<string>org.fnlm.etheraudio.engine</string>
 	<key>ProgramArguments</key>
 	<array>
 		<string>/Library/Application Support/EtherAudio/etheraudiod</string>
@@ -33,7 +33,7 @@
 	<integer>5</integer>
 	<key>MachServices</key>
 	<dict>
-		<key>church.thebarn.etheraudio.engine.shm</key>
+		<key>org.fnlm.etheraudio.engine.shm</key>
 		<true/>
 	</dict>
 	<key>WorkingDirectory</key>

@@ -103,6 +103,10 @@ Dante devices talk to EtherAudio through a standard called AES67. It has to be s
 1. In Dante Controller, open the device (Device View), **AES67 Config**, and turn **AES67 Mode** on. The device must reboot. Keep the devices on the same clock: the Dante clock leader also leads EtherAudio.
 2. **To receive a Dante device in EtherAudio**: in Dante Controller, Device View, **Create Multicast Flow**, tick **AES67 Flow**, and choose up to 8 channels per flow. Each flow appears in the EtherAudio grid under that device. A 32-channel desk needs 4 flows; route them all at once by clicking the collapsed device.
 3. **To receive an EtherAudio send on a Dante device**: in Dante Controller's routing grid, each EtherAudio stream appears as its own AES67 transmitter of up to 8 channels ("Stage Mix 1-8", "Stage Mix 9-16", …), with channel numbers instead of names. Subscribe channel by channel as with any Dante transmitter.
+4. **Latency on the Dante device that plays EtherAudio's audio**: in Dante Controller, Device View, **Latency**, set **5 ms** for a first test. 2 ms is expected to work but has not been tested with Dante gear yet, and 1 ms is untested and has almost no reserve; Dante devices often come set to 1 ms, so check this first. Then set **Delay at the receiving device** in EtherAudio's Settings to the same value. Lower the Dante latency only after a long clean run (docs/NETWORK-SETUP.md, section 5).
+5. **Clock role**: leave it on **Automatic** (Settings tab). The Dante clock leader then leads EtherAudio too. "Always lead" is only for networks with nothing but EtherAudio Macs.
+
+EtherAudio's streams are multicast, while Dante sends its own audio as unicast by default. So a switch can pass Dante audio perfectly and still block EtherAudio's streams. If EtherAudio's audio stops after a few minutes, or never arrives, check the switch settings in docs/NETWORK-SETUP.md (IGMP querier, "Block Unknown Multicast" off, Energy Efficient Ethernet off).
 
 If a Dante device does not appear in EtherAudio, the cause is almost always that AES67 mode is off or no AES67 multicast flow was created, not the cable.
 
@@ -110,7 +114,9 @@ If a Dante device does not appear in EtherAudio, the cause is almost always that
 
 **Number of channels.** Settings tab, or the menu bar icon under **Device Channels**. You choose outputs and inputs separately, from 1 to 256 each (64 and 64 by default). Changing it makes EtherAudio restart for a few seconds, and audio stops during that time. Some apps need to be closed and opened again to see the new size. Do not change it during a service.
 
-**Receive buffer.** Settings tab, or the menu bar icon under **Receive Buffer**. Default 5 ms. Larger survives a busier network; smaller cuts delay. Audio from EtherAudio Macs and Dante devices needs at least 3 ms; below that those inputs stay silent ("Out of time"). Changing it interrupts audio for a moment. If you hear clicks or dropouts on received audio, try a larger value.
+**Receive buffer.** Settings tab, or the menu bar icon under **Receive Buffer**. Default 5 ms. Larger survives a busier network; smaller cuts delay. Audio from EtherAudio Macs and Dante devices needs at least 3 ms; below that those inputs stay silent ("Out of time"). Changing it interrupts audio for a moment. If you hear clicks or dropouts on received audio, or a route warns that some audio arrives too late, try a larger value.
+
+**Clock role.** Settings tab. **Automatic** (the default) follows a clock leader on the network and leads only when there is none. Keep it there, above all with Dante equipment. "Always follow" never leads. "Always lead (only when every device is EtherAudio)" makes this Mac the leader even when another one is better, which gives two clock leaders on a network with Dante gear.
 
 **Delay that apps see.** EtherAudio tells apps how much delay it adds, so they can line audio up with video:
 
@@ -123,6 +129,15 @@ If a Dante device does not appear in EtherAudio, the cause is almost always that
 - **Routes say "Out of time"**: see the symbols table above.
 - **Banner "EtherAudio is restarting"**: wait a few seconds.
 - **Banner about Wi-Fi**: use a wired network connection for audio.
+- **Amber clock banner** (also "Clock warning" in the menu bar menu): read the sentence; docs/NETWORK-SETUP.md section 4 says what each one means. The usual ones:
+  - "PTP is off: UDP port 319 is in use by another program (Dante Virtual Soundcard?)": quit Dante Virtual Soundcard. EtherAudio tries again every 5 seconds and follows the clock by itself; nothing needs restarting.
+  - "Another clock leader is on the network. Set Clock role to Automatic.": do that in Settings.
+  - "Following the network clock leader, but no delay measurement yet": the leader does not answer one kind of clock message. Audio still stays in step; if audio to Dante crackles, check the Dante latency and the switch.
+  - "The network clock leader stopped sending time messages": check the leader device, its cable and the switch.
+- **Amber network banner** (also "Network warning" in the menu bar menu and an amber Network pill): EtherAudio's network check found a problem; the sentence says what to do. The Status tab's **Network check** card lists everything it found, with a fix for each. The most important one: "Audio from ... stopped ... after it started, while it was still announced": a switch that forgets multicast after a few minutes. Turn on the IGMP querier on one switch, or keep **Backup IGMP querier** on Automatic (Settings, Network protection); docs/NETWORK-SETUP.md section 3 explains.
+- **Switch set up for Dante**: in Settings, Network protection, set **Priority markings** to **Dante**, so the switch gives EtherAudio's audio the same priority as Dante's.
+- **A route warns "Some audio from this source arrives too late or too early"**: raise the receive buffer, then check the clock banner and the switch.
+- **Audio from this Mac to a Dante device turns to static or drops out every minute or two**: set the Dante device's latency to 2 ms and the clock role to Automatic, and check for a clock banner.
 - **Banner "Another Mac uses this Mac's EtherAudio identity"**: this Mac was copied from another one. On one of the two Macs, open Settings and choose **Make a new identity…**, then set up the routes to that Mac again on the other Macs.
 - **Menu bar says "Audio device has not picked up the change"**: in the menu bar icon choose **Restart Core Audio…** (needs an administrator password; all apps lose audio for a few seconds).
 - **"Routing is locked"**: unlock it (padlock at the top, or the menu bar icon) if you are allowed to make changes.

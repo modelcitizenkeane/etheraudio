@@ -14,8 +14,9 @@ use std::os::fd::AsRawFd;
 
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 
-/// DSCP AF41 for RTP (SPEC 5).
-pub const RTP_IP_TOS: u32 = 0x88;
+/// DSCP AF41 for RTP (SPEC 5): the audio marking of the default `aes67`
+/// profile ([`crate::qos`]).
+pub const RTP_IP_TOS: u8 = 0x88;
 /// Multicast TTL for RTP and SAP (SPEC 5).
 pub const RTP_MULTICAST_TTL: u32 = 16;
 
@@ -87,18 +88,19 @@ pub fn enable_rx_timestamps(sock: &Socket) -> io::Result<()> {
 
 /// A non-blocking UDP socket for sending RTP from `iface_ip`: bound to
 /// `iface_ip:0`, `IP_MULTICAST_IF` = `iface_ip`, multicast TTL 16,
-/// `IP_MULTICAST_LOOP` = `mcast_loop`, `IP_TOS` 0x88 (SPEC 5).
+/// `IP_MULTICAST_LOOP` = `mcast_loop`, `IP_TOS` = `tos` (0x88 by default,
+/// SPEC 5; config `network.qos`).
 ///
 /// Multicast loopback costs a copy of every packet into this host's own
 /// receive path, so the engine turns it on only while this Mac receives
 /// the stream itself (a local route), see [`set_multicast_loop`].
-pub fn tx_socket(iface_ip: Ipv4Addr, mcast_loop: bool) -> io::Result<Socket> {
+pub fn tx_socket(iface_ip: Ipv4Addr, mcast_loop: bool, tos: u8) -> io::Result<Socket> {
     let s = udp_socket()?;
     s.bind(&SockAddr::from(SocketAddrV4::new(iface_ip, 0)))?;
     s.set_multicast_if_v4(&iface_ip)?;
     s.set_multicast_ttl_v4(RTP_MULTICAST_TTL)?;
     s.set_multicast_loop_v4(mcast_loop)?;
-    if let Err(e) = s.set_tos(RTP_IP_TOS) {
+    if let Err(e) = set_tos(&s, tos) {
         log::warn!("tx socket: IP_TOS: {e}");
     }
     let _ = s.set_send_buffer_size(256 * 1024);
@@ -114,6 +116,19 @@ pub fn tx_socket(iface_ip: Ipv4Addr, mcast_loop: bool) -> io::Result<Socket> {
 /// only.
 pub fn connect_tx(sock: &Socket, dest: SocketAddrV4) -> io::Result<()> {
     sock.connect(&SockAddr::from(dest))
+}
+
+/// Sets `IP_TOS` (the priority marking, [`crate::qos`]). Safe while
+/// another thread sends on the socket; takes effect for the next packet.
+/// Control plane only.
+pub fn set_tos(sock: &Socket, tos: u8) -> io::Result<()> {
+    sock.set_tos(u32::from(tos))
+}
+
+/// `IP_TOS` as set on the socket (getsockopt). This is the socket's
+/// setting, not proof of what reaches the wire: only a capture shows that.
+pub fn tos(sock: &Socket) -> io::Result<u8> {
+    sock.tos().map(|t| t as u8)
 }
 
 /// Turns `IP_MULTICAST_LOOP` on or off on a transmit socket. Safe while the
@@ -167,13 +182,13 @@ pub fn rx_socket(
 
 /// A multicast socket bound to `0.0.0.0:port` (reuse addr/port), joined
 /// to `group` on `iface_ip`, sending via `iface_ip` with the given TTL and
-/// TOS, loopback on. Used for SAP and PTP.
+/// TOS (None: unmarked), loopback on. Used for SAP and PTP.
 pub fn multicast_socket(
     port: u16,
     group: Ipv4Addr,
     iface_ip: Ipv4Addr,
     ttl: u32,
-    tos: Option<u32>,
+    tos: Option<u8>,
 ) -> io::Result<Socket> {
     let s = udp_socket()?;
     s.set_reuse_address(true)?;
@@ -191,9 +206,25 @@ pub fn multicast_socket(
     s.set_multicast_ttl_v4(ttl)?;
     s.set_multicast_loop_v4(true)?;
     if let Some(t) = tos {
-        if let Err(e) = s.set_tos(t) {
+        if let Err(e) = set_tos(&s, t) {
             log::warn!("socket port {port}: IP_TOS: {e}");
         }
+    }
+    s.set_nonblocking(true)?;
+    Ok(s)
+}
+
+/// A non-blocking UDP socket bound to `iface_ip:port` with `SO_REUSEADDR`
+/// and `SO_REUSEPORT`, `IP_TOS` = `tos`. Used next to a wildcard PTP socket
+/// so that unicast datagrams to this host's address reach us even when
+/// another program bound the wildcard address first (SPEC 6).
+pub fn unicast_socket(iface_ip: Ipv4Addr, port: u16, tos: u8) -> io::Result<Socket> {
+    let s = udp_socket()?;
+    s.set_reuse_address(true)?;
+    s.set_reuse_port(true)?;
+    s.bind(&SockAddr::from(SocketAddrV4::new(iface_ip, port)))?;
+    if let Err(e) = set_tos(&s, tos) {
+        log::warn!("socket {iface_ip}:{port}: IP_TOS: {e}");
     }
     s.set_nonblocking(true)?;
     Ok(s)
@@ -345,7 +376,7 @@ mod tests {
         let group = Ipv4Addr::new(239, 69, 250, 7);
         let rx = rx_socket(0, Some(group), None, Ipv4Addr::LOCALHOST).unwrap();
         let port = rx.local_addr().unwrap().as_socket_ipv4().unwrap().port();
-        let tx = tx_socket(Ipv4Addr::LOCALHOST, true).unwrap();
+        let tx = tx_socket(Ipv4Addr::LOCALHOST, true, RTP_IP_TOS).unwrap();
         tx.send_to(b"mc", &SockAddr::from(SocketAddrV4::new(group, port)))
             .unwrap();
         let mut buf = [0u8; 16];
@@ -363,6 +394,26 @@ mod tests {
             }
         }
         panic!("no multicast datagram on loopback");
+    }
+
+    /// SPEC 5, 6: each socket kind is created with the marking it is given,
+    /// and a change applies to an open (connected) socket in place.
+    #[test]
+    fn tos_is_set_at_creation_and_changes_live() {
+        let tx = tx_socket(Ipv4Addr::LOCALHOST, false, RTP_IP_TOS).unwrap();
+        assert_eq!(tos(&tx).unwrap(), 0x88);
+        connect_tx(&tx, SocketAddrV4::new(Ipv4Addr::LOCALHOST, 9)).unwrap();
+        for t in [0xB8, 0xE0, 0x88] {
+            set_tos(&tx, t).unwrap();
+            assert_eq!(tos(&tx).unwrap(), t);
+        }
+        let uc = unicast_socket(Ipv4Addr::LOCALHOST, 0, 0xE0).unwrap();
+        assert_eq!(tos(&uc).unwrap(), 0xE0);
+        let group = Ipv4Addr::new(239, 69, 250, 8);
+        let mc = multicast_socket(0, group, Ipv4Addr::LOCALHOST, 1, Some(0xB8)).unwrap();
+        assert_eq!(tos(&mc).unwrap(), 0xB8);
+        let unmarked = multicast_socket(0, group, Ipv4Addr::LOCALHOST, 1, None).unwrap();
+        assert_eq!(tos(&unmarked).unwrap(), 0, "SAP stays unmarked");
     }
 
     fn drain_count(sock: &Socket, buf: &mut [u8]) -> usize {
@@ -398,7 +449,7 @@ mod tests {
         for s in &senders {
             s.send_to(b"u", ("127.0.0.1", port)).unwrap();
         }
-        let tx = tx_socket(Ipv4Addr::LOCALHOST, true).unwrap();
+        let tx = tx_socket(Ipv4Addr::LOCALHOST, true, RTP_IP_TOS).unwrap();
         tx.send_to(b"m", &SockAddr::from(SocketAddrV4::new(group, port)))
             .unwrap();
         std::thread::sleep(std::time::Duration::from_millis(50));

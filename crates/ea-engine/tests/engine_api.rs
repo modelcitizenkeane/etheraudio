@@ -76,6 +76,8 @@ fn api_endpoints() {
             "uptime_s",
             "discovered_dropped",
             "clock",
+            "igmp",
+            "network_check",
             "driver",
             "tx_bandwidth_mbps",
             "tx",
@@ -111,6 +113,7 @@ fn api_endpoints() {
             "start_silence",
             "skipped",
             "send_errors",
+            "late_sends",
         ],
     );
     assert_eq!(st["tx"][0]["name"], "Main 1-8");
@@ -268,6 +271,7 @@ fn api_endpoints() {
             "start_silence",
             "skipped",
             "send_errors",
+            "late_sends",
             "error",
             "warning",
         ],
@@ -1199,6 +1203,12 @@ fn routes_show_socket_errors_and_recover() {
     std::thread::sleep(Duration::from_millis(300));
     let st = e.get("status");
     assert!(st["tx"][0]["packets"].as_u64().unwrap() > 50, "{st}");
+    // Unicast only: no multicast audio for the IGMP querier (SPEC 7.9).
+    let g = e.wait_for(Duration::from_secs(5), |e| {
+        let g = e.get("status")["igmp"].clone();
+        (g["querier"]["state"] != "starting").then_some(g)
+    });
+    assert_eq!(g.unwrap()["multicast_audio"], false);
     drop(blocker);
     let ok = e.wait_for(Duration::from_secs(12), |e| {
         (e.get("routes")["routes"][0]["state"] != "error").then_some(())
@@ -1297,4 +1307,458 @@ fn interface_change_through_api_restarts_engine() {
     assert_eq!(st["interface"], LOOPBACK);
     assert_eq!(st["interface_error"], Value::Null, "{st}");
     assert!(pinned.terminate().success());
+}
+
+/// SPEC 7.9, 13.6: the backup IGMP querier and membership refresh on a
+/// test engine. Raw IGMP sockets need root, so a test engine takes the
+/// fallback: a plain reason in `status.igmp`, one warning in the log, no
+/// crash. The groups EtherAudio would keep alive and the settings are
+/// still visible, and the settings apply without a restart.
+#[test]
+fn igmp_status_and_settings() {
+    // SAFETY: plain getter.
+    let root = unsafe { libc::geteuid() } == 0;
+    let mut cfg = base_config("auto");
+    cfg["sends"] = json!([common::send_json(
+        "send-1",
+        "Main",
+        &[1, 2],
+        &[("239.69.251.1", common::free_udp_port())]
+    )]);
+    let mut e = EngineProc::start("igmp", cfg, &["--no-ptp"]);
+    let igmp = |e: &EngineProc| e.get("status")["igmp"].clone();
+    let g = e
+        .wait_for(Duration::from_secs(5), |e| {
+            let g = igmp(e);
+            (g["querier"]["state"] != "starting").then_some(g)
+        })
+        .expect("netguard never published");
+    assert_eq!(g["querier"]["state"], "off", "{g}");
+    assert_eq!(g["querier"]["mode"], "auto");
+    assert_eq!(g["querier"]["off_reason"], "loopback", "{g}");
+    assert_eq!(g["querier"]["interval_s"], 60);
+    assert_eq!(g["refresh"]["state"], "loopback", "{g}");
+    assert_eq!(g["multicast_audio"], true, "{g}");
+    assert_eq!(g["queries_heard"], 0);
+    assert!(g["link"].is_object());
+    if !root {
+        assert_eq!(g["raw_socket"], "unavailable", "{g}");
+        assert!(
+            g["raw_socket_error"]
+                .as_str()
+                .unwrap()
+                .contains("system service"),
+            "{g}"
+        );
+        assert_eq!(g["router_alert"], false);
+        let warnings = e
+            .log()
+            .lines()
+            .filter(|l| l.contains("WARN") && l.contains("igmp:"))
+            .count();
+        assert_eq!(warnings, 1, "{}", e.log());
+    }
+    // SAP joined 239.255.255.255; no PTP group with --no-ptp.
+    assert_eq!(g["refresh"]["groups"], json!(["239.255.255.255"]), "{g}");
+
+    // A routed multicast source adds its group.
+    let port = common::free_udp_port();
+    let sdp = format!(
+        "v=0\r\no=- 9 1 IN IP4 10.1.1.9\r\ns=Desk\r\nc=IN IP4 239.69.251.9/32\r\nt=0 0\r\nm=audio {port} RTP/AVP 98\r\na=rtpmap:98 L24/48000/2\r\na=ptime:1\r\n"
+    );
+    let (code, s) = e.request("POST", "sources", Some(&json!({ "sdp": sdp })));
+    assert_eq!(code, 201, "{s}");
+    let key = s["key"].as_str().unwrap();
+    let (code, r) = e.request(
+        "POST",
+        "routes/batch",
+        Some(&json!({ "ops": [{ "op": "set", "input": 1, "source": key, "channel": 1 }] })),
+    );
+    assert_eq!(code, 200, "{r}");
+    let groups = e.wait_for(Duration::from_secs(5), |e| {
+        let g = igmp(e)["refresh"]["groups"].clone();
+        (g.as_array().unwrap().len() == 2).then_some(g)
+    });
+    assert_eq!(
+        groups,
+        Some(json!(["239.69.251.9", "239.255.255.255"])),
+        "{}",
+        e.log()
+    );
+
+    // Settings: saved, validated, applied live (same process).
+    let uptime = e.get("status")["uptime_s"].as_u64().unwrap();
+    let (code, mut c) = e.request("GET", "config", None);
+    assert_eq!(code, 200);
+    assert_eq!(
+        c["network"],
+        json!({ "qos": "aes67", "igmp_querier": "auto", "igmp_refresh": true })
+    );
+    c["network"]["igmp_querier"] = json!("off");
+    c["network"]["igmp_refresh"] = json!(false);
+    let (code, r) = e.request("PUT", "config", Some(&c));
+    assert_eq!(code, 200, "{r}");
+    let g = e
+        .wait_for(Duration::from_secs(5), |e| {
+            let g = igmp(e);
+            (g["querier"]["mode"] == "off").then_some(g)
+        })
+        .expect("setting not applied");
+    assert_eq!(g["querier"]["off_reason"], "setting", "{g}");
+    assert_eq!(g["refresh"]["state"], "off", "{g}");
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(e.dir.join("config.json")).unwrap()).unwrap();
+    assert_eq!(saved["network"]["igmp_querier"], "off");
+    assert!(e.get("status")["uptime_s"].as_u64().unwrap() >= uptime);
+    let mut bad = c.clone();
+    bad["network"]["igmp_querier"] = json!("always");
+    let (code, r) = e.request("PUT", "config", Some(&bad));
+    assert_eq!(code, 400, "{r}");
+    assert!(
+        r.to_string()
+            .contains("network.igmp_querier must be auto, off or on"),
+        "{r}"
+    );
+    let mut bad = c.clone();
+    bad["network"]["foo"] = json!(1);
+    let (code, r) = e.request("PUT", "config", Some(&bad));
+    assert_eq!(code, 400, "{r}");
+    assert!(r.to_string().contains("network.foo"), "{r}");
+    assert!(e.terminate().success());
+}
+
+/// SPEC 5, 6, 7.9, 13.6: the priority markings (`network.qos`) apply live
+/// to every audio and clock socket of a running engine, including the
+/// interface pair, sockets created later (a new send, a new destination)
+/// and without a restart. Read back with getsockopt(IP_TOS) by the engine
+/// (`socket_tos`): the sockets' setting, not a capture of the wire. PTP
+/// runs on test ports, never 319/320.
+#[test]
+fn qos_markings_apply_live() {
+    let ports = format!("{},{}", common::free_udp_port(), common::free_udp_port());
+    let mut cfg = base_config("auto");
+    cfg["ptp"]["unicast_replies"] = json!(true);
+    cfg["sends"] = json!([common::send_json(
+        "send-1",
+        "Main",
+        &[1, 2],
+        &[("239.69.252.1", common::free_udp_port())]
+    )]);
+    let mut e = EngineProc::start("qos", cfg, &["--test-ptp-ports", &ports]);
+    let tos = |e: &EngineProc| e.get("network")["qos"]["socket_tos"].clone();
+    let audio = |t: &Value| -> Vec<(String, u64)> {
+        t["audio"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|a| {
+                (
+                    a["stream"].as_str().unwrap().to_owned(),
+                    a["tos"].as_u64().unwrap(),
+                )
+            })
+            .collect()
+    };
+    let wait_ptp = |e: &EngineProc, event: u64, general: u64| -> Value {
+        e.wait_for(Duration::from_secs(5), |e| {
+            let t = tos(e);
+            (t["ptp_event"] == event
+                && t["ptp_general"] == general
+                && t["ptp_event_unicast"] == event
+                && t["ptp_general_unicast"] == general)
+                .then_some(t)
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "PTP markings not {event}/{general}: {}\n{}",
+                tos(e),
+                e.log()
+            )
+        })
+    };
+
+    // Default aes67: audio AF41 (0x88), clock EF (0xB8), as 0.0.2-alpha.2 and earlier.
+    let t = wait_ptp(&e, 0xB8, 0xB8);
+    assert_eq!(audio(&t), [("send-1.1".to_owned(), 0x88)]);
+    let n = e.get("network");
+    assert_eq!(
+        n["settings"],
+        json!({ "qos": "aes67", "igmp_querier": "auto", "igmp_refresh": true })
+    );
+    assert_eq!(n["qos"]["profile"], "aes67");
+    assert_eq!(
+        (
+            &n["qos"]["audio_dscp"],
+            &n["qos"]["ptp_event_dscp"],
+            &n["qos"]["ptp_general_dscp"]
+        ),
+        (&json!(34), &json!(46), &json!(46))
+    );
+    assert!(n["igmp"]["querier"].is_object(), "{n}");
+    let uptime = e.get("status")["uptime_s"].as_u64().unwrap();
+
+    // dante_cs7: audio EF, clock events CS7, general EF; live.
+    let (code, r) = e.request("PUT", "network", Some(&json!({ "qos": "dante_cs7" })));
+    assert_eq!(code, 200, "{r}");
+    assert_eq!(r["settings"]["qos"], "dante_cs7");
+    assert_eq!(r["qos"]["ptp_event_dscp"], 56);
+    assert_eq!(
+        audio(&r["qos"]["socket_tos"]),
+        [("send-1.1".to_owned(), 0xB8)],
+        "the running stream's socket changes before the reply"
+    );
+    wait_ptp(&e, 0xE0, 0xB8);
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(e.dir.join("config.json")).unwrap()).unwrap();
+    assert_eq!(saved["network"]["qos"], "dante_cs7");
+    assert!(
+        e.log().contains("priority markings now dante_cs7"),
+        "{}",
+        e.log()
+    );
+
+    // Sockets created later: a new send, and a new destination (a new
+    // connected socket) for the first one.
+    let mut c = e.get("config");
+    c["sends"][0]["streams"][0]["dest"] = json!("239.69.252.2");
+    c["sends"].as_array_mut().unwrap().push(common::send_json(
+        "send-2",
+        "Second",
+        &[3, 4],
+        &[("239.69.252.3", common::free_udp_port())],
+    ));
+    let (code, r) = e.request("PUT", "config", Some(&c));
+    assert_eq!(code, 200, "{r}");
+    assert_eq!(
+        audio(&tos(&e)),
+        [("send-1.1".to_owned(), 0xB8), ("send-2.1".to_owned(), 0xB8)]
+    );
+
+    // dante: clock events back to EF; then aes67 again.
+    let (code, _) = e.request("PUT", "network", Some(&json!({ "qos": "dante" })));
+    assert_eq!(code, 200);
+    wait_ptp(&e, 0xB8, 0xB8);
+    assert_eq!(audio(&tos(&e))[1].1, 0xB8);
+    let (code, _) = e.request("PUT", "network", Some(&json!({ "qos": "aes67" })));
+    assert_eq!(code, 200);
+    assert_eq!(
+        audio(&tos(&e)),
+        [("send-1.1".to_owned(), 0x88), ("send-2.1".to_owned(), 0x88)]
+    );
+    wait_ptp(&e, 0xB8, 0xB8);
+
+    // No restart: the same process kept running.
+    assert!(e.get("status")["uptime_s"].as_u64().unwrap() >= uptime);
+    assert!(e.wait_exit(Duration::from_millis(10)).is_none());
+
+    // Refused: bad value, unknown key, nothing given. Allowed while
+    // routing is locked (not a routing change).
+    for (body, want) in [
+        (
+            json!({ "qos": "ef" }),
+            "qos must be aes67, dante or dante_cs7 (got \"ef\")",
+        ),
+        (
+            json!({ "igmp_querier": "always" }),
+            "igmp_querier must be auto, off or on",
+        ),
+        (json!({ "qos": "dante", "foo": 1 }), "unknown field"),
+        (json!({}), "Give qos, igmp_querier or igmp_refresh."),
+    ] {
+        let (code, r) = e.request("PUT", "network", Some(&body));
+        assert_eq!(code, 400, "{body} {r}");
+        assert!(r["error"].as_str().unwrap().contains(want), "{body} {r}");
+    }
+    assert_eq!(e.get("network")["settings"]["qos"], "aes67");
+    let mut c = e.get("config");
+    c["network"]["qos"] = json!("cs7");
+    let (code, r) = e.request("PUT", "config", Some(&c));
+    assert_eq!(code, 400, "{r}");
+    assert!(r.to_string().contains("network.qos must be"), "{r}");
+    let (code, _) = e.request("PUT", "lock", Some(&json!({ "locked": true })));
+    assert_eq!(code, 200);
+    let (code, r) = e.request(
+        "PUT",
+        "network",
+        Some(&json!({ "qos": "dante", "igmp_querier": "off", "igmp_refresh": false })),
+    );
+    assert_eq!(code, 200, "{r}");
+    assert_eq!(
+        r["settings"],
+        json!({ "qos": "dante", "igmp_querier": "off", "igmp_refresh": false })
+    );
+    let (code, _) = e.request("DELETE", "network", None);
+    assert_eq!(code, 405);
+    assert!(e.terminate().success());
+}
+
+/// SPEC 7.8, 7.9, 13.6: the network check of a loopback test engine
+/// (`GET /api/v1/network`, `status.network_check`): the interface facts,
+/// the firewall read without root, findings worst first in plain words,
+/// and a receive stream that stops while its source is still routed.
+#[test]
+fn network_check_api() {
+    let mut cfg = base_config("auto");
+    cfg["sends"] = json!([common::send_json(
+        "send-1",
+        "Main",
+        &[1, 2],
+        &[("239.69.252.1", common::free_udp_port())]
+    )]);
+    let mut e = EngineProc::start("netcheck", cfg, &["--no-ptp"]);
+    let n = e
+        .wait_for(Duration::from_secs(8), |e| {
+            let n = e.get("network");
+            (!n["checked_s_ago"].is_null() && !n["firewall"].is_null()).then_some(n)
+        })
+        .expect("network check never ran");
+    has_keys(
+        &n,
+        &[
+            "settings",
+            "qos",
+            "igmp",
+            "checked_s_ago",
+            "interface",
+            "traffic",
+            "firewall",
+            "ptp",
+            "receive",
+            "findings",
+        ],
+    );
+    let i = &n["interface"];
+    assert_eq!(i["name"], LOOPBACK, "{i}");
+    assert_eq!(i["ip"], "127.0.0.1");
+    assert_eq!(i["kind"], "loopback");
+    assert_eq!(i["kind_text"], "Loopback (this Mac only)");
+    assert!(i["speed_mbps"].is_null(), "{i}");
+    assert!(i["mtu"].as_u64().unwrap() >= 1500, "{i}");
+    assert!(i["usb"].is_null());
+    let fw = &n["firewall"];
+    assert!(
+        ["off", "on", "block_all", "unknown"].contains(&fw["state"].as_str().unwrap()),
+        "{fw}"
+    );
+    if cfg!(target_os = "macos") {
+        assert_ne!(fw["state"], "unknown", "{fw}");
+    }
+    assert_eq!(n["ptp"]["enabled"], false);
+    assert_eq!(n["receive"]["stops"], json!([]));
+    let findings = n["findings"].as_array().unwrap();
+    let rank = |s: &Value| match s.as_str().unwrap() {
+        "ok" => 0,
+        "info" => 1,
+        "warn" => 2,
+        "bad" => 3,
+        other => panic!("severity {other}"),
+    };
+    for w in findings.windows(2) {
+        assert!(rank(&w[0]["severity"]) >= rank(&w[1]["severity"]), "{n}");
+    }
+    for f in findings {
+        has_keys(f, &["id", "severity", "title", "fix", "surface"]);
+        assert!(!f.to_string().contains('\u{2014}'), "{f}");
+    }
+    let ids: Vec<&str> = findings.iter().map(|f| f["id"].as_str().unwrap()).collect();
+    assert!(ids.contains(&"loopback"), "{ids:?}");
+    assert!(ids.contains(&"qos_profile"), "{ids:?}");
+    assert!(!ids.contains(&"querier_missing"), "{ids:?}");
+    let nc = e.get("status")["network_check"].clone();
+    assert_eq!(nc["state"], "checked", "{nc}");
+    assert_eq!(nc["warnings"], json!([]), "{nc}");
+    assert_eq!(nc["qos"], "aes67");
+    assert_eq!(nc["querier"], "off");
+    assert_eq!(nc["refresh"], "loopback");
+    assert_eq!(e.get("status")["clock"]["ptp"]["outliers_ignored"], 0);
+
+    // A source added by SDP, unicast to this engine, routed; 2 s of
+    // packets, then nothing.
+    let port = common::free_udp_port();
+    let sdp = format!(
+        "v=0\r\no=- 4243 1 IN IP4 127.0.0.1\r\ns=Desk\r\nc=IN IP4 127.0.0.1\r\nt=0 0\r\n\
+         m=audio {port} RTP/AVP 98\r\na=rtpmap:98 L24/48000/2\r\na=ptime:1\r\n"
+    );
+    let (code, s) = e.request("POST", "sources", Some(&json!({ "sdp": sdp })));
+    assert_eq!(code, 201, "{s}");
+    let key = s["key"].as_str().unwrap();
+    let (code, r) = e.request(
+        "POST",
+        "routes/batch",
+        Some(&json!({ "ops": [{ "op": "set", "input": 1, "source": key, "channel": 1 }] })),
+    );
+    assert_eq!(code, 200, "{r}");
+    let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let mut seq = 0u16;
+    let mut send_for = |d: Duration| {
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < d {
+            let h = ea_core::rtp::RtpHeader {
+                marker: false,
+                payload_type: 98,
+                sequence: seq,
+                timestamp: u32::from(seq).wrapping_mul(48),
+                ssrc: 99,
+            };
+            let mut out = vec![0u8; 12 + 2 * 48 * 3];
+            let len = ea_core::rtp::write_packet(&h, &[0u8; 2 * 48 * 3], &mut out).unwrap();
+            sock.send_to(&out[..len], ("127.0.0.1", port)).unwrap();
+            seq = seq.wrapping_add(1);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    };
+    send_for(Duration::from_secs(2));
+    let stop = e
+        .wait_for(Duration::from_secs(6), |e| {
+            let n = e.get("network");
+            n["receive"]["stops"]
+                .as_array()
+                .and_then(|a| a.first().cloned())
+        })
+        .unwrap_or_else(|| panic!("no stop: {}", e.get("network")));
+    assert_eq!(stop["name"], "Desk", "{stop}");
+    assert!(stop["group"].is_null(), "{stop}");
+    assert_eq!(stop["recovered"], false);
+    assert_eq!(stop["snooping_timed"], false);
+    assert!(
+        stop["after_start_s"].as_u64().is_some_and(|s| s <= 3),
+        "{stop}"
+    );
+    let n = e.get("network");
+    let f = n["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|f| f["id"] == "rx_stopped")
+        .cloned()
+        .unwrap_or_else(|| panic!("no rx_stopped: {n}"));
+    assert_eq!(f["severity"], "warn");
+    assert_eq!(f["surface"], true);
+    assert!(
+        f["title"]
+            .as_str()
+            .unwrap()
+            .starts_with("Audio from \"Desk\" stopped"),
+        "{f}"
+    );
+    // Added by SDP, so never announced: the text says so.
+    assert!(
+        f["title"]
+            .as_str()
+            .unwrap()
+            .ends_with("while it was still routed (its source was added by SDP)."),
+        "{f}"
+    );
+    assert_eq!(n["receive"]["stops"][0]["added_by_sdp"], true, "{n}");
+    let nc = e.get("status")["network_check"].clone();
+    assert_eq!(nc["worst"], "warn", "{nc}");
+    assert!(nc["warnings"][0].as_str().unwrap().contains("Desk"), "{nc}");
+    // It comes back: the stop is closed.
+    send_for(Duration::from_millis(1500));
+    let back = e.wait_for(Duration::from_secs(4), |e| {
+        let s = e.get("network")["receive"]["stops"][0].clone();
+        (s["recovered"] == true).then_some(s)
+    });
+    assert!(back.is_some(), "{}", e.get("network"));
+    assert!(e.terminate().success());
 }

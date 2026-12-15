@@ -31,6 +31,37 @@ INSTALL
 Installing over an older EtherAudio keeps its settings.
 
 
+UPGRADING FROM AN EARLIER VERSION
+
+If this Mac already had EtherAudio (any earlier version, including the
+test builds called 0.0.2-alpha.3 and 0.0.2-alpha.4), this version gives
+the EtherAudio audio device a new internal name. Your sends, routes,
+presets and channel counts are kept, but each app that used EtherAudio
+forgets it once: after installing, choose EtherAudio again in System
+Settings > Sound (output and input), in Audio MIDI Setup if you set up
+speakers there, and in every app that used it (for example your
+recording or streaming app). Where EtherAudio is still chosen, there is
+nothing to change (a late test copy called 0.0.2-alpha.4 may already
+have used the new name).
+
+If System Settings > General > Login Items then lists EtherAudio twice
+under Open at Login, select each EtherAudio entry and click the minus
+button, then turn on Open at Login in the EtherAudio menu.
+
+
+GOING BACK TO AN OLDER VERSION
+
+Older versions do not know the new internal names. Installing one over
+this version leaves two EtherAudio engines running, which get in each
+other's way. To go back to an older version:
+
+1. Double-click "Uninstall EtherAudio" on this disk image. When it asks
+   "Delete the settings and logs as well?", answer no, so your sends,
+   routes and presets stay.
+
+2. Then install the older version.
+
+
 #if not-notarized
 IF MACOS SAYS THE INSTALLER WAS "NOT OPENED"
 
@@ -61,6 +92,17 @@ Open System Settings > General > Login Items and turn on "etheraudiod"
 under Allow in the Background.
 
 
+THE ETHERAUDIO COMMAND
+
+The installer also adds the etheraudio command for Terminal. In a new
+Terminal window, type this and press Return to see the clock, network
+and audio status:
+
+   etheraudio status
+
+"etheraudio help" lists everything else it can do.
+
+
 UNINSTALL
 
 Double-click "Uninstall EtherAudio" on this disk image. Terminal opens,
@@ -86,5 +128,7 @@ and turn on Open at Login in its menu.
 
 LICENSE
 
-EtherAudio is free software under the Mozilla Public License 2.0, see
-LICENSE.txt. Made for The Barn Church.
+Copyright © 2026 Friday Night Light Ministries, Inc.
+EtherAudio is free and open source software under the Mozilla Public
+License 2.0, see LICENSE.txt. It is given freely for churches and
+ministries to use, share and improve.

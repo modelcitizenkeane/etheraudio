@@ -82,9 +82,14 @@
 #define EA_PLAY_VALID_FRAMES (EA_RING_FRAMES - EA_MAX_IO_FRAMES)
 /** play_valid_from value meaning "no play frame is valid" (SPEC 3.1). */
 #define EA_PLAY_WINDOW_CLOSED UINT64_MAX
-/** Time this Mac needs to put a frame on the wire (one packet plus one TX
- *  wake). A margin inside the receiver's latency, not reported (SPEC 3.4). */
-#define EA_TX_PATH_FRAMES 96u
+/** Send lead: the engine sends packet [S, S+48) at media time
+ *  S + EA_TX_PATH_FRAMES (0.25 ms). A margin inside the receiver's latency,
+ *  not reported (SPEC 3.1, 3.4). */
+#define EA_TX_PATH_FRAMES 12u
+/** Frames per AES67 packet the engine sends (1 ms at 48 kHz). By media
+ *  time M the engine may have sent frames up to
+ *  M + EA_TX_PACKET_FRAMES - EA_TX_PATH_FRAMES (SPEC 3.1). */
+#define EA_TX_PACKET_FRAMES 48u
 /** Device safety offset reported to Core Audio (SPEC 3.4). */
 #define EA_IO_SAFETY_FRAMES 48u
 /** Default receive buffer: 5 ms. */

@@ -5,7 +5,7 @@
 #
 # Checks the disk image that make-dmg.sh makes (macOS only; on other
 # systems it prints a skip line and passes):
-#   - a test image made from a stand-in pkg and the brand kit icon, in a
+#   - a test image made from a stand-in pkg and the icon package icon, in a
 #     temporary folder: hdiutil verify, ULFO format, volume name
 #     "EtherAudio <version>", exactly the four visible items, the hidden
 #     uninstaller copy and volume icon (custom icon flag set), the Read Me
@@ -207,7 +207,7 @@ ICON_ARGS=()
 want_icon=0
 if command -v iconutil >/dev/null 2>&1; then
     mkdir -p "$TMP/AppIcon.iconset"
-    cp "$REPO_ROOT/EtherAudio-Brand-Kit/AppIcon.appiconset/"icon_*.png "$TMP/AppIcon.iconset/"
+    cp "$REPO_ROOT/EtherAudio-Icon-Package/AppIcon.appiconset/"icon_*.png "$TMP/AppIcon.iconset/"
     if iconutil -c icns -o "$TMP/AppIcon.icns" "$TMP/AppIcon.iconset" 2>/dev/null; then
         ICON_ARGS=(--icon "$TMP/AppIcon.icns")
         want_icon=1

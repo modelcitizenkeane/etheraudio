@@ -2,14 +2,15 @@
 # This Source Code Form is subject to the terms of the Mozilla Public
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
-"""Copies the brand kit files the web UI serves (SPEC 12.9).
+"""Copies the icon package files the web UI serves (SPEC 12.9).
 
-Run by hand from anywhere when EtherAudio-Brand-Kit/ changes, then commit
+Run by hand from anywhere when EtherAudio-Icon-Package/ changes, then commit
 the output together with this script. The engine build does not run it.
 
 - symbol-32.png, symbol-64.png, symbol-128.png: byte-for-byte copies of
   AppIcon.appiconset/icon_32x32.png, icon_32x32@2x.png, icon_128x128.png.
   The PNG header is checked: size and an alpha channel (colour type 6).
+  These are full-bleed squares; brand.css rounds them where they are shown.
 - wordmark.svg: the kit's wordmark.svg unchanged, after checking that it has
   no script element and no event attributes.
 """
@@ -21,7 +22,7 @@ import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
-KIT = HERE.parents[3] / "EtherAudio-Brand-Kit"
+KIT = HERE.parents[3] / "EtherAudio-Icon-Package"
 
 PNGS = [
     ("icon_32x32.png", "symbol-32.png", 32),
@@ -39,7 +40,7 @@ def png_info(data):
 
 def main():
     if not KIT.is_dir():
-        sys.exit(f"brand kit not found: {KIT}")
+        sys.exit(f"icon package not found: {KIT}")
     for src_name, dst_name, size in PNGS:
         src = KIT / "AppIcon.appiconset" / src_name
         data = src.read_bytes()

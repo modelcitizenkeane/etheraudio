@@ -10,7 +10,8 @@
 #     background, each naming a file that build.sh stages;
 #   - welcome.html and conclusion.html exist, parse, and say what gets
 #     installed, that Core Audio restarts and audio stops for a moment,
-#     where the menu bar icon is and how to uninstall;
+#     where the menu bar icon is, the etheraudio command and how to
+#     uninstall;
 #   - the Read Me template and the uninstall .command say what they must,
 #     and the Read Me's not-notarized section is marked so make-dmg.sh
 #     --notarized can leave it out;
@@ -60,7 +61,7 @@ trap 'rm -rf "$TMP"' EXIT
 
 sed -e "s|@VERSION@|1.2.3-test.1|g" \
     -e "s|@PKG_VERSION@|1.2.3|g" \
-    -e "s|@PKG_ID@|church.thebarn.etheraudio.pkg|g" \
+    -e "s|@PKG_ID@|org.fnlm.etheraudio.pkg|g" \
     -e "s|@COMPONENT_PKG@|EtherAudio-component.pkg|g" \
     "$PACKAGING_DIR/distribution.xml" > "$TMP/distribution.xml"
 
@@ -85,16 +86,20 @@ for needle in \
     'for page in welcome.html conclusion.html; do' \
     '"$PACKAGING_DIR/resources/$page" > "$RESOURCES_STAGE/$page"' \
     '-out "$RESOURCES_STAGE/background.tiff"' \
-    'AppIcon.appiconset/icon_128x128.png' \
-    'AppIcon.appiconset/icon_128x128@2x.png' \
+    'APP_ICNS="$ROOT_DIR/$REL_APP/Contents/Resources/AppIcon.icns"' \
+    'iconutil -c iconset -o "$BG_ICONSET" "$APP_ICNS"' \
+    '"$BG_ICONSET/icon_128x128.png"' \
+    '"$BG_ICONSET/icon_128x128@2x.png"' \
     'cp "$REPO_ROOT/LICENSE" "$RESOURCES_STAGE/LICENSE.txt"'; do
     expect_contains "build.sh stages resources" "$BUILD_SH" "$needle"
 done
-for f in icon_128x128.png icon_128x128@2x.png; do
+# The background comes out of the app's AppIcon.icns, which the app build
+# makes from the icon package (actool, or iconutil on the icon set).
+for f in EtherAudio.icon/icon.json AppIcon.appiconset/icon_128x128.png AppIcon.appiconset/icon_128x128@2x.png; do
     checks=$((checks + 1))
-    if [ ! -f "$PACKAGING_DIR/../../EtherAudio-Brand-Kit/AppIcon.appiconset/$f" ]; then
+    if [ ! -f "$PACKAGING_DIR/../../EtherAudio-Icon-Package/$f" ]; then
         failures=$((failures + 1))
-        echo "FAIL [brand kit]: $f missing"
+        echo "FAIL [icon package]: $f missing"
     fi
 done
 
@@ -119,19 +124,29 @@ expect_contains "welcome: app" "$RES/welcome.html" "menu bar app, in Application
 expect_contains "welcome: driver" "$RES/welcome.html" "audio device (a Core Audio driver)"
 expect_contains "welcome: engine" "$RES/welcome.html" "background service"
 expect_contains "welcome: uninstaller" "$RES/welcome.html" "an uninstaller"
+expect_contains "welcome: command" "$RES/welcome.html" "<code>etheraudio</code> command for Terminal"
 expect_contains "welcome: Core Audio restart" "$RES/welcome.html" "Core Audio restarts, so sound in every app on this Mac stops for a moment"
 expect_contains "conclusion: menu bar icon" "$RES/conclusion.html" "in the menu bar at the top right of the screen"
 expect_contains "conclusion: engine help" "$RES/conclusion.html" "Allow in the Background"
 expect_contains "conclusion: uninstall item" "$RES/conclusion.html" "Uninstall EtherAudio"
 expect_contains "conclusion: uninstall command" "$RES/conclusion.html" 'sudo "/Library/Application Support/EtherAudio/uninstall.sh"'
+expect_contains "conclusion: command" "$RES/conclusion.html" "<code>etheraudio status</code>"
 expect_contains "conclusion: login fallback" "$RES/conclusion.html" "If it does not, open EtherAudio from Applications and turn on <b>Open at Login</b>"
+expect_contains "conclusion: upgrade note" "$RES/conclusion.html" "choose EtherAudio again in Sound settings and in each app that used it"
+expect_contains "conclusion: upgrade note covers the alpha.3 and alpha.4 test builds" "$RES/conclusion.html" "including the test builds called 0.0.2-alpha.3 and 0.0.2-alpha.4"
+expect_contains "conclusion: upgrade note allows for an alpha.4 with the new name" "$RES/conclusion.html" "Where EtherAudio is still chosen, there is nothing to change"
 
 # --- Disk image texts -------------------------------------------------------------------
 
 for needle in "@VERSION@" "@PKG@" "sudo installer -target / -pkg" "drag @PKG@" \
     "Open Anyway" "Privacy & Security" "Core Audio restarts" "Uninstall EtherAudio" \
     "\"Uninstall EtherAudio\" again: it offers to delete what is left" "/Library/Application Support/EtherAudio/uninstall.sh" \
-    "turn on Open at Login" "LICENSE.txt"; do
+    "turn on Open at Login" "LICENSE.txt" "   etheraudio status" \
+    "UPGRADING FROM AN EARLIER VERSION" "test builds called 0.0.2-alpha.3 and 0.0.2-alpha.4" \
+    "Where EtherAudio is still chosen, there is" \
+    "choose EtherAudio again in" "lists EtherAudio twice" \
+    "GOING BACK TO AN OLDER VERSION" "two EtherAudio engines running" \
+    "\"Delete the settings and logs as well?\", answer no"; do
     expect_contains "Read Me template" "$README_TEMPLATE" "$needle"
 done
 # The Read Me does not depend on where macOS mounts the image ("... 1" when
@@ -169,11 +184,15 @@ for needle in \
     'BUNDLED_UNINSTALLER="$HERE/.bundled/uninstall.sh"' \
     'if ! ask "Remove EtherAudio now?"; then' \
     'if ! ask "Delete the leftover settings and logs?"; then' \
+    'if ask "Delete the settings and logs as well?"; then' \
     'sudo /bin/bash "$UNINSTALLER" "${args[@]}"' \
     'args+=(--no-notes)' \
+    "the etheraudio command for Terminal" \
     "Core Audio restarts"; do
     expect_contains "uninstall command" "$COMMAND" "$needle"
 done
+# (The Read Me's "GOING BACK" steps quote "Delete the settings and logs as
+# well?", checked above in both files.)
 # Both confirmations come before the first sudo.
 for question in 'ask "Remove EtherAudio now?"' 'ask "Delete the leftover settings and logs?"'; do
     ask_line="$(grep -n -F "$question" "$COMMAND" | head -n 1 | cut -d: -f1 || true)"

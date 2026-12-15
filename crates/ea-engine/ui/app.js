@@ -374,7 +374,12 @@ const pollMeters = poller(async () => {
 }, 200);
 EA.metersNow = () => pollMeters.now();
 
-const ALL_POLLS = [pollStatus, pollMatrix, pollSends, pollDevice, pollMeters];
+const pollNet = poller(async () => {
+  if (S.tab !== 'status' || S.online === false) return;
+  S.net = await api('GET', 'network');
+  renderNet();
+}, 5000);
+const ALL_POLLS = [pollStatus, pollMatrix, pollSends, pollDevice, pollMeters, pollNet];
 document.addEventListener('visibilitychange', () => {
   for (const p of ALL_POLLS) (document.hidden ? p.stop : p.start)();
 });
@@ -417,11 +422,17 @@ function setPill(p, tone, text, title) {
   setAttr(p, 'title', title || text);
 }
 
+function clockWarnings(c) {
+  return (c && Array.isArray(c.warnings)) ? c.warnings.filter((w) => typeof w === 'string') : [];
+}
+
 function clockWords(c) {
   if (!c) return { tone: 'idle', text: 'unknown' };
   if (c.ptp_enabled === false) return { tone: 'idle', text: 'PTP off, own clock' };
-  if (c.role === 'leader') return { tone: 'lead', text: 'this Mac leads' };
-  if (c.role === 'follower' && c.locked) return { tone: 'ok', text: 'locked to network leader' };
+  // A clock warning turns the pill amber (banner b-clock).
+  const warn = clockWarnings(c).length > 0;
+  if (c.role === 'leader') return { tone: warn ? 'warn' : 'lead', text: 'this Mac leads' };
+  if (c.role === 'follower' && c.locked) return { tone: warn ? 'warn' : 'ok', text: 'locked to network leader' };
   if (c.role === 'follower') return { tone: 'warn', text: 'locking to network leader' };
   return { tone: 'warn', text: 'no leader found, own clock' };
 }
@@ -431,8 +442,10 @@ function renderHeader(st) {
   setText($('h-dev'), name);
   document.title = 'EtherAudio on ' + name;
   setText($('h-ver'), st.version ? 'Version ' + st.version : '');
-  const ck = clockWords(st.clock);
-  setPill($('pill-clock'), ck.tone, 'Clock: ' + ck.text, 'Clock: ' + ck.text + (st.clock && st.clock.gm_identity ? '. Leader ' + st.clock.gm_identity : ''));
+  const ck = clockWords(st.clock), c = st.clock || {}, cw = clockWarnings(c).join(' ');
+  setPill($('pill-clock'), ck.tone, 'Clock: ' + ck.text, 'Clock: ' + ck.text + (c.gm_identity ? '. Leader ' + c.gm_identity : ''));
+  setText($('b-clock'), cw);
+  show($('b-clock'), !!cw);
   // Channel-count restart (SPEC 3.3), settled before the pill so both agree.
   // A restart started elsewhere (menu bar, CLI) is expected like our own.
   const cc = st.channels_configured;
@@ -460,7 +473,10 @@ function renderHeader(st) {
   else words = size + ', not in use';
   setPill($('pill-dev'), tone, 'Audio device: ' + words);
   const net = [st.interface, st.ip].filter(Boolean).join(' ') + (st.interface_wireless ? ' (Wi-Fi)' : '');
-  setPill($('pill-net'), st.interface_error ? 'warn' : 'ok', 'Network: ' + (net || 'none'));
+  const nc0 = st.network_check, nw = (nc0 && Array.isArray(nc0.warnings) ? nc0.warnings.filter((w) => typeof w === 'string') : []).join(' ');
+  setPill($('pill-net'), st.interface_error || nw ? 'warn' : 'ok', 'Network: ' + (net || 'none'), nw && 'Network: ' + net + '. ' + nw);
+  setText($('b-net'), nw);
+  show($('b-net'), !!nw);
 
   setText($('b-iface-msg'), st.interface_error || '');
   show($('b-iface'), !!st.interface_error);
@@ -520,7 +536,7 @@ function selectTab(name, focusTab) {
   if (name === 'send') pollSends.now();
   if (name === 'settings') { pollDevice.now(); loadSettings(); }
   if (name === 'presets') loadPresets();
-  if (name === 'status') renderStatusTab();
+  if (name === 'status') { renderStatusTab(); pollNet.now(); }
   pollMeters.now();
 }
 EA.selectTab = selectTab;
@@ -1111,9 +1127,15 @@ function renderSettings() {
     sel.value = cur;
   }
   if (cfg && cfg.ptp && document.activeElement !== $('set-ptp')) $('set-ptp').value = cfg.ptp.mode || 'auto';
+  const nw = (cfg && cfg.network) || {};
+  if (!$('set-np').contains(document.activeElement)) {
+    $('set-qos').value = nw.qos || 'aes67'; $('set-igq').value = nw.igmp_querier || 'auto'; $('set-igr').checked = nw.igmp_refresh !== false;
+  }
   const c = (st && st.clock) || {};
   const facts = [['Clock', clockWords(c).text], ['Leader', c.gm_identity || '-'], ['This Mac', c.identity || '-']];
   if (c.role === 'follower') facts.push(['Offset', c.offset_ns != null ? Math.round(c.offset_ns / 100) / 10 + ' µs' : '-']);
+  if (c.role === 'follower' && c.master_ip) facts.push(['Leader address', c.master_ip]);
+  for (const w of clockWarnings(c)) facts.push(['Warning', w]);
   $('set-clock').replaceChildren(...facts.flatMap(([k, v]) => [el('dt', { text: k }), el('dd', { text: v })]));
   renderNames();
   // Sources added by SDP.
@@ -1281,6 +1303,16 @@ $('set-net').addEventListener('submit', async (e) => {
     announce('Saved. EtherAudio restarts if the network interface changes.');
   } catch (err) { if (!err.handled) errText($('set-net'), err.message); }
 });
+$('set-np').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  try {
+    const r = await api('PUT', 'network', { qos: $('set-qos').value, igmp_querier: $('set-igq').value, igmp_refresh: $('set-igr').checked });
+    if (S.config && r && r.settings) S.config.network = r.settings;
+    errText($('set-np'), '');
+    announce('Saved. Applied at once, no restart.');
+    pollStatus.now();
+  } catch (err) { errText($('set-np'), err.message); }
+});
 $('set-node-new').addEventListener('click', async () => {
   const ok = await confirmDlg({ title: 'Make a new identity?', body: "Other Macs will see this Mac's sends as new sources and their routes to this Mac must be set up again. Do this only on a Mac that was copied from another one.", ok: 'Make a new identity', danger: true });
   if (!ok) return;
@@ -1350,7 +1382,7 @@ function renderStatusTab() {
   $('st-rx').tBodies[0].replaceChildren(...rx.map((r) => el('tr', null, [
     el('td', { text: r.name + (!r.stale ? '' : r.state === 'receiving' || r.state === 'out_of_time' ? ' (from a stored SDP)' : ' (stored, waiting)') }),
     el('td', { text: runs(r.inputs || []) || '-' }),
-    el('td', { class: r.error ? 'st-bad' : '', text: r.error ? 'Error: ' + r.error : stateWord(r.state) }),
+    el('td', { class: r.error ? 'st-bad' : r.warning ? 'st-warn' : '', text: r.error ? 'Error: ' + r.error : r.warning ? 'Warning: ' + r.warning : stateWord(r.state) }),
     ...['packets', 'written', 'lost', 'late', 'early', 'malformed', 'foreign'].map((k) => el('td', { class: 'num', text: fmtInt(r[k]) })),
   ])));
   const facts = [
@@ -1361,6 +1393,21 @@ function renderStatusTab() {
     ['Network', [st.interface, st.ip].filter(Boolean).join(' ')], ['Identity', st.node_id || '-'],
   ];
   $('st-facts').replaceChildren(...facts.flatMap(([k, v]) => [el('dt', { text: k }), el('dd', { text: v == null ? '-' : String(v) })]));
+}
+const SEV = { bad: ['Problem', 'st-bad'], warn: ['Warning', 'st-warn'], info: ['Note', ''], ok: ['OK', ''] };
+function renderNet() {
+  const n = S.net;
+  if (!n || !n.interface) return;
+  const i = n.interface, u = i.usb, g = n.igmp || {}, q = n.qos || {}, fw = n.firewall, sp = i.speed_mbps;
+  const dl = (box, rows) => box.replaceChildren(...rows.flatMap(([k, v, c]) => [el('dt', { class: c, text: k }), el('dd', { text: v == null ? '-' : String(v) })]));
+  dl($('st-net'), [
+    ['Adapter', [i.name, i.kind_text, u && [u.vendor, u.product, u.speed_text].filter(Boolean).join(' ')].filter(Boolean).join(', ')],
+    ['Link', i.link_active === false ? 'down' : [sp ? (sp >= 1000 ? sp / 1000 + ' Gbit/s' : sp + ' Mbit/s') : 'speed not reported', i.duplex && i.duplex + ' duplex', 'MTU ' + i.mtu].filter(Boolean).join(', ')],
+    ['Querier', g.querier && g.querier.text], ['Refresh', g.refresh && g.refresh.text],
+    ['Markings', q.label && q.label + ', audio DSCP ' + q.audio_dscp + ', clock DSCP ' + q.ptp_event_dscp + (q.ptp_general_dscp != null && q.ptp_general_dscp !== q.ptp_event_dscp ? ' (timing messages) and ' + q.ptp_general_dscp + ' (others)' : '')],
+    ['Firewall', fw && ({ off: 'off', on: 'on', block_all: 'blocks all incoming connections' }[fw.state] || 'unknown') + (fw.state === 'on' && fw.engine_allowed != null ? (fw.engine_allowed ? ', allows' : ', blocks') + ' EtherAudio' : '')],
+  ]);
+  dl($('st-find'), (n.findings || []).map((f) => { const w = SEV[f.severity] || SEV.info; return [w[0], f.title + (f.fix ? ' ' + f.fix : ''), w[1]]; }));
 }
 /** "Waiting for source": not announced and no audio arriving (a source
  *  added by SDP is never announced but can be receiving). */

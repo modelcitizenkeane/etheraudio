@@ -695,7 +695,163 @@ test("single instance: three copies hand over to the oldest") {
     checkEqual(SingleInstancePolicy.instanceToActivate(own: c, others: [c, b, a]), a)
     checkEqual(SingleInstancePolicy.instanceToActivate(own: b, others: [c, b, a]), a)
     checkEqual(SingleInstancePolicy.instanceToActivate(own: a, others: [c, b, a]), nil)
-    checkEqual(SingleInstancePolicy.reopenNotificationName, "church.thebarn.etheraudio.app.reopen")
+    checkEqual(SingleInstancePolicy.reopenNotificationName, "org.fnlm.etheraudio.app.reopen")
+}
+
+test("single instance: a login item launch does not open the routing window") {
+    check(SingleInstancePolicy.shouldShowRunningCopy(launchedAsLoginItem: false), "from Finder: show it")
+    check(!SingleInstancePolicy.shouldShowRunningCopy(launchedAsLoginItem: true), "at login: quiet")
+}
+
+// MARK: - Data of the bundle id before the rename (LegacyMigration.swift)
+
+let legacyFrameKey = "NSWindow Frame EtherAudioRoutingWindow"
+
+/// The keys and values of a [String: Any] as sorted "key=value" strings.
+func describe(_ d: [String: Any]) -> [String] {
+    d.map { "\($0.key)=\($0.value)" }.sorted()
+}
+
+test("legacy migration: constants") {
+    checkEqual(LegacyMigration.legacyBundleID, "church.thebarn.etheraudio.app")
+    checkEqual(LegacyMigration.doneKey, "LegacyDataMigrated")
+    check(!LegacyMigration.legacyBundleID.hasPrefix("org.fnlm."), "the legacy id is the old one")
+}
+
+test("legacy migration: nothing to move, or already done") {
+    checkEqual(describe(LegacyMigration.valuesToWrite(legacy: nil, current: [:])),
+               ["LegacyDataMigrated=true"], "no old domain: only the flag")
+    checkEqual(describe(LegacyMigration.valuesToWrite(legacy: [:], current: [:])),
+               ["LegacyDataMigrated=true"], "empty old domain: only the flag")
+    let old: [String: Any] = [legacyFrameKey: "1 2 3 4", LoginItemPolicy.defaultAppliedKey: true]
+    check(LegacyMigration.valuesToWrite(legacy: old, current: [LegacyMigration.doneKey: true]).isEmpty,
+          "flag set: nothing, ever again")
+}
+
+test("legacy migration: Open at Login was on (path recorded)") {
+    let old: [String: Any] = [
+        LoginItemPolicy.defaultAppliedKey: true,
+        LoginItemPolicy.registeredPathKey: "/Applications/EtherAudio.app",
+        legacyFrameKey: "841 75 1576 1329 0 0 2560 1410 ",
+    ]
+    let out = LegacyMigration.valuesToWrite(legacy: old, current: [:])
+    checkEqual(describe(out), ["LegacyDataMigrated=true",
+                               "NSWindow Frame EtherAudioRoutingWindow=841 75 1576 1329 0 0 2560 1410 "])
+    // The new id is not registered yet, so the launch policy registers it.
+    let applied = out[LoginItemPolicy.defaultAppliedKey] as? Bool ?? false
+    checkEqual(LoginItemPolicy.launchAction(defaultApplied: applied, status: .notRegistered,
+                                            bundlePath: "/Applications/EtherAudio.app",
+                                            registeredPath: out[LoginItemPolicy.registeredPathKey] as? String),
+               .register, "on before: registered for the new id")
+    // Registered by a build folder copy: it was on as well.
+    var fromBuild = old
+    fromBuild[LoginItemPolicy.registeredPathKey] = "/Users/me/etheraudio/dist/root.noindex/Applications/EtherAudio.app"
+    check(LegacyMigration.valuesToWrite(legacy: fromBuild, current: [:])[LoginItemPolicy.defaultAppliedKey] == nil,
+          "build folder path: still counts as on")
+}
+
+test("legacy migration: Open at Login was turned off in the menu") {
+    let old: [String: Any] = [LoginItemPolicy.defaultAppliedKey: true]
+    let out = LegacyMigration.valuesToWrite(legacy: old, current: [:])
+    checkEqual(describe(out), ["LegacyDataMigrated=true", "LoginItemDefaultApplied=true"])
+    checkEqual(LoginItemPolicy.launchAction(defaultApplied: true, status: .notRegistered,
+                                            bundlePath: "/Applications/EtherAudio.app", registeredPath: nil),
+               .none, "off before: stays off")
+    var emptyPath = old
+    emptyPath[LoginItemPolicy.registeredPathKey] = ""
+    checkEqual(LegacyMigration.valuesToWrite(legacy: emptyPath, current: [:])[LoginItemPolicy.defaultAppliedKey] as? Bool,
+               true, "an empty path counts as none")
+    // Never applied (the old app never ran from /Applications): first-launch default.
+    let never: [String: Any] = [LoginItemPolicy.defaultAppliedKey: false, legacyFrameKey: "x"]
+    checkEqual(describe(LegacyMigration.valuesToWrite(legacy: never, current: [:])),
+               ["LegacyDataMigrated=true", "NSWindow Frame EtherAudioRoutingWindow=x"])
+}
+
+test("legacy migration: the new domain wins") {
+    let old: [String: Any] = [
+        LoginItemPolicy.defaultAppliedKey: true,
+        legacyFrameKey: "old frame",
+        "SomethingElse": 7,
+        LegacyMigration.doneKey: false,
+    ]
+    let current: [String: Any] = [legacyFrameKey: "new frame", LoginItemPolicy.defaultAppliedKey: false]
+    let out = LegacyMigration.valuesToWrite(legacy: old, current: current)
+    checkEqual(describe(out), ["LegacyDataMigrated=true", "SomethingElse=7"])
+}
+
+test("legacy migration: writes once into a real defaults domain") {
+    // A domain given as an absolute path is stored in that file (plus
+    // ".plist") instead of ~/Library/Preferences, so the test leaves nothing
+    // in the preferences of the Mac it runs on (which may hold a real
+    // EtherAudio's). A domain name would leave an empty file there: cfprefsd
+    // writes it back after removePersistentDomain.
+    let fm = FileManager.default
+    let dir = fm.temporaryDirectory.appendingPathComponent("ea-defaults-\(UUID().uuidString)", isDirectory: true)
+    do {
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+    } catch {
+        check(false, "could not create \(dir.path)")
+        return
+    }
+    let domain = dir.appendingPathComponent("migration-test").path
+    guard let defaults = UserDefaults(suiteName: domain) else {
+        check(false, "could not open a defaults suite")
+        try? fm.removeItem(at: dir)
+        return
+    }
+    defer {
+        defaults.removePersistentDomain(forName: domain)
+        defaults.synchronize()
+        try? fm.removeItem(at: dir)
+    }
+    defaults.removePersistentDomain(forName: domain)
+    let old: [String: Any] = [
+        LoginItemPolicy.defaultAppliedKey: true,
+        LoginItemPolicy.registeredPathKey: "/Applications/EtherAudio.app",
+        legacyFrameKey: "10 20 300 400 0 0 1440 900 ",
+    ]
+    let written = LegacyMigration.migrateDefaults(defaults: defaults, domainName: domain, legacy: old)
+    checkEqual(written, ["LegacyDataMigrated", legacyFrameKey])
+    checkEqual(defaults.string(forKey: legacyFrameKey), "10 20 300 400 0 0 1440 900 ")
+    check(defaults.bool(forKey: LegacyMigration.doneKey), "flag written")
+    check(defaults.object(forKey: LoginItemPolicy.defaultAppliedKey) == nil, "login flag not copied")
+    // Idempotent: the window moved meanwhile; a second run changes nothing.
+    defaults.set("5 5 500 500 0 0 1440 900 ", forKey: legacyFrameKey)
+    checkEqual(LegacyMigration.migrateDefaults(defaults: defaults, domainName: domain, legacy: old), [])
+    checkEqual(defaults.string(forKey: legacyFrameKey), "5 5 500 500 0 0 1440 900 ")
+    // Running under the old id itself: nothing.
+    checkEqual(LegacyMigration.migrateDefaults(defaults: defaults, domainName: LegacyMigration.legacyBundleID,
+                                               legacy: old), [])
+}
+
+test("legacy migration: routing window data (WebKit folder)") {
+    let fm = FileManager.default
+    let base = fm.temporaryDirectory.appendingPathComponent("ea-webkit-\(UUID().uuidString)", isDirectory: true)
+    defer { try? fm.removeItem(at: base) }
+    let newID = "org.fnlm.etheraudio.app"
+    let old = base.appendingPathComponent(LegacyMigration.legacyBundleID, isDirectory: true)
+    let new = base.appendingPathComponent(newID, isDirectory: true)
+    let storage = "WebsiteData/Default/abc/abc/LocalStorage/localstorage.sqlite3"
+    // No old folder: nothing.
+    try fm.createDirectory(at: base, withIntermediateDirectories: true)
+    check(!LegacyMigration.migrateWebKitData(webKitDir: base, newBundleID: newID), "no old folder")
+    check(!fm.fileExists(atPath: new.path), "nothing created")
+    // Old folder: copied whole (the salt file must come along).
+    try fm.createDirectory(at: old.appendingPathComponent("WebsiteData/Default/abc/abc/LocalStorage"),
+                           withIntermediateDirectories: true)
+    try Data("salt".utf8).write(to: old.appendingPathComponent("WebsiteData/Default/salt"))
+    try Data("collapsed".utf8).write(to: old.appendingPathComponent(storage))
+    check(LegacyMigration.migrateWebKitData(webKitDir: base, newBundleID: newID), "copied")
+    checkEqual(try String(contentsOf: new.appendingPathComponent(storage), encoding: .utf8), "collapsed")
+    checkEqual(try String(contentsOf: new.appendingPathComponent("WebsiteData/Default/salt"), encoding: .utf8), "salt")
+    check(fm.fileExists(atPath: old.appendingPathComponent(storage).path), "old folder kept")
+    // New folder exists: never overwritten.
+    try Data("newer".utf8).write(to: new.appendingPathComponent(storage))
+    check(!LegacyMigration.migrateWebKitData(webKitDir: base, newBundleID: newID), "not again")
+    checkEqual(try String(contentsOf: new.appendingPathComponent(storage), encoding: .utf8), "newer")
+    // The old id itself, or no id: nothing.
+    check(!LegacyMigration.migrateWebKitData(webKitDir: base, newBundleID: LegacyMigration.legacyBundleID), "old id")
+    check(!LegacyMigration.migrateWebKitData(webKitDir: base, newBundleID: ""), "no id")
 }
 
 // MARK: - 0.0.2 status (SPEC 7.8)
@@ -704,7 +860,7 @@ test("single instance: three copies hand over to the oldest") {
 /// every line of the menu has something to show.
 let v2StatusJSON = """
 {
-  "version": "0.0.2-alpha.2", "hostname": "foh-mac", "device_name": "foh-mac", "node_id": "3f9c2a1b7d4e6f80",
+  "version": "0.0.2-alpha.5", "hostname": "foh-mac", "device_name": "foh-mac", "node_id": "3f9c2a1b7d4e6f80",
   "node_id_conflict": null,
   "interface": "en0", "ip": "192.168.1.20", "interface_error": null, "interface_wireless": false,
   "engine_state": 2, "sample_rate": 48000,
@@ -736,7 +892,7 @@ let v2StatusJSON = """
 
 test("decodes the 0.0.2 status") {
     let s = try decode(v2StatusJSON)
-    checkEqual(s.version, "0.0.2-alpha.2")
+    checkEqual(s.version, "0.0.2-alpha.5")
     checkEqual(s.deviceName, "foh-mac")
     checkEqual(s.nodeId, "3f9c2a1b7d4e6f80")
     checkEqual(s.nodeIdConflict, nil)
@@ -834,7 +990,7 @@ test("present the 0.0.2 status") {
     checkEqual(p.health, .ok)
     checkEqual(p.symbolName, StatusPresenter.okSymbol)
     checkEqual(p.lines, [
-        "Engine: running · v0.0.2-alpha.2 · up 12s",
+        "Engine: running · v0.0.2-alpha.5 · up 12s",
         "Clock: PTP locked · GM 00-1D-C1-FF-FE-12-34-56 · offset 120 ns",
         "Driver: running",
         "Network: en0 · 192.168.1.20",
@@ -855,7 +1011,7 @@ test("present restart pending, lock, identity conflict, Wi-Fi and not in sync") 
     let p = StatusPresenter.present(.online(s, at: Date()), deviceNotInSync: true)
     checkEqual(p.health, .ok, "these are shown as text, not as a warning icon")
     checkEqual(p.lines, [
-        "Engine: running · v0.0.2-alpha.2 · up 12s",
+        "Engine: running · v0.0.2-alpha.5 · up 12s",
         "Clock: PTP locked · GM 00-1D-C1-FF-FE-12-34-56 · offset 120 ns",
         "Driver: running",
         "Network: en0 · 192.168.1.20 (Wi-Fi)",
@@ -872,6 +1028,82 @@ test("present restart pending, lock, identity conflict, Wi-Fi and not in sync") 
     s.channelsPlay = 1
     s.channelsRec = 2
     checkEqual(StatusPresenter.deviceText(s), "Device: 1 output, 2 inputs")
+}
+
+test("clock warnings: decoded and shown as short lines; PTP off") {
+    // Up to 0.0.2-alpha.2 the clock had no warnings: none shown.
+    let plain = try decode(v2StatusJSON)
+    checkEqual(plain.clock.warnings, [])
+    checkEqual(plain.clock.ptpEnabled, true)
+    checkEqual(try decode(fullStatusJSON).clock.ptpEnabled, nil, "0.0.1 status: not sent")
+
+    let other = "Another clock leader is on the network. Set Clock role to Automatic."
+    let stopped = "The network clock leader stopped sending time messages. This Mac keeps the last measured rate until they come back."
+    let json = v2StatusJSON.replacingOccurrences(
+        of: "\"mean_path_delay_ns\": 4100, \"epoch\": 0 }",
+        with: "\"mean_path_delay_ns\": 4100, \"epoch\": 0, \"warnings\": [\"\(other)\", \"\(stopped)\", 7] }")
+    check(json != v2StatusJSON, "fixture replacement must apply")
+    let s = try decode(json)
+    checkEqual(s.clock.warnings, [], "a mistyped list falls back to empty")
+    var t = try decode(v2StatusJSON)
+    t.clock.warnings = [other, stopped, "  "]
+    let p = StatusPresenter.present(.online(t, at: Date()))
+    checkEqual(p.lines[1], "Clock: PTP locked · GM 00-1D-C1-FF-FE-12-34-56 · offset 120 ns")
+    checkEqual(p.lines[2], "Clock warning: Another clock leader is on the network. Set Clock role to Automatic.",
+               "short enough: the whole warning")
+    checkEqual(p.lines[3], "Clock warning: The network clock leader stopped sending time messages.",
+               "long: its first sentence")
+    checkEqual(p.lines[4], "Driver: running", "blank warnings are dropped")
+    checkEqual(p.health, .ok, "clock warnings are text, not a warning icon")
+
+    t.clock.ptpEnabled = false
+    t.clock.role = "freerun"
+    t.clock.locked = false
+    t.clock.warnings = ["PTP is off: UDP port 319 is in use by another program (Dante Virtual Soundcard?). EtherAudio tries again every 5 seconds, and clock settings apply when it starts."]
+    let off = StatusPresenter.present(.online(t, at: Date()))
+    checkEqual(Array(off.lines[1...2]), [
+        "Clock: PTP off (this Mac's own clock)",
+        "Clock warning: PTP is off: UDP port 319 is in use by another program (Dante Virtual Soundcard?).",
+    ])
+}
+
+test("network check warnings (SPEC 7.8 network_check, 0.0.2-alpha.5)") {
+    checkEqual(try decode(v2StatusJSON).networkCheck, nil, "older engine: no network_check")
+    checkEqual(StatusPresenter.networkWarningLines(nil), [])
+
+    let half = "The network link runs at half duplex. Set the switch port and this Mac to automatic speed and duplex, or replace the cable."
+    let snoop = #"Audio from \"Band 1-8\" stopped about 4 minutes after it started."#  // JSON-escaped quotes
+    let json = v2StatusJSON.replacingOccurrences(
+        of: "\"version\": \"0.0.2-alpha.5\",",
+        with: "\"version\": \"0.0.2-alpha.5\", \"network_check\": { \"state\": \"checked\", \"warnings\": [\"\(snoop)\", 7, \"\(half)\"], \"worst\": \"bad\", \"qos\": \"dante\", \"querier\": \"querier\", \"refresh\": \"active\", \"checked_s_ago\": 1 },")
+    check(json != v2StatusJSON, "fixture replacement must apply")
+    let s = try decode(json)
+    let n = s.networkCheck
+    checkEqual(n?.state, "checked")
+    checkEqual(n?.warnings.count, 2, "a non-string entry is skipped, the others kept")
+    checkEqual(n?.worst, "bad")
+    checkEqual(n?.qos, "dante")
+    checkEqual(n?.querier, "querier")
+    checkEqual(n?.refresh, "active")
+    let p = StatusPresenter.present(.online(s, at: Date()))
+    guard let i = p.lines.firstIndex(where: { $0.hasPrefix("Network: ") }) else {
+        check(false, "network line: \(p.lines)"); return
+    }
+    checkEqual(Array(p.lines[(i + 1)...(i + 2)]), [
+        "Network warning: Audio from \"Band 1-8\" stopped about 4 minutes after it started.",
+        "Network warning: The network link runs at half duplex.",
+    ], "after the network line; a long warning is cut to its first sentence")
+    checkEqual(p.health, .ok, "network warnings are text, not a warning icon")
+
+    var many = NetworkCheckStatus()
+    many.warnings = ["One.", "  ", "Two.", "Three.", "Four."]
+    checkEqual(StatusPresenter.networkWarningLines(many),
+               ["Network warning: One.", "Network warning: Two."], "at most 3 entries, blank ones dropped")
+    let starting = try decode(v2StatusJSON.replacingOccurrences(
+        of: "\"version\": \"0.0.2-alpha.5\",",
+        with: "\"version\": \"0.0.2-alpha.5\", \"network_check\": { \"state\": \"starting\", \"warnings\": [], \"worst\": null },"))
+    checkEqual(starting.networkCheck?.state, "starting")
+    checkEqual(StatusPresenter.networkWarningLines(starting.networkCheck), [])
 }
 
 test("receive buffer line formats") {
@@ -1353,9 +1585,72 @@ test("captures: routing lock") {
     check(StatusPresenter.present(.online(s, at: Date())).lines.contains(StatusPresenter.lockedLine), "lock line")
 }
 
+test("captures: following a leader that never answers delay requests") {
+    // Captured by Tests/capture-clock-fixture.sh: a loopback engine
+    // following tools/ptp-leader-sim with --resp none (the Dante case).
+    let s = try capturedStatus("status-clock-warnings")
+    if let v = workspaceVersion() {
+        checkEqual(s.version, v, "captures are from the current workspace version (rerun capture-clock-fixture.sh)")
+    }
+    checkEqual(s.clock.role, "follower")
+    checkEqual(s.clock.locked, true)
+    checkEqual(s.clock.ptpEnabled, true)
+    checkEqual(s.clock.warnings.count, 1)
+    check(s.clock.warnings.first?.hasPrefix("Following the network clock leader, but no delay measurement yet.") == true,
+          "warning: \(s.clock.warnings)")
+    let p = StatusPresenter.present(.online(s, at: Date()))
+    check(p.lines[1].hasPrefix("Clock: PTP locked · GM "), "clock line: \(p.lines)")
+    checkEqual(p.lines[2], "Clock warning: Following the network clock leader, but no delay measurement yet.")
+    checkEqual(p.lines.filter { $0.hasPrefix("Clock warning:") }.count, 1)
+    checkEqual(p.health, .ok)
+
+    // The other captures come from an engine started with --no-ptp
+    // (capture-fixtures.sh): their one clock warning says so, with its
+    // reason, and the clock line reads PTP off.
+    for name in ["status-default", "status-routes", "status-locked", "status-custom-buffer",
+                 "status-restart-pending"] {
+        let other = try capturedStatus(name)
+        checkEqual(other.clock.ptpEnabled, false, name)
+        checkEqual(StatusPresenter.clockWarningLines(other.clock),
+                   ["Clock warning: PTP is off: it was turned off when EtherAudio started (--no-ptp)."], name)
+        let lines = StatusPresenter.present(.online(other, at: Date())).lines
+        check(lines.contains { $0.contains("PTP off (this Mac's own clock)") }, "\(name) clock line: \(lines)")
+    }
+}
+
+test("captures: a receive stream that stopped (network check warning)") {
+    // Captured by Tests/capture-network-fixture.sh: a loopback engine
+    // receiving a source added by SDP that stops after 2 s.
+    let s = try capturedStatus("status-network-warnings")
+    if let v = workspaceVersion() {
+        checkEqual(s.version, v, "captures are from the current workspace version (rerun capture-network-fixture.sh)")
+    }
+    let n = s.networkCheck
+    checkEqual(n?.state, "checked")
+    checkEqual(n?.worst, "warn")
+    checkEqual(n?.qos, "aes67")
+    checkEqual(n?.querier, "off", "loopback")
+    checkEqual(n?.refresh, "loopback")
+    checkEqual(n?.warnings.count, 1)
+    check(n?.warnings.first?.hasPrefix("Audio from \"Desk\" stopped") == true, "warning: \(String(describing: n))")
+    let lines = StatusPresenter.present(.online(s, at: Date())).lines
+    let w = lines.filter { $0.hasPrefix("Network warning: ") }
+    checkEqual(w.count, 1, "\(lines)")
+    check(w.first?.hasPrefix("Network warning: Audio from \"Desk\" stopped") == true, "\(w)")
+    checkEqual(w.first, n?.warnings.first.flatMap(StatusPresenter.shortWarning).map { "Network warning: " + $0 })
+
+    // The other captures: checked, nothing to warn about on loopback.
+    for name in ["status-default", "status-routes", "status-locked", "status-custom-buffer",
+                 "status-restart-pending", "status-clock-warnings"] {
+        let other = try capturedStatus(name)
+        checkEqual(other.networkCheck?.warnings ?? ["missing"], [], name)
+        checkEqual(StatusPresenter.networkWarningLines(other.networkCheck), [], name)
+    }
+}
+
 test("captures: no em dash in any engine text the app shows") {
     let names = try FileManager.default.contentsOfDirectory(atPath: fixturesDir.path).filter { $0.hasSuffix(".json") }
-    check(names.count >= 14, "fixtures present in \(fixturesDir.path)")
+    check(names.count >= 15, "fixtures present in \(fixturesDir.path)")
     for n in names {
         let text = try String(contentsOf: fixturesDir.appendingPathComponent(n), encoding: .utf8)
         check(!text.contains("\u{2014}"), "em dash in \(n)")
@@ -1390,6 +1685,21 @@ test("routing window keeps the collapse map (localStorage) across app restarts")
           "routing window uses the persistent default data store")
     check(code.contains(".reloadIgnoringLocalCacheData"),
           "loadHome still bypasses the local cache (fresh UI after an upgrade)")
+}
+
+test("legacy migration: runs at launch before user defaults are read") {
+    let code = try appSourceCode("AppDelegate.swift")
+    guard let migrate = code.range(of: "LegacyMigration.runAtLaunch("),
+          let login = code.range(of: "LoginItemController.applyLaunchPolicy()"),
+          let status = code.range(of: "buildStatusItem()\n") else {
+        check(false, "runAtLaunch, applyLaunchPolicy or buildStatusItem missing in AppDelegate.swift")
+        return
+    }
+    check(migrate.lowerBound < login.lowerBound, "migration before the login item policy")
+    check(migrate.lowerBound < status.lowerBound, "migration before the status item")
+    let guardCall = code.range(of: "SingleInstanceGuard.handOverToRunningCopy(")
+    check(guardCall != nil && guardCall!.lowerBound < migrate.lowerBound,
+          "a copy that hands over and quits does not migrate")
 }
 
 // MARK: - Summary

@@ -12,7 +12,9 @@ import AppKit
 @MainActor
 enum SingleInstanceGuard {
     /// Returns true when another copy runs and this launch should quit.
-    static func handOverToRunningCopy() -> Bool {
+    /// `launchedAsLoginItem`: macOS started this copy at login (then the
+    /// running copy is not asked to show its window).
+    static func handOverToRunningCopy(launchedAsLoginItem: Bool = false) -> Bool {
         // A bare executable run outside its bundle (development) has no
         // bundle id: nothing to compare against.
         guard let bundleID = Bundle.main.bundleIdentifier, !bundleID.isEmpty else { return false }
@@ -24,6 +26,10 @@ enum SingleInstanceGuard {
         }
         NSLog("EtherAudio: another copy is already running (pid %d, %@); switching to it and quitting this one (%@)",
               target.pid, target.bundlePath, own.bundlePath)
+        guard SingleInstancePolicy.shouldShowRunningCopy(launchedAsLoginItem: launchedAsLoginItem) else {
+            NSLog("EtherAudio: started as a login item while another copy runs; quitting quietly")
+            return true
+        }
         _ = app.activate()
         // The running copy is a menu bar app with no Dock icon, so
         // activating it alone shows nothing; it opens its routing window
@@ -32,6 +38,17 @@ enum SingleInstanceGuard {
             Notification.Name(SingleInstancePolicy.reopenNotificationName),
             object: nil, userInfo: nil, deliverImmediately: true)
         return true
+    }
+
+    /// True when the event that launched the app says macOS opened it as a
+    /// login item (keyAELaunchedAsLogInItem). Call during
+    /// applicationDidFinishLaunching, while that event is current.
+    static func launchedAsLoginItem() -> Bool {
+        guard let event = NSAppleEventManager.shared().currentAppleEvent,
+              event.eventClass == AEEventClass(kCoreEventClass),
+              event.eventID == AEEventID(kAEOpenApplication) else { return false }
+        return event.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue
+            == OSType(keyAELaunchedAsLogInItem)
     }
 
     private static func instance(_ app: NSRunningApplication) -> AppInstance {

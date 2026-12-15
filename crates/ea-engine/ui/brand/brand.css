@@ -2,8 +2,8 @@
  * License, v. 2.0. If a copy of the MPL was not distributed with this
  * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
 
-/* EtherAudio brand values (SPEC 12.9, EtherAudio-Brand-Kit/brand-guide.md).
- * Loaded after style.css. When the brand kit changes, only this file and
+/* EtherAudio brand values (SPEC 12.9, EtherAudio-Icon-Package/brand-guide.md).
+ * Loaded after style.css. When the icon package changes, only this file and
  * the copied assets in this folder change. Derived tones keep WCAG AA:
  * text 4.5:1, icons, borders and the focus ring 3:1 (test/contrast.js). */
 
@@ -55,3 +55,7 @@
     --m-hot: #FFAB50;
   }
 }
+
+/* The symbol PNGs are full-bleed squares (the icon package leaves the shape
+ * to macOS); round them like the app icon where they are shown. */
+.brand-symbol { border-radius: 22.5%; }

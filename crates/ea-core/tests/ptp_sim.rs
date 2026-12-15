@@ -39,6 +39,27 @@ struct FakeGm {
     seq_announce: u16,
     seq_sync: u16,
     out: VecDeque<Outgoing>,
+    /// Send two-step Sync + Follow_Up instead of one-step Sync.
+    two_step: bool,
+    /// Which Delay_Reqs get an answer.
+    answer: Answer,
+    /// Extra delay before a Delay_Resp is sent (host ns).
+    resp_delay_ns: u64,
+    /// logMessageInterval of Delay_Resp (0x7F = unspecified, like some
+    /// devices).
+    resp_log_interval: i8,
+    delay_reqs: u64,
+    /// Delay_Resps waiting for their send time (host ns).
+    delayed: Vec<(u64, Message)>,
+}
+
+/// Delay_Resp behaviour of a [`FakeGm`].
+#[derive(Clone, Copy, PartialEq)]
+enum Answer {
+    All,
+    None,
+    /// Only every n-th Delay_Req.
+    OneIn(u64),
 }
 
 impl FakeGm {
@@ -52,6 +73,12 @@ impl FakeGm {
             seq_announce: 0,
             seq_sync: 0,
             out: VecDeque::new(),
+            two_step: false,
+            answer: Answer::All,
+            resp_delay_ns: 0,
+            resp_log_interval: -3,
+            delay_reqs: 0,
+            delayed: Vec::new(),
         }
     }
 
@@ -100,6 +127,42 @@ impl FakeGm {
                 },
             );
         }
+        let due: Vec<Message> = {
+            let (due, keep): (Vec<_>, Vec<_>) =
+                self.delayed.drain(..).partition(|(t, _)| *t <= now);
+            self.delayed = keep;
+            due.into_iter().map(|(_, m)| m).collect()
+        };
+        for m in due {
+            self.push(UdpPort::General, m);
+        }
+        if now >= self.next_sync && self.two_step {
+            self.next_sync += 125 * MS;
+            let mut h = Header::new(MessageType::Sync, 0, self.id, self.seq_sync, -3);
+            h.flags = Flags::default().with(Flags::TWO_STEP);
+            let seq = self.seq_sync;
+            self.seq_sync = self.seq_sync.wrapping_add(1);
+            self.push(
+                UdpPort::Event,
+                Message {
+                    header: h,
+                    body: Body::Sync {
+                        origin_timestamp: PtpTime::ZERO,
+                    },
+                },
+            );
+            let mut fh = Header::new(MessageType::FollowUp, 0, self.id, seq, -3);
+            fh.correction = Correction::from_ns(700);
+            self.push(
+                UdpPort::General,
+                Message {
+                    header: fh,
+                    body: Body::FollowUp {
+                        precise_origin_timestamp: PtpTime::from_ns_saturating(self.time(now) - 700),
+                    },
+                },
+            );
+        }
         if now >= self.next_sync {
             self.next_sync += 125 * MS;
             let mut h = Header::new(MessageType::Sync, 0, self.id, self.seq_sync, -3);
@@ -124,20 +187,38 @@ impl FakeGm {
             return;
         };
         if let Body::DelayReq { .. } = m.body {
-            let mut h = Header::new(MessageType::DelayResp, 0, self.id, m.header.sequence_id, -3);
+            if m.header.source_port_identity == self.id {
+                return;
+            }
+            self.delay_reqs += 1;
+            match self.answer {
+                Answer::All => {}
+                Answer::None => return,
+                Answer::OneIn(n) if self.delay_reqs % n != 0 => return,
+                Answer::OneIn(_) => {}
+            }
+            let mut h = Header::new(
+                MessageType::DelayResp,
+                0,
+                self.id,
+                m.header.sequence_id,
+                self.resp_log_interval,
+            );
             // receive - correction = exact receive time.
             h.correction = Correction(m.header.correction.0 + Correction::from_ns(500).0);
             let t = PtpTime::from_ns_saturating(self.time(rx) + 500);
-            self.push(
-                UdpPort::General,
-                Message {
-                    header: h,
-                    body: Body::DelayResp {
-                        receive_timestamp: t,
-                        requesting_port_identity: m.header.source_port_identity,
-                    },
+            let resp = Message {
+                header: h,
+                body: Body::DelayResp {
+                    receive_timestamp: t,
+                    requesting_port_identity: m.header.source_port_identity,
                 },
-            );
+            };
+            if self.resp_delay_ns == 0 {
+                self.push(UdpPort::General, resp);
+            } else {
+                self.delayed.push((rx + self.resp_delay_ns, resp));
+            }
         }
     }
 }
@@ -662,4 +743,265 @@ fn ptp_runtime_priority_change_takes_over() {
     assert_eq!(sim.port(a).role(), PtpRole::Follower);
     assert!(sim.port(a).time_map().locked);
     assert!((sim.ptp_now(a) - sim.ptp_now(b)).abs() < 50_000);
+}
+
+// ------------------------------------------------------------------------
+// Following a Dante-like leader that does not (or only partly) answer
+// Delay_Req (diagnosis fix plan items 1 and 4, SPEC 6).
+
+/// A FakeGm (priority1 100) on a host running `gm_ppm` fast, and an
+/// auto-mode EtherAudio follower on a nominal host. Returns (sim, gm, follower).
+fn dante_like(
+    gm_ppm: f64,
+    jitter_ns: u64,
+    seed: u64,
+    setup: impl FnOnce(&mut FakeGm),
+) -> (Sim, usize, usize) {
+    let mut sim = Sim::new(250 * US, jitter_ns);
+    sim.rng = seed;
+    let gm_offset = REALTIME_BASE as i128 + 37 * S as i128 + 3 * MS as i128;
+    let mut gm = FakeGm::new(cid(100), 100, gm_offset, 0);
+    gm.two_step = true;
+    setup(&mut gm);
+    let g = sim.add(Node::Fake(gm), gm_ppm, 0);
+    let f = sim.add(
+        Node::Port(Box::new(PtpPort::new(
+            config(cid(1), PtpMode::Auto, REALTIME_BASE),
+            0,
+        ))),
+        0.0,
+        0,
+    );
+    (sim, g, f)
+}
+
+/// Average rate of the follower's PTP clock against the leader's over
+/// `dur`, minus 1.
+fn relative_rate(sim: &mut Sim, f: usize, g: usize, dur: u64) -> f64 {
+    let (f0, g0) = (sim.ptp_now(f), sim.ptp_now(g));
+    sim.run_for(dur, |_| {});
+    let (f1, g1) = (sim.ptp_now(f), sim.ptp_now(g));
+    (f1 - f0) as f64 / (g1 - g0) as f64 - 1.0
+}
+
+/// Fix 1: a leader at +10 ppm that never answers Delay_Req. Before the fix
+/// the follower never ran its servo: it stepped 1 ms about every 100 s and
+/// never locked. Now it locks within a few seconds, follows the rate within
+/// 1 ppm and never steps again over 10 minutes.
+#[test]
+fn ptp_follows_leader_without_delay_resp() {
+    let (mut sim, g, f) = dante_like(10.0, 20 * US, 7, |gm| gm.answer = Answer::None);
+    let mut locked_at = None;
+    sim.run_for(15 * S, |sim| {
+        if locked_at.is_none() && sim.port(f).time_map().locked {
+            locked_at = Some(sim.t);
+        }
+    });
+    let locked_at = locked_at.expect("never locked without Delay_Resp");
+    assert!(locked_at <= 10 * S, "locked after {} ms", locked_at / MS);
+    let epoch = sim.port(f).epoch();
+    let steps = sim.port(f).stats().steps;
+    assert!(steps <= 1, "{steps} steps while acquiring");
+    let mut unlocked = false;
+    sim.run_for(10 * 60 * S, |sim| {
+        unlocked |= !sim.port(f).time_map().locked
+    });
+    let p = sim.port(f);
+    assert!(!unlocked, "lost lock");
+    assert_eq!(p.epoch(), epoch, "stepped while following");
+    assert_eq!(p.stats().steps, steps);
+    assert_eq!(p.stats().delay_samples, 0);
+    assert!(p.delay_missing(), "missing delay measurement is reported");
+    assert_eq!(p.time_map().mean_path_delay_ns, 0);
+    // About one Delay_Req per second: the master's interval is never learned.
+    let n = p.stats().tx_delay_req;
+    assert!((600..=630).contains(&n), "{n} Delay_Req in 615 s");
+    // Phase is off by the one-way delay (250 us), not more.
+    let err = sim.ptp_now(f) - sim.ptp_now(g);
+    assert!((err + 250_000).abs() < 50_000, "phase error {err} ns");
+    let rate = relative_rate(&mut sim, f, g, 60 * S);
+    assert!(rate.abs() < 1e-6, "rate error {:.3} ppm", rate * 1e6);
+    // The reported rate is the long-window average: +10 ppm within 1 ppm.
+    let ppm = sim.port(f).freq_ppm();
+    assert!((ppm - 10.0).abs() < 1.0, "freq_ppm {ppm}");
+}
+
+/// Fix 1: Delay_Resp 200 ms late (after the next Delay_Req would have gone
+/// out at 8/s) still matches its Delay_Req and gives the path delay.
+#[test]
+fn ptp_delayed_delay_resp_learns_path_delay() {
+    let (mut sim, g, f) = dante_like(-25.0, 20 * US, 3, |gm| gm.resp_delay_ns = 200 * MS);
+    sim.run_for(40 * S, |_| {});
+    let p = sim.port(f);
+    let m = p.time_map();
+    assert!(m.locked);
+    assert!(p.stats().delay_samples > 20, "{:?}", p.stats());
+    assert_eq!(p.stats().unmatched_delay_resp, 0);
+    assert!(!p.delay_missing());
+    assert!(
+        (m.mean_path_delay_ns - 250_000).abs() < 30_000,
+        "delay {}",
+        m.mean_path_delay_ns
+    );
+    assert!((sim.ptp_now(f) - sim.ptp_now(g)).abs() < 50_000);
+}
+
+/// Fix 1: a leader that answers only one Delay_Req in eight. Lock comes
+/// from the Syncs; the path delay is learned from the answers it gives.
+#[test]
+fn ptp_one_in_eight_delay_resp_locks() {
+    let (mut sim, g, f) = dante_like(15.0, 20 * US, 11, |gm| gm.answer = Answer::OneIn(8));
+    let mut locked_at = None;
+    sim.run_for(60 * S, |sim| {
+        if locked_at.is_none() && sim.port(f).time_map().locked {
+            locked_at = Some(sim.t);
+        }
+    });
+    assert!(locked_at.expect("never locked") <= 10 * S);
+    let p = sim.port(f);
+    assert!(p.time_map().locked);
+    assert!(p.stats().delay_samples >= 3, "{:?}", p.stats());
+    assert!(p.stats().steps <= 1);
+    assert!(
+        (p.time_map().mean_path_delay_ns - 250_000).abs() < 30_000,
+        "delay {}",
+        p.time_map().mean_path_delay_ns
+    );
+    assert!((sim.ptp_now(f) - sim.ptp_now(g)).abs() < 50_000);
+}
+
+/// Answers later than the matching table keeps a Delay_Req (8 s) are
+/// counted as unmatched; the follower still follows the rate.
+#[test]
+fn ptp_very_late_delay_resp_counted_unmatched() {
+    let (mut sim, _g, f) = dante_like(5.0, 0, 1, |gm| gm.resp_delay_ns = 9 * S);
+    sim.run_for(30 * S, |_| {});
+    let p = sim.port(f);
+    assert!(p.stats().unmatched_delay_resp >= 15, "{:?}", p.stats());
+    assert_eq!(p.stats().delay_samples, 0);
+    assert!(p.delay_missing());
+    assert!(p.time_map().locked);
+}
+
+/// Before the master's logMinDelayReqInterval is known (it sends 0x7F),
+/// at most one Delay_Req per second goes out.
+#[test]
+fn ptp_delay_req_one_per_second_until_interval_learned() {
+    let (mut sim, _g, f) = dante_like(0.0, 0, 1, |gm| gm.resp_log_interval = 0x7F);
+    sim.run_for(5 * S, |_| {});
+    let before = sim.port(f).stats().tx_delay_req;
+    sim.run_for(20 * S, |_| {});
+    let p = sim.port(f);
+    let n = p.stats().tx_delay_req - before;
+    assert!((19..=21).contains(&n), "{n} Delay_Req in 20 s");
+    assert!(p.stats().delay_samples >= 19);
+    assert!(p.time_map().locked);
+}
+
+/// Fix 4: lock to a +40 ppm leader with ±50 us jitter, then lose it. The
+/// clock holds over at the long-window average rate: under 5 ppm
+/// (0.5 ms per 100 s) of drift, where the servo's last instantaneous output
+/// could be hundreds of ppm off.
+#[test]
+fn ptp_holdover_after_leader_loss() {
+    for seed in SEEDS {
+        let (mut sim, g, f) = dante_like(40.0, 50 * US, seed, |_| {});
+        sim.run_for(120 * S, |_| {});
+        assert!(sim.port(f).time_map().locked, "seed {seed:#x}");
+        let err0 = sim.ptp_now(f) - sim.ptp_now(g);
+        sim.hosts[g].online = false;
+        let mut sync_lost_seen = false;
+        let mut holdover_seen = false;
+        sim.run_for(100 * S, |sim| {
+            sync_lost_seen |= sim.port(f).sync_lost();
+            holdover_seen |= sim.port(f).in_holdover();
+        });
+        let drift = (sim.ptp_now(f) - sim.ptp_now(g)) - err0;
+        eprintln!("seed {seed:#x}: holdover drift {drift} ns over 100 s");
+        assert!(sync_lost_seen && holdover_seen, "seed {seed:#x}");
+        assert!(
+            drift.abs() < 500_000,
+            "seed {seed:#x}: drift {drift} ns over 100 s"
+        );
+    }
+}
+
+/// Review fix: holdover shortly after the first lock, before the locked
+/// average covers 10 s. The leader is cut 3 s after lock; the clock must
+/// hold the master's rate (fitted from the Sync samples) within 5 ppm, not
+/// the servo's last instantaneous output.
+#[test]
+fn ptp_holdover_right_after_lock() {
+    for seed in SEEDS {
+        let (mut sim, g, f) = dante_like(40.0, 50 * US, seed, |_| {});
+        let mut locked_at = None;
+        while locked_at.is_none() && sim.t < 60 * S {
+            sim.run_for(100 * MS, |_| {});
+            if sim.port(f).time_map().locked {
+                locked_at = Some(sim.t);
+            }
+        }
+        assert!(locked_at.is_some(), "seed {seed:#x}: never locked");
+        sim.run_for(3 * S, |_| {});
+        let err0 = sim.ptp_now(f) - sim.ptp_now(g);
+        sim.hosts[g].online = false;
+        let mut holdover_seen = false;
+        sim.run_for(100 * S, |sim| holdover_seen |= sim.port(f).in_holdover());
+        let drift = (sim.ptp_now(f) - sim.ptp_now(g)) - err0;
+        eprintln!(
+            "seed {seed:#x}: locked at {} ms, holdover drift {drift} ns over 100 s",
+            locked_at.unwrap() / MS
+        );
+        assert!(holdover_seen, "seed {seed:#x}");
+        assert!(
+            drift.abs() < 500_000,
+            "seed {seed:#x}: drift {drift} ns over 100 s"
+        );
+    }
+}
+
+/// Delays the next `n` Syncs from `from` to `to` by `extra_ns` each
+/// (a simulation without jitter).
+fn delay_syncs(sim: &mut Sim, from: usize, to: usize, n: usize, extra_ns: u64) {
+    let src = sim.hosts[from].ip;
+    let mut done: Vec<Vec<u8>> = Vec::new();
+    while done.len() < n {
+        sim.step();
+        // Sent in this step (the jitter must be 0).
+        let fresh = sim.t + sim.path_ns;
+        for p in sim.in_flight.iter_mut() {
+            if p.to == to
+                && p.src == src
+                && p.port == UdpPort::Event
+                && p.arrive_true == fresh
+                && !done.contains(&p.bytes)
+            {
+                p.arrive_true += extra_ns;
+                done.push(p.bytes.clone());
+            }
+        }
+    }
+}
+
+/// Outlier samples (SPEC 6, 7.9): a single late Sync is ignored and
+/// counted in `outliers_ignored`, which the network check shows per hour;
+/// three in a row step the clock and are not counted as ignored.
+#[test]
+fn ptp_outliers_are_counted() {
+    let (mut sim, g, f) = dante_like(0.0, 0, 1, |gm| gm.two_step = false);
+    sim.run_for(30 * S, |_| {});
+    assert!(sim.port(f).time_map().locked);
+    let steps = sim.port(f).stats().steps;
+    assert_eq!(sim.port(f).stats().outliers_ignored, 0);
+    delay_syncs(&mut sim, g, f, 1, 5 * MS);
+    sim.run_for(2 * S, |_| {});
+    let p = sim.port(f).stats();
+    assert_eq!((p.outliers_ignored, p.steps), (1, steps), "{p:?}");
+    delay_syncs(&mut sim, g, f, 3, 5 * MS);
+    sim.run_for(2 * S, |_| {});
+    // The clock steps (and steps back once the Syncs are on time again,
+    // also after three samples); none of those samples count as ignored.
+    let p = sim.port(f).stats();
+    assert_eq!(p.outliers_ignored, 1, "{p:?}");
+    assert!(p.steps > steps, "{p:?}");
 }

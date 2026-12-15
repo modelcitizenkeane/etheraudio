@@ -17,8 +17,10 @@
 //! where `T` is the sync interval in ns, so `kp` and `ki` are "per sync"
 //! gains (kp = 0.7 removes 70 % of the measured offset over the next sync
 //! interval). The closed loop has poles at |z| = √(1 − kp) ≈ 0.55: stable and
-//! well damped. Offsets above the step threshold (1 ms) are not slewed; the
-//! caller steps the clock and increments the epoch.
+//! well damped. Offsets above the step threshold (1 ms) are not slewed; after
+//! `step_confirm` such samples in a row the caller steps the clock and
+//! increments the epoch. A shorter run of them (one Sync held up by a busy
+//! Mac) is ignored: it neither moves the frequency nor steps the clock.
 
 /// Servo tuning and lock criteria.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -35,6 +37,9 @@ pub struct ServoConfig {
     pub lock_threshold_ns: i64,
     /// Consecutive good samples required to lock.
     pub lock_count: u32,
+    /// Consecutive samples above `step_threshold_ns` required before a step.
+    /// Shorter runs are outliers and are ignored.
+    pub step_confirm: u32,
 }
 
 impl Default for ServoConfig {
@@ -46,6 +51,7 @@ impl Default for ServoConfig {
             step_threshold_ns: 1_000_000,
             lock_threshold_ns: 50_000,
             lock_count: 8,
+            step_confirm: 3,
         }
     }
 }
@@ -67,6 +73,7 @@ pub struct PiServo {
     integral: f64,
     freq: f64,
     good: u32,
+    big: u32,
     locked: bool,
 }
 
@@ -77,6 +84,7 @@ impl PiServo {
             integral: 0.0,
             freq: 0.0,
             good: 0,
+            big: 0,
             locked: false,
         }
     }
@@ -90,9 +98,16 @@ impl PiServo {
     /// after the previous one (nominal sync interval).
     pub fn sample(&mut self, offset_ns: i64, interval_ns: u64) -> ServoOutput {
         if offset_ns.unsigned_abs() > self.cfg.step_threshold_ns.unsigned_abs() {
+            self.big = self.big.saturating_add(1);
+            if self.big < self.cfg.step_confirm.max(1) {
+                // Possibly a single late Sync: hold the frequency, no step.
+                return ServoOutput::Adjust { freq: self.freq };
+            }
+            self.big = 0;
             self.unlock();
             return ServoOutput::Step { offset_ns };
         }
+        self.big = 0;
         let t = interval_ns.clamp(1_000_000, 16_000_000_000) as f64;
         let o = offset_ns as f64;
         let max = self.cfg.max_freq;
@@ -114,6 +129,7 @@ impl PiServo {
     /// Clear lock state (master change, timeout, step). Frequency is kept.
     pub fn unlock(&mut self) {
         self.good = 0;
+        self.big = 0;
         self.locked = false;
     }
 
@@ -220,21 +236,41 @@ mod tests {
     }
 
     #[test]
-    fn step_above_threshold() {
+    fn step_above_threshold_after_three_in_a_row() {
         let mut s = PiServo::new(ServoConfig::default());
-        assert_eq!(
-            s.sample(1_000_001, T),
-            ServoOutput::Step {
-                offset_ns: 1_000_001
-            }
-        );
-        assert_eq!(
+        assert!(matches!(s.sample(1_000_001, T), ServoOutput::Adjust { .. }));
+        assert!(matches!(
             s.sample(-2_000_000, T),
+            ServoOutput::Adjust { .. }
+        ));
+        assert_eq!(
+            s.sample(1_500_000, T),
             ServoOutput::Step {
-                offset_ns: -2_000_000
+                offset_ns: 1_500_000
             }
         );
+        // The count starts again after a step.
+        assert!(matches!(s.sample(2_000_000, T), ServoOutput::Adjust { .. }));
         assert!(matches!(s.sample(1_000_000, T), ServoOutput::Adjust { .. }));
+    }
+
+    #[test]
+    fn single_outlier_is_ignored_while_locked() {
+        let mut s = PiServo::new(ServoConfig::default());
+        for _ in 0..20 {
+            s.sample(1_000, T);
+        }
+        assert!(s.locked());
+        let before = s.freq();
+        // One Sync held up 1.5 ms by a busy host: no step, no frequency jump.
+        assert_eq!(s.sample(1_500_000, T), ServoOutput::Adjust { freq: before });
+        assert!(s.locked());
+        // A normal sample, then two outliers in a row: still no step.
+        s.sample(1_000, T);
+        s.sample(1_500_000, T);
+        s.sample(1_500_000, T);
+        assert!(matches!(s.sample(1_000, T), ServoOutput::Adjust { .. }));
+        assert!(s.locked());
     }
 
     #[test]
@@ -301,7 +337,11 @@ mod tests {
         // Stays locked for offsets between 50 us and 1 ms.
         s.sample(500_000, T);
         assert!(s.locked());
-        // Lost by a step.
+        // One sample above 1 ms is an outlier: still locked.
+        s.sample(2_000_000, T);
+        assert!(s.locked());
+        // Lost by a step (three in a row).
+        s.sample(2_000_000, T);
         s.sample(2_000_000, T);
         assert!(!s.locked());
     }

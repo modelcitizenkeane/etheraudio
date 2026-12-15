@@ -6,7 +6,7 @@
   file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
   CFBundleShortVersionString is the workspace version (Cargo.toml); a
-  development build says so (0.0.2-alpha.2, SPEC 1.1). CFBundleVersion is
+  development build says so (0.0.2-alpha.5, SPEC 1.1). CFBundleVersion is
   its numeric part, as for the driver. macos/packaging/tests/test-versions.sh
   checks both against Cargo.toml.
 -->
@@ -21,7 +21,7 @@
 	<key>CFBundleIconFile</key>
 	<string>AppIcon</string>
 	<key>CFBundleIdentifier</key>
-	<string>church.thebarn.etheraudio.app</string>
+	<string>org.fnlm.etheraudio.app</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
@@ -29,7 +29,7 @@
 	<key>CFBundlePackageType</key>
 	<string>APPL</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.0.2-alpha.2</string>
+	<string>0.0.2-alpha.5</string>
 	<key>CFBundleVersion</key>
 	<string>0.0.2</string>
 	<key>CFBundleSupportedPlatforms</key>
@@ -50,7 +50,7 @@
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSHumanReadableCopyright</key>
-	<string>EtherAudio contributors, for The Barn Church. Licensed under the Mozilla Public License 2.0.</string>
+	<string>Copyright © 2026 Friday Night Light Ministries, Inc. Licensed under the Mozilla Public License 2.0.</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>NSSupportsAutomaticTermination</key>

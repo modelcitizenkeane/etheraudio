@@ -654,6 +654,14 @@ pub fn route_state(
     let total = d.packets.max(bad);
     let mostly_bad = total >= 20 && bad * 2 > total;
     if recent(st.last_written_host_ns) && !mostly_bad {
+        if warning.is_none() {
+            warning = partly_late_warning(d.late + d.early, total);
+        }
+        if warning.is_none() && clock == "different" {
+            // Plays for now, but drifts or steps against this Mac's clock
+            // (the source's SDP ts-refclk names another grandmaster).
+            warning = Some(DIFFERENT_CLOCK_WARNING.to_owned());
+        }
         return RouteState {
             state: "receiving",
             error: None,
@@ -702,6 +710,29 @@ pub fn route_state(
         error: None,
         warning,
     }
+}
+
+/// Fraction of late or early packets above which a receiving route warns
+/// (SPEC 7.6): 1 in 50.
+pub const PARTLY_LATE_DIVISOR: u64 = 50;
+
+/// Route warning while a source that follows another clock leader still
+/// plays (SPEC 7.6).
+pub const DIFFERENT_CLOCK_WARNING: &str = "This source follows a different clock leader than this \
+     Mac. It plays for now, but may crackle or drop out. Put both devices on the same PTP clock \
+     (for Dante: AES67 mode on, same clock).";
+
+/// "Partly late": more than 2 % of at least 50 recent packets arrived too
+/// late or too early to play. The route still plays, with gaps.
+pub fn partly_late_warning(bad: u64, total: u64) -> Option<String> {
+    if total < 50 || bad * PARTLY_LATE_DIVISOR <= total {
+        return None;
+    }
+    let pct = (bad as f64 * 100.0 / total as f64).round().max(1.0);
+    Some(format!(
+        "Some audio from this source arrives too late or too early to play ({pct}% of packets). \
+         Raise the receive buffer, or check the network clock and the switch."
+    ))
 }
 
 /// A number of ms without a trailing ".0".
@@ -1419,6 +1450,12 @@ mod tests {
         assert!(o.error.unwrap().contains("too late or too early"));
         st.last_written_host_ns = now - S / 2;
         assert_eq!(state(&st, &p, src, 5.0, "same", now).state, "receiving");
+        assert_eq!(state(&st, &p, src, 5.0, "same", now).warning, None);
+        // Receiving, but from a source on another clock leader: a warning.
+        let o = state(&st, &p, src, 5.0, "different", now);
+        assert_eq!(o.state, "receiving");
+        assert_eq!(o.warning.as_deref(), Some(DIFFERENT_CLOCK_WARNING));
+        assert!(!DIFFERENT_CLOCK_WARNING.contains('\u{2014}'));
         // More than half of >= 20 packets late: out of time.
         let a = Sample {
             packets: 0,
@@ -1454,6 +1491,33 @@ mod tests {
             "receiving",
             "fewer than 20"
         );
+        // Partly late: 3 % of 2000 packets late, the route still receives
+        // but warns; 1 % does not warn.
+        let mut partly = |late: u64| {
+            st.window = Some((
+                a,
+                Sample {
+                    packets: 2000,
+                    late,
+                    early: 0,
+                    written: 2000 - late,
+                    foreign: 0,
+                },
+            ));
+            state(&st, &p, src, 5.0, "same", now)
+        };
+        let o = partly(60);
+        assert_eq!(o.state, "receiving");
+        assert!(
+            o.warning
+                .as_deref()
+                .unwrap()
+                .contains("too late or too early to play (3% of packets)"),
+            "{o:?}"
+        );
+        let o = partly(20);
+        assert_eq!((o.state, o.warning), ("receiving", None));
+        assert!(partly_late_warning(5, 40).is_none(), "too few packets");
         // Error wins.
         st.socket_error = Some("port busy".into());
         let o = state(&st, &p, src, 5.0, "same", now);

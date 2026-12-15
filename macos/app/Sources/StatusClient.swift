@@ -103,7 +103,7 @@ final class StatusClient: @unchecked Sendable {
         // is down instead of waiting for "connectivity".
         // Completion handlers (decoding) run on a serial utility-QoS queue.
         let queue = OperationQueue()
-        queue.name = "church.thebarn.etheraudio.status"
+        queue.name = "org.fnlm.etheraudio.status"
         queue.maxConcurrentOperationCount = 1
         queue.qualityOfService = .utility
         session = URLSession(configuration: config, delegate: nil, delegateQueue: queue)

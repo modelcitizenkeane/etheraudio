@@ -273,6 +273,16 @@ struct LockPut {
     if_revision: Option<String>,
 }
 
+/// `PUT /api/v1/network`: any subset of the `network` settings.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NetworkPut {
+    qos: Option<String>,
+    igmp_querier: Option<String>,
+    igmp_refresh: Option<bool>,
+    if_revision: Option<String>,
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Regenerate {
@@ -666,6 +676,39 @@ fn api_v1(
                 &list,
                 &engine.info.iface.name,
             )))
+        }
+        ("GET", ["network"]) => Ok(ApiResponse::ok(&views::network_json(engine))),
+        ("PUT", ["network"]) => {
+            let b: NetworkPut = parse_body(body)?;
+            if b.qos.is_none() && b.igmp_querier.is_none() && b.igmp_refresh.is_none() {
+                return Err(bad("Give qos, igmp_querier or igmp_refresh."));
+            }
+            if let Some(q) = &b.qos {
+                if crate::qos::QosProfile::parse(q).is_none() {
+                    return Err(bad(crate::qos::parse_error("qos", q)));
+                }
+            }
+            if let Some(m) = &b.igmp_querier {
+                if crate::igmp::QuerierMode::parse(m).is_none() {
+                    return Err(bad(format!(
+                        "igmp_querier must be auto, off or on (got {m:?})"
+                    )));
+                }
+            }
+            // Not a routing change: allowed while routing is locked.
+            engine.mutate(&opts(b.if_revision, false), |c, _| {
+                if let Some(q) = b.qos {
+                    c.network.qos = q;
+                }
+                if let Some(m) = b.igmp_querier {
+                    c.network.igmp_querier = m;
+                }
+                if let Some(r) = b.igmp_refresh {
+                    c.network.igmp_refresh = r;
+                }
+                Ok(())
+            })?;
+            Ok(ApiResponse::ok(&views::network_json(engine)))
         }
         ("GET", ["discovered"]) => Ok(ApiResponse::ok(&views::discovered_json(
             engine,
@@ -1109,7 +1152,7 @@ fn api_v1(
         ("GET", ["matrix"]) => Ok(ApiResponse::ok(&views::matrix_json(&engine.snapshot()))),
         (
             _,
-            ["status" | "meters" | "discovered" | "interfaces" | "config" | "device"
+            ["status" | "meters" | "discovered" | "interfaces" | "network" | "config" | "device"
             | "channel-names" | "sends" | "sources" | "routes" | "presets" | "lock" | "matrix"],
         )
         | (_, ["device", "channels" | "latency"])

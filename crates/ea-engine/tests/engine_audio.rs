@@ -254,7 +254,10 @@ fn local_loopback_routing_audio() {
     silent.push(39);
     measure(&e, &ROUTED[1..], &silent);
 
-    // A receive buffer below the source's minimum: every packet is late.
+    // A 1 ms receive buffer: the API warns (Dante devices and EtherAudio
+    // up to 0.0.2-alpha.2 need 3 ms), but this Mac's own send leaves
+    // 0.25 ms after its timestamps (SPEC 3.4), so it still plays. A late
+    // sender into a small buffer is checked in the stale subscription test.
     let (code, d) = e.request(
         "PUT",
         "device/latency",
@@ -263,11 +266,40 @@ fn local_loopback_routing_audio() {
     assert_eq!(code, 200, "{d}");
     assert!(d["warning"].as_str().unwrap().contains("Below 3 ms"));
     assert_eq!(d["latency"]["input_frames"], 48);
-    let r = wait_state(&e, 2, "out_of_time");
-    assert_eq!(
-        r["error"],
-        "Receive buffer too small for this source (needs at least 3 ms)."
+    let rx_totals = |e: &EngineProc| {
+        let st = e.get("status");
+        st["rx"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .fold((0u64, 0u64), |(l, w), r| {
+                (
+                    l + r["late"].as_u64().unwrap(),
+                    w + r["written"].as_u64().unwrap(),
+                )
+            })
+    };
+    std::thread::sleep(Duration::from_millis(300));
+    let (late0, written0) = rx_totals(&e);
+    std::thread::sleep(Duration::from_millis(2200));
+    let (late1, written1) = rx_totals(&e);
+    eprintln!(
+        "1 ms receive buffer, own send on loopback: {} written, {} late",
+        written1 - written0,
+        late1 - late0
     );
+    let r = route_state(&e, 2);
+    assert_eq!(r["state"], "receiving", "{r}\n{}", e.get("status"));
+    // SPEC 3.4: plays this Mac's own send with no late packets. A busy
+    // Mac running other tests may delay a single packet, so allow under
+    // 0.5 %, and no "partly late" warning (over 2 %).
+    let (late, written) = (late1 - late0, written1 - written0);
+    assert!(written > 1000, "only {written} packets written in 2.2 s");
+    assert!(
+        late * 200 <= written,
+        "{late} late packets for {written} written"
+    );
+    assert_eq!(r["warning"], Value::Null, "{r}");
     let (code, _) = e.request(
         "PUT",
         "device/latency",
@@ -390,6 +422,40 @@ fn stale_subscription_rejects_foreign_and_malformed_packets() {
     let r = &e.get("status")["rx"][0];
     assert!(r["written"].as_u64().unwrap() > 150, "{r}");
     assert_eq!(route_state(&e, 1)["state"], "receiving");
+    // A receive buffer below the source's minimum: a sender whose packets
+    // leave 2 ms after their timestamp (a Dante-like sender that waits for
+    // the packet, plus a 1 ms wake) into a 1 ms buffer. Every packet is
+    // late; the route is out of time and says why.
+    let (code, d) = e.request(
+        "PUT",
+        "device/latency",
+        Some(&json!({ "rx_latency_ms": 1.0 })),
+    );
+    assert_eq!(code, 200, "{d}");
+    let deadline = std::time::Instant::now() + Duration::from_secs(8);
+    let mut i = 0u16;
+    let r = loop {
+        let p = packet(300 + i, now_ts().wrapping_sub(96), 9, 8, 48);
+        right.send_to(&p, ("127.0.0.1", port)).unwrap();
+        std::thread::sleep(Duration::from_millis(1));
+        i = i.wrapping_add(1);
+        if i % 100 == 0 {
+            let r = route_state(&e, 1);
+            if r["state"] == "out_of_time" {
+                break r;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "never out of time: {r}\n{}",
+                e.get("status")
+            );
+        }
+    };
+    assert_eq!(
+        r["error"],
+        "Receive buffer too small for this source (needs at least 3 ms)."
+    );
+    assert!(e.get("status")["rx"][0]["late"].as_u64().unwrap() >= 100);
     // Forgetting the source removes its route.
     let (code, v) = e.request("DELETE", &format!("sources/{key}"), None);
     assert_eq!(code, 200, "{v}");

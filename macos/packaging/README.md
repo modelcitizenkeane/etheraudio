@@ -13,17 +13,17 @@ x86_64-apple-darwin`) and CMake.
 
 | File | Purpose |
 | --- | --- |
-| `build.sh` | builds engine, driver and app, stages, signs, makes `dist/EtherAudio-<version>.pkg` (version from `Cargo.toml`, e.g. `0.0.2-alpha.2`) and the download `dist/EtherAudio-<version>.dmg` |
+| `build.sh` | builds engine, driver and app, stages, signs, makes `dist/EtherAudio-<version>.pkg` (version from `Cargo.toml`, e.g. `0.0.2-alpha.5`) and the download `dist/EtherAudio-<version>.dmg` |
 | `make-dmg.sh` | puts the pkg, Read Me, uninstaller and license on the disk image (run by `build.sh`) |
 | `dmg/Read Me.txt` | template for the Read Me on the disk image (install, Gatekeeper, uninstall) |
 | `dmg/Uninstall EtherAudio.command` | the double-click uninstaller on the disk image |
 | `install-dev.sh` | installs the staged build without a pkg (developer machines) |
 | `uninstall.sh` | removes EtherAudio (also installed to `/Library/Application Support/EtherAudio/uninstall.sh`) |
-| `church.thebarn.etheraudio.engine.plist` | launchd daemon for `etheraudiod` |
-| `distribution.xml` | productbuild distribution (title, welcome, MPL license and conclusion pages, brand icon background, macOS 15+, arm64/x86_64) |
+| `org.fnlm.etheraudio.engine.plist` | launchd daemon for `etheraudiod` |
+| `distribution.xml` | productbuild distribution (title, welcome, MPL license and conclusion pages, app icon background, macOS 15+, arm64/x86_64) |
 | `resources/welcome.html`, `resources/conclusion.html` | the installer's first and last pages |
-| `scripts/preinstall` | stops the old daemon and app, removes the old driver bundle |
-| `scripts/postinstall` | fixes permissions, creates the log dir, loads the daemon, restarts coreaudiod, launches the app |
+| `scripts/preinstall` | stops the old daemon and app, removes the old driver bundle, records the owner and mode of an existing `/usr/local` and `/usr/local/bin`; over a build before the identifier rename also the old daemon and plist and an app with the old bundle id (see "Upgrading from builds before the identifier rename") |
+| `scripts/postinstall` | fixes permissions (and puts back what preinstall recorded), creates the log dir, forgets receipts from before the rename, loads the daemon, restarts coreaudiod, launches the app |
 | `tests/` | `run-all.sh` runs `bash -n`, shellcheck (when installed) and every `test-*.sh`; runs on Linux and macOS |
 
 ## Installed layout
@@ -35,9 +35,19 @@ x86_64-apple-darwin`) and CMake.
 /Library/Application Support/EtherAudio/uninstall.sh
 /Library/Application Support/EtherAudio/config.json     (created by the engine)
 /Library/Application Support/EtherAudio/config.json.v1-backup  (0.0.1 config, when the engine migrated it)
-/Library/LaunchDaemons/church.thebarn.etheraudio.engine.plist
+/Library/LaunchDaemons/org.fnlm.etheraudio.engine.plist
 /Library/Logs/EtherAudio/etheraudiod.log                (launchd stdout/stderr)
+/usr/local/bin/etheraudio                               (command-line tool)
 ```
+
+The command-line tool (`crates/ea-cli`) is a universal binary, root:wheel
+0755, signed like the engine (identifier `org.fnlm.etheraudio.cli`,
+hardened runtime with a real `SIGN_ID`). `/usr/local/bin` is on the default
+`PATH` (`/etc/paths`), so `etheraudio` works in any new Terminal window.
+Some fresh Macs have no `/usr/local/bin`; the pkg payload then creates it
+(root:wheel 0755). Where it exists (Homebrew on Intel Macs owns it),
+preinstall records its owner and mode and postinstall puts them back if the
+installer changed them.
 
 ## Release package
 
@@ -45,26 +55,33 @@ x86_64-apple-darwin`) and CMake.
 macos/packaging/build.sh
 ```
 
-Steps: `cargo build --release` for both Apple targets + `lipo`; CMake
+Steps: `cargo build --release` of the engine and the command-line tool
+for both Apple targets + `lipo`; CMake
 configure/build of `macos/driver` into `macos/driver/build` (universal,
 deployment target 15.0); `macos/app/build-app.sh`; staging into `dist/root.noindex`;
 `codesign`; `pkgbuild` (scripts, every bundle non-relocatable) and
 `productbuild`; then the disk image (see "Download disk image" below).
-Output: `dist/EtherAudio-0.0.2-alpha.2.pkg` and
-`dist/EtherAudio-0.0.2-alpha.2.dmg` on the 0.0.2 branch. The version is read from `Cargo.toml` (`[workspace.package]
+Output: `dist/EtherAudio-0.0.2-alpha.5.pkg` and
+`dist/EtherAudio-0.0.2-alpha.5.dmg` on the 0.0.2 branch. The version is read from `Cargo.toml` (`[workspace.package]
 version`); `build.sh` stops if the app's or the driver's
 `CFBundleShortVersionString` differs. Installer receipts use the numeric
-part (`0.0.2`). The driver build makes `DeviceIcon.icns` and the app build
-makes `AppIcon.icns`, both from `EtherAudio-Brand-Kit/AppIcon.appiconset`
-with `iconutil` (see docs/BUILDING-macOS.md, "Icons").
+part (`0.0.2`). The icons come from `EtherAudio-Icon-Package/`: with Xcode
+26 or later, `actool` compiles its Icon Composer file `EtherAudio.icon` into
+the app's `Assets.car` and `AppIcon.icns` and the driver's
+`DeviceIcon.icns`, all with the rounded macOS shape; with only the command
+line tools both builds fall back to `iconutil` on `AppIcon.appiconset` (a
+square icon) and say so (see docs/BUILDING-macOS.md, "Icons"). Build
+releases with Xcode installed.
 
 The installer shows a welcome page (what gets installed, that Core Audio
 restarts and sound stops for a moment), the MPL license, and a conclusion
 page (where the menu bar icon is, the Allow in the Background switch, how
-to uninstall). Its background is the brand kit's 128-point app icon
-(`icon_128x128.png` with `icon_128x128@2x.png` for Retina, combined
-unchanged into one TIFF with `tiffutil` at build time) at the bottom left,
-under the list of steps, in light and dark mode.
+to uninstall). Its background is the app's icon at 128 points (the
+`icon_128x128.png` and `icon_128x128@2x.png` members of the app's
+`AppIcon.icns`, taken out with `iconutil -c iconset` and combined unchanged
+into one TIFF with `tiffutil` at build time), so it is the same rounded icon
+Finder shows, at the bottom left, under the list of steps, in light and dark
+mode.
 
 Upgrading from 0.0.1 needs nothing special: install over it. The engine
 migrates the 0.0.1 config on its first start (sends keep their names,
@@ -98,8 +115,8 @@ Ad-hoc builds install fine on the machine that built them. For other Macs,
 see "Installing on other Macs" below. `build.sh` prints a short reminder whenever the pkg is
 not notarized.
 
-Partial rebuilds: `--skip-engine`, `--skip-driver`, `--skip-app` reuse the
-previous outputs.
+Partial rebuilds: `--skip-engine` (engine and command-line tool),
+`--skip-driver`, `--skip-app` reuse the previous outputs.
 
 ## Download disk image
 
@@ -118,7 +135,7 @@ before, and `--dmg --no-pkg` is refused).
 | `Uninstall EtherAudio.command` | double-click: Terminal opens, it lists what it removes, asks to confirm and whether to delete the settings and logs, then runs the installed `uninstall.sh` with sudo (or the copy on the image, `.bundled/uninstall.sh`, if the installed one is missing). When EtherAudio is gone but settings or logs kept by an earlier uninstall are left, it lists them and asks only whether to delete them (`uninstall.sh --purge`, no Core Audio restart). It prints its own closing notes, in plain words, and passes `--no-notes` to an uninstaller that knows it |
 | `LICENSE.txt` | the MPL 2.0 license |
 
-The volume icon is the app's `AppIcon.icns` (made from the brand kit by
+The volume icon is the app's `AppIcon.icns` (made from the icon package by
 the app build) as `.VolumeIcon.icns`, with the custom icon flag set on the
 volume root through the `com.apple.FinderInfo` extended attribute. No Finder
 scripting, `SetFile` or AppleScript is used, so nothing asks for permission
@@ -140,8 +157,8 @@ with an older pkg on it.
 To look inside without Finder:
 
 ```sh
-hdiutil verify dist/EtherAudio-0.0.2-alpha.2.dmg
-mkdir -p /tmp/ea-dmg && hdiutil attach -readonly -nobrowse -mountpoint /tmp/ea-dmg dist/EtherAudio-0.0.2-alpha.2.dmg
+hdiutil verify dist/EtherAudio-0.0.2-alpha.5.dmg
+mkdir -p /tmp/ea-dmg && hdiutil attach -readonly -nobrowse -mountpoint /tmp/ea-dmg dist/EtherAudio-0.0.2-alpha.5.dmg
 ls -la /tmp/ea-dmg
 hdiutil detach /tmp/ea-dmg
 ```
@@ -204,14 +221,27 @@ tools replaced by stand-ins: nothing installed, only leftovers, keep or
 delete the settings, an older uninstaller without `--no-notes`, and
 `uninstall.sh` keeping its own copy only with kept settings.
 
+`tests/test-upgrade.sh` (any OS) runs copies of `scripts/preinstall`,
+`scripts/postinstall`, `uninstall.sh` and the `.command` against a
+temporary folder laid out like an install from before the identifier
+rename (old daemon loaded, old plist, old receipt, old app bundle id, old
+preferences and web data in a stand-in home folder) and checks what is
+removed, kept and created (see the next section).
+`tests/test-identifiers.sh` (any OS) checks that no file names the prefix
+from before the rename outside the cleanup and migration code, its tests
+and the CHANGELOG, and that the label, Mach service name, bundle ids, pkg
+and signature identifiers agree everywhere they are written.
+
 Tests (bash and python3, run on any OS; `tests/run-all.sh` runs them all):
 `tests/test-gatekeeper-note.sh` checks the not-notarized reminder that
 `build.sh` prints; `tests/test-uninstall-prefs.sh` checks how
 `uninstall.sh --purge` deletes the app preferences; `tests/test-versions.sh`
 checks the version reading, the app `Info.plist` and launchd plist, and the
 `distribution.xml` substitution; `tests/test-app-build.sh` checks how
-`build-app.sh` stages the brand kit icons for `iconutil` and that it stops
-cleanly on a system other than macOS.
+`build-app.sh` compiles the icon package with `actool` (Assets.car,
+AppIcon.icns, `CFBundleIconName` in a real arm64 test build) and stages the
+icon set for the `iconutil` fallback, that the old brand kit is gone, and
+that it stops cleanly on a system other than macOS.
 
 ## Installing on other Macs (pkg not notarized)
 
@@ -229,14 +259,14 @@ blocks `Uninstall EtherAudio`.
 Gatekeeper blocks any pkg that is not notarized (unsigned, or signed with a
 Developer ID Installer identity but not notarized) when it carries the
 quarantine flag. AirDrop, web browsers and mail add that flag. Double-clicking
-it then shows "EtherAudio-0.0.2-alpha.2.pkg" Not Opened with only Done and Move to
+it then shows "EtherAudio-0.0.2-alpha.5.pkg" Not Opened with only Done and Move to
 Trash. Since macOS 15 (Sequoia), Control-click > Open no longer bypasses
 this. Use one of these, as an administrator on the target Mac:
 
 1. **Command line (simplest):** in Terminal, in the folder with the pkg:
 
    ```sh
-   sudo installer -pkg EtherAudio-0.0.2-alpha.2.pkg -target /
+   sudo installer -pkg EtherAudio-0.0.2-alpha.5.pkg -target /
    ```
 
    The `installer` tool installs without the Gatekeeper prompt.
@@ -244,7 +274,7 @@ this. Use one of these, as an administrator on the target Mac:
 2. **Remove the quarantine flag, then double-click:**
 
    ```sh
-   xattr -d com.apple.quarantine EtherAudio-0.0.2-alpha.2.pkg
+   xattr -d com.apple.quarantine EtherAudio-0.0.2-alpha.5.pkg
    ```
 
    ("No such xattr" means the file was not quarantined; just open it.)
@@ -252,13 +282,13 @@ this. Use one of these, as an administrator on the target Mac:
 3. **System Settings:** double-click the pkg and click Done in the "Not
    Opened" dialog. Then open System Settings > Privacy & Security, scroll to
    the Security section, click **Open Anyway** next to the message about
-   EtherAudio-0.0.2-alpha.2.pkg and authenticate. The button appears only after a
+   EtherAudio-0.0.2-alpha.5.pkg and authenticate. The button appears only after a
    blocked attempt and only for a limited time; if it is gone, double-click
    the pkg again.
 
 4. **Copy it by USB stick** (Finder copy from the stick): this normally adds
    no quarantine flag, so the pkg opens with a double-click. Check with
-   `xattr -l EtherAudio-0.0.2-alpha.2.pkg` if in doubt.
+   `xattr -l EtherAudio-0.0.2-alpha.5.pkg` if in doubt.
 
 Files installed by the pkg are not quarantined, so the ad-hoc signed app and
 engine then run. Whether coreaudiod loads an ad-hoc signed HAL plug-in on
@@ -282,9 +312,84 @@ extended attributes (so no quarantine flag), and runs `scripts/postinstall`.
 The result is the same as installing the pkg.
 
 The engine must run under launchd for the driver to reach it: launchd owns
-the Mach service `church.thebarn.etheraudio.engine.shm`, and the engine
+the Mach service `org.fnlm.etheraudio.engine.shm`, and the engine
 checks in with `bootstrap_check_in`. An engine started by hand runs without
 driver IPC.
+
+## Upgrading from builds before the identifier rename
+
+0.0.2-alpha.1, 0.0.2-alpha.2, the test builds called 0.0.2-alpha.3 and the
+test builds called 0.0.2-alpha.4 that were made before the rename used the
+old prefix `church.thebarn.etheraudio` (bundle ids, launchd label and plist name,
+Mach service, device UID, receipt, signature identifiers, the app's
+preferences domain). Every identifier now starts with `org.fnlm.etheraudio`
+(`docs/SPEC.md` sections 2 and 11). Installing the new pkg (or running
+`install-dev.sh`) over an old install upgrades it (an alpha.4 test build
+made after the rename already has the new identifiers, so installing over it
+is an ordinary upgrade: the steps below find nothing old to remove and the
+notes after them do not apply):
+
+1. preinstall stops both the old (`church.thebarn.etheraudio.engine`) and
+   the new daemon, quits the app, deletes the old plist (the one from before
+   the rename, `/Library/LaunchDaemons/church.thebarn.etheraudio.engine.plist`), removes
+   the driver bundle and removes `/Applications/EtherAudio.app` if it still
+   has the old bundle id.
+2. The installer lays down the new files at the same paths. Settings in
+   `/Library/Application Support/EtherAudio` (`config.json`,
+   `network-state.json`, the backups) are not touched.
+3. postinstall removes the old plist if it is still there, forgets the old
+   `church.thebarn.etheraudio.pkg` receipt, makes sure the old daemon is
+   unloaded, then loads the new one, restarts coreaudiod and opens the app.
+4. The app, on its first launch, moves its preferences from the old domain
+   (window frame; Open at Login stays on if it was on, off if it was turned
+   off in the menu) and copies the routing page's saved data (which devices
+   are collapsed). It does this once (`LegacyDataMigrated`).
+
+What the upgrade cannot carry over:
+- The audio device's UID changes, so every app that used EtherAudio, the
+  Mac's sound output setting and Audio MIDI Setup's speaker setup must have
+  EtherAudio chosen again, once.
+- macOS keeps login items per bundle id and offers no way for the new app to
+  remove the old one. System Settings > General > Login Items may list
+  "EtherAudio" twice under Open at Login. If it does, select each EtherAudio
+  entry and click the minus button, then turn on **Open at Login** in the
+  EtherAudio menu. (Should both entries start the app, the second copy quits
+  at once without opening the routing window.) The old daemon's entry under
+  Allow in the Background goes away with its plist.
+- The driver's last channel counts are kept by Core Audio per bundle id, so
+  the device starts at 64 x 64 once and then takes the counts from
+  `config.json` when the engine connects (one configuration change).
+
+`uninstall.sh` and the disk image's **Uninstall EtherAudio** remove the old
+names too (daemon, plist, receipt, command-line tool, and with `--purge` the
+preferences and web data of both app bundle ids).
+
+### Going back to an older version
+
+A pkg with the old identifiers (0.0.2-alpha.1, alpha.2, a test build called
+0.0.2-alpha.3, or a test build called 0.0.2-alpha.4 made before the rename), or
+`install-dev.sh` from an old checkout, does not know the new names. (An alpha.4
+test pkg made after the rename has the new names and goes back like any other
+version; `pkgutil --expand` on it shows `org.fnlm.etheraudio.pkg` in its
+`Distribution`.) Its preinstall boots out only `church.thebarn.etheraudio.engine`
+and its postinstall bootstraps that label, so `org.fnlm.etheraudio.engine`
+keeps running next to it. Both daemons are `RunAtLoad` and `KeepAlive`,
+read the same `config.json` and try to bind `127.0.0.1:47800` and the AES67
+ports, and both plists load again at every boot. The old `uninstall.sh`
+that the older pkg installs does not remove the new label either. The old
+scripts cannot be changed, so going back takes two steps:
+
+1. Run this version's uninstaller and keep the settings: **Uninstall
+   EtherAudio** on this version's disk image (answer no to "Delete the
+   settings and logs as well?"), or
+   `sudo "/Library/Application Support/EtherAudio/uninstall.sh"` while this
+   version is installed. It removes both the old and the new names.
+2. Install the older pkg.
+
+Check afterwards that one engine runs: `pgrep -l etheraudiod` lists one
+process, and `ls /Library/LaunchDaemons | grep -i etheraudio` lists one
+plist. If two are listed, run the uninstaller of this version (from its disk
+image) and install again.
 
 ## Uninstall
 
@@ -297,7 +402,14 @@ sudo "/Library/Application Support/EtherAudio/uninstall.sh" --purge    # also co
 ```
 
 The script unloads the daemon, quits the app, deletes the installed files,
-runs `pkgutil --forget` for every `church.thebarn.etheraudio.*` receipt and
+deletes `/usr/local/bin/etheraudio` only when it is EtherAudio's (its code
+signature identifier is `org.fnlm.etheraudio.cli`, or it has no
+readable signature and the `org.fnlm.etheraudio.pkg` receipt lists
+it; a copy built by hand, which the linker signs with another identifier,
+or another program of that name is kept even when the receipt lists the
+path, and the folder always stays),
+runs `pkgutil --forget` for every `org.fnlm.etheraudio.*` receipt (and
+every `church.thebarn.etheraudio.*` receipt left from before the rename) and
 restarts coreaudiod. Without `--purge`, when it keeps the configuration or
 the logs it also keeps its own installed copy, so the command above with
 `--purge` can delete them later; with nothing to keep it removes itself and
@@ -306,11 +418,14 @@ does not restart coreaudiod. `--no-notes` leaves out the closing notes
 about Login Items (the disk image's uninstaller prints its own).
 `--purge` also deletes
 `/Library/Application Support/EtherAudio` (configuration), `/Library/Logs/EtherAudio`
-and the app's preferences (`defaults` domain `church.thebarn.etheraudio.app`:
-routing window frame, the Open at Login first-launch flag and the path of
-the copy that registered the login item) of the user
+and the app's preferences (`defaults` domain `org.fnlm.etheraudio.app`:
+routing window frame, the Open at Login first-launch flag, the path of
+the copy that registered the login item and the migration flag; also the
+old domain from before the rename) and its routing window data
+(`~/Library/WebKit`, `~/Library/Caches` and `~/Library/HTTPStorages` folders
+named after either bundle id) of the user
 logged in at the console. Other accounts keep their app preferences; remove
-them with `defaults delete church.thebarn.etheraudio.app` as that user.
+them with `defaults delete org.fnlm.etheraudio.app` as that user.
 
 The app's "Open at Login" entry is a per-user login item that root cannot
 remove; with the app gone it does nothing, and it can be removed under
@@ -335,11 +450,11 @@ Background (Background App Activity) list. If it is switched off, launchd
 does not run the engine, the EtherAudio device is silent, and the menu bar
 app says "Engine not running (check Login Items > Allow in the Background)".
 Keep it on. After switching it back on, start the engine with
-`sudo launchctl kickstart -k system/church.thebarn.etheraudio.engine` if it
+`sudo launchctl kickstart -k system/org.fnlm.etheraudio.engine` if it
 does not start by itself within about 10 seconds.
 
 ```sh
-sudo launchctl print system/church.thebarn.etheraudio.engine | head -n 40
+sudo launchctl print system/org.fnlm.etheraudio.engine | head -n 40
 tail -f /Library/Logs/EtherAudio/etheraudiod.log
 curl -s http://127.0.0.1:47800/api/v1/status
 system_profiler SPAudioDataType | grep -A3 EtherAudio

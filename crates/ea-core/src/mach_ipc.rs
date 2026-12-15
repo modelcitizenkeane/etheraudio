@@ -64,7 +64,7 @@ use std::time::Duration;
 use thiserror::Error;
 
 /// launchd Mach service name of the shm server (SPEC 2, 4).
-pub const EA_MACH_SERVICE: &str = "church.thebarn.etheraudio.engine.shm";
+pub const EA_MACH_SERVICE: &str = "org.fnlm.etheraudio.engine.shm";
 /// `msgh_id` of [`EaShmRequest`].
 pub const EA_MSG_ID_REQUEST: i32 = 0x4541_0001;
 /// `msgh_id` of [`EaShmReply`].
@@ -736,6 +736,40 @@ mod tests {
         );
     }
 
+    /// SPEC 2, 4, 11: the service name is the same in the launchd plist
+    /// that registers it and in the CMake value that fills the driver's
+    /// Info.plist (`AudioServerPlugIn_MachServices`), and carries the
+    /// project's identifier prefix.
+    #[test]
+    fn service_name_matches_launchd_plist_and_cmake() {
+        const LAUNCHD_PLIST: &str =
+            include_str!("../../../macos/packaging/org.fnlm.etheraudio.engine.plist");
+        const CMAKE: &str = include_str!("../../../macos/driver/CMakeLists.txt");
+        assert!(EA_MACH_SERVICE.starts_with("org.fnlm.etheraudio."));
+        assert_eq!(EA_MACH_SERVICE, "org.fnlm.etheraudio.engine.shm");
+        // The plist's MachServices dictionary has exactly one key: ours.
+        let keys: Vec<&str> = LAUNCHD_PLIST
+            .lines()
+            .filter_map(|l| {
+                l.trim()
+                    .strip_prefix("<key>")
+                    .and_then(|k| k.strip_suffix("</key>"))
+            })
+            .collect();
+        let after_mach = keys
+            .iter()
+            .position(|k| *k == "MachServices")
+            .expect("MachServices in the launchd plist");
+        assert_eq!(keys.get(after_mach + 1), Some(&EA_MACH_SERVICE));
+        assert!(LAUNCHD_PLIST.contains("<string>org.fnlm.etheraudio.engine</string>"));
+        let cmake = CMAKE
+            .lines()
+            .find_map(|l| l.trim().strip_prefix("set(EA_MACH_SERVICE \""))
+            .and_then(|rest| rest.strip_suffix("\")"))
+            .expect("set(EA_MACH_SERVICE ...) in CMakeLists.txt");
+        assert_eq!(cmake, EA_MACH_SERVICE);
+    }
+
     #[test]
     fn allocate_is_page_aligned_and_zeroed() {
         let shm = MachShm::allocate(EA_SHM_TOTAL_SIZE).unwrap();
@@ -771,7 +805,7 @@ mod tests {
         // launchd daemon plist populates. What must hold either way: no
         // panic, a typed error on refusal, and a working server on success.
         let shm = Arc::new(MachShm::allocate(EA_SHM_TOTAL_SIZE).unwrap());
-        let name = format!("church.thebarn.etheraudio.test.{}", std::process::id());
+        let name = format!("org.fnlm.etheraudio.test.{}", std::process::id());
         match spawn_shm_server(shm, &name) {
             Err(MachIpcError::CheckIn { .. }) => {}
             Ok(_thread) => {

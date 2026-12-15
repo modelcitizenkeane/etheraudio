@@ -5,20 +5,21 @@
   file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
   productbuild distribution for EtherAudio (docs/SPEC.md section 11).
-  build.sh substitutes @VERSION@ (full version, e.g. 0.0.2-alpha.2),
+  build.sh substitutes @VERSION@ (full version, e.g. 0.0.2-alpha.5),
   @PKG_VERSION@ (numeric part, e.g. 0.0.2), @PKG_ID@ and @COMPONENT_PKG@
   before use.
 
   Resources (build.sh stages them in the productbuild resources folder):
   welcome.html and conclusion.html from resources/ (@VERSION@ filled in),
   LICENSE.txt (the repository LICENSE) and background.tiff, made at build
-  time with tiffutil from the brand kit's icon_128x128.png and
-  icon_128x128@2x.png (unchanged, 128 points with a Retina version) and
+  time with tiffutil from the icon_128x128.png and icon_128x128@2x.png
+  members of the app's AppIcon.icns (the rounded icon actool makes from
+  EtherAudio-Icon-Package; unchanged, 128 points with a Retina version) and
   shown at the bottom left, under the list of steps, in light and dark mode.
 -->
 <installer-gui-script minSpecVersion="2">
     <title>EtherAudio @VERSION@</title>
-    <organization>church.thebarn</organization>
+    <organization>org.fnlm</organization>
     <welcome file="welcome.html" mime-type="text/html"/>
     <license file="LICENSE.txt" mime-type="text/plain"/>
     <conclusion file="conclusion.html" mime-type="text/html"/>

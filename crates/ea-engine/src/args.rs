@@ -4,7 +4,8 @@
 
 //! Command-line arguments (SPEC 7):
 //! `etheraudiod [--config PATH] [--interface NAME] [--api-bind ADDR]
-//! [--shm-name NAME] [--no-ptp] [--log-level LEVEL] [--version]`.
+//! [--shm-name NAME] [--no-ptp] [--log-level LEVEL] [--version]`, plus
+//! `--test-ptp-ports EVENT,GENERAL` (testing only).
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -17,6 +18,8 @@ pub struct Args {
     pub api_bind: Option<SocketAddr>,
     pub shm_name: Option<String>,
     pub no_ptp: bool,
+    /// Testing only: PTP UDP ports instead of 319/320.
+    pub test_ptp_ports: Option<(u16, u16)>,
     pub log_level: Option<String>,
     pub version: bool,
     pub help: bool,
@@ -33,6 +36,10 @@ usage: etheraudiod [--config PATH] [--interface NAME] [--api-bind ADDR]
   --shm-name NAME    POSIX shared memory name (default /etheraudio-v2 on Linux;
                      on macOS this selects POSIX shm instead of the Mach service)
   --no-ptp           do not run PTP; use the free-running local clock
+  --test-ptp-ports EVENT,GENERAL
+                     testing only: use these UDP ports for PTP instead of
+                     319,320, so a test engine never shares the clock ports
+                     of an installed engine
   --log-level LEVEL  error | warn | info | debug | trace (default info)
   --version          print the version and exit
 ";
@@ -71,6 +78,18 @@ pub fn parse<I: IntoIterator<Item = String>>(it: I) -> Result<Args, String> {
                     return Err(format!("unknown log level {v:?}"));
                 }
                 a.log_level = Some(v);
+            }
+            "--test-ptp-ports" => {
+                let v = value("--test-ptp-ports")?;
+                let parsed = v.split_once(',').and_then(|(e, g)| {
+                    let e: u16 = e.trim().parse().ok()?;
+                    let g: u16 = g.trim().parse().ok()?;
+                    (e != 0 && g != 0 && e != g).then_some((e, g))
+                });
+                a.test_ptp_ports =
+                    Some(parsed.ok_or_else(|| {
+                        format!("--test-ptp-ports needs EVENT,GENERAL (got {v:?})")
+                    })?);
             }
             "--no-ptp" if inline.is_none() => a.no_ptp = true,
             "--version" | "-V" if inline.is_none() => a.version = true,
@@ -111,6 +130,12 @@ mod tests {
         assert!(a.no_ptp);
         assert_eq!(a.log_level.as_deref(), Some("debug"));
         assert!(p(&["--version"]).unwrap().version);
+        assert_eq!(
+            p(&["--test-ptp-ports", "31900,32000"])
+                .unwrap()
+                .test_ptp_ports,
+            Some((31900, 32000))
+        );
         assert_eq!(p(&[]).unwrap(), Args::default());
     }
 
@@ -121,5 +146,8 @@ mod tests {
         assert!(p(&["--api-bind", "0.0.0.0:1"]).is_err());
         assert!(p(&["--log-level", "loud"]).is_err());
         assert!(p(&["--no-ptp=1"]).is_err());
+        assert!(p(&["--test-ptp-ports", "319"]).is_err());
+        assert!(p(&["--test-ptp-ports", "5,5"]).is_err());
+        assert!(p(&["--test-ptp-ports", "0,7"]).is_err());
     }
 }

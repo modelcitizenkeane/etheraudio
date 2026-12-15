@@ -65,6 +65,13 @@ commands:
   streams                                    streams announced on the network (SAP)
   interface                                  configured and current network interface
   interface set NAME | interface auto        choose the network interface
+  network                                    network check: adapter, link, IGMP querier and
+                                             refresh, priority markings, firewall, clock
+                                             timing, receive stops, findings with fixes
+  network qos aes67|dante|dante_cs7          priority markings (applies at once); keep
+                                             aes67 unless the switch is set up for Dante
+  network querier auto|on|off                backup IGMP querier
+  network refresh on|off                     keep EtherAudio's multicast subscriptions alive
   shm tone [--channel 1] [--freq 1000] [--level -12] [--duration S]
                                              fake driver: sine into the play ring
   shm meter [--duration S] [--interval-ms MS]
@@ -985,6 +992,21 @@ fn run(g: &Global) -> Result<(), Fail> {
             Ok(())
         }
         ["interface", "set", name] => set_interface(&client(), name),
+        ["network"] => {
+            let v = client().get("network")?;
+            show(&v, format_network(&v));
+            Ok(())
+        }
+        ["network", "qos" | "querier" | "refresh", value] => {
+            let body = network_put_body(words[1], value).map_err(usage_err)?;
+            let v = client().call("PUT", "network", Some(&body))?;
+            show(&v, format_network_change(words[1], &v));
+            Ok(())
+        }
+        ["network", ..] => Err(usage_err(
+            "network qos aes67|dante|dante_cs7, network querier auto|on|off or \
+             network refresh on|off",
+        )),
         ["interface", "auto"] => set_interface(&client(), ""),
         ["shm", "tone", ..] => {
             let o = Opts::parse(&g.rest[2..], &["channel", "freq", "level", "duration"], &[])?;
@@ -1050,6 +1072,280 @@ fn with_interface(mut cfg: Value, name: &str) -> Result<Value, String> {
         .ok_or("unexpected config from the engine")?;
     obj.insert("interface".into(), json!(name));
     Ok(cfg)
+}
+
+/// The `PUT network` body for `etheraudio network WHAT VALUE`.
+fn network_put_body(what: &str, value: &str) -> Result<Value, String> {
+    match (what, value) {
+        ("qos", "aes67" | "dante" | "dante_cs7") => Ok(json!({ "qos": value })),
+        ("qos", _) => Err(format!(
+            "network qos: {:?} is not aes67, dante or dante_cs7",
+            printable(value)
+        )),
+        ("querier", "auto" | "on" | "off") => Ok(json!({ "igmp_querier": value })),
+        ("querier", _) => Err(format!(
+            "network querier: {:?} is not auto, on or off",
+            printable(value)
+        )),
+        ("refresh", "on" | "off") => Ok(json!({ "igmp_refresh": value == "on" })),
+        ("refresh", _) => Err(format!(
+            "network refresh: {:?} is not on or off",
+            printable(value)
+        )),
+        _ => Err(format!("network {}: unknown setting", printable(what))),
+    }
+}
+
+/// "audio DSCP 34, clock DSCP 46" from the `qos` object of `GET network`.
+fn markings_text(q: &Value) -> String {
+    let clock = if q["ptp_event_dscp"] == q["ptp_general_dscp"] {
+        format!("clock DSCP {}", s(&q["ptp_event_dscp"]))
+    } else {
+        format!(
+            "clock DSCP {} (timing messages) and {} (others)",
+            s(&q["ptp_event_dscp"]),
+            s(&q["ptp_general_dscp"])
+        )
+    };
+    format!(
+        "{}: audio DSCP {}, {clock}",
+        s(&q["label"]),
+        s(&q["audio_dscp"])
+    )
+}
+
+/// Sockets whose `IP_TOS` setting is not the profile's (normally none).
+fn markings_not_applied(q: &Value) -> Vec<String> {
+    let dscp = |t: &Value| t.as_u64().map(|t| t >> 2);
+    let mut out = Vec::new();
+    for a in q["socket_tos"]["audio"].as_array().into_iter().flatten() {
+        if dscp(&a["tos"]) != q["audio_dscp"].as_u64() {
+            out.push(format!("audio {}", s(&a["stream"])));
+        }
+    }
+    for (k, want) in [
+        ("ptp_event", "ptp_event_dscp"),
+        ("ptp_general", "ptp_general_dscp"),
+        ("ptp_event_unicast", "ptp_event_dscp"),
+        ("ptp_general_unicast", "ptp_general_dscp"),
+    ] {
+        let t = &q["socket_tos"][k];
+        if !t.is_null() && dscp(t) != q[want].as_u64() {
+            out.push(k.replace('_', " "));
+        }
+    }
+    out
+}
+
+/// "Realtek USB 10/100/1000 LAN (0bda:8153), USB 3 (5 Gbit/s), through
+/// 1 USB hub" from `interface.usb`.
+fn usb_line(u: &Value) -> String {
+    let mut name: Vec<String> = ["vendor", "product"]
+        .iter()
+        .filter_map(|k| u[*k].as_str().map(printable))
+        .collect();
+    if let (Some(v), Some(p)) = (u["vendor_id"].as_str(), u["product_id"].as_str()) {
+        name.push(format!("({}:{})", printable(v), printable(p)));
+    }
+    let mut parts = vec![name.join(" ")];
+    if let Some(t) = u["speed_text"].as_str() {
+        parts.push(printable(t));
+    }
+    match u["hubs"].as_u64() {
+        Some(1) => parts.push("through 1 USB hub".into()),
+        Some(n) if n > 1 => parts.push(format!("through {n} USB hubs")),
+        _ => {}
+    }
+    parts.retain(|p| !p.is_empty());
+    parts.join(", ")
+}
+
+/// The adapter, link and traffic lines of `network`.
+fn format_interface(i: &Value, traffic: &Value) -> String {
+    let mut adapter = s(&i["kind_text"]);
+    if i["usb"].is_object() {
+        let u = usb_line(&i["usb"]);
+        if !u.is_empty() {
+            adapter += &format!(", {u}");
+        }
+    } else if let Some(c) = i["controller"].as_str() {
+        adapter += &format!(", {}", printable(c));
+    }
+    let mut out = format!("Adapter:  {adapter}\n");
+    if i["kind"] == "loopback" {
+        out += &format!("Link:     MTU {}\n", s(&i["mtu"]));
+        return out;
+    }
+    let mut link = Vec::new();
+    if i["link_active"] == false {
+        link.push("down".to_owned());
+    } else {
+        link.push(match i["speed_mbps"].as_u64() {
+            Some(m) => format!("{m} Mbit/s"),
+            None => "speed not reported".into(),
+        });
+        match i["duplex"].as_str() {
+            Some(d) => link.push(format!("{} duplex", printable(d))),
+            None => link.push("duplex not reported".into()),
+        }
+    }
+    link.push(format!("MTU {}", s(&i["mtu"])));
+    match i["eee"].as_bool() {
+        Some(true) => link.push("energy saving (EEE) on".into()),
+        Some(false) => link.push("energy saving off".into()),
+        None => {}
+    }
+    out += &format!("Link:     {}\n", link.join(", "));
+    if let (Some(r), Some(t)) = (traffic["rx_mbps"].as_f64(), traffic["tx_mbps"].as_f64()) {
+        out += &format!("Traffic:  in {r:.1} Mbit/s, out {t:.1} Mbit/s\n");
+    }
+    out
+}
+
+/// The firewall, clock and findings part of `network`.
+fn format_check(v: &Value) -> String {
+    let mut out = String::new();
+    let fw = &v["firewall"];
+    if fw.is_object() {
+        let state = match fw["state"].as_str() {
+            Some("off") => "off".to_owned(),
+            Some("on") => match fw["engine_allowed"].as_bool() {
+                Some(true) => "on, allows EtherAudio".into(),
+                Some(false) => "on, blocks EtherAudio".into(),
+                None => "on".into(),
+            },
+            Some("block_all") => "blocks all incoming connections".into(),
+            _ => "unknown".into(),
+        };
+        out += &format!("Firewall: {state}\n");
+    }
+    let p = &v["ptp"];
+    if p["enabled"] == true {
+        let min = p["window_min"].as_u64().unwrap_or(60);
+        let when = if min >= 60 {
+            "in the last hour".to_owned()
+        } else {
+            format!("in the last {min} min")
+        };
+        out += &format!(
+            "Clock:    {} late clock messages ignored and {} clock jumps {when}\n",
+            s(&p["outliers_ignored"]),
+            s(&p["steps"])
+        );
+    } else if p.is_object() {
+        out += "Clock:    PTP is off\n";
+    }
+    if let Some(stops) = v["receive"]["stops"].as_array() {
+        let open = stops.iter().filter(|x| x["recovered"] == false).count();
+        if !stops.is_empty() {
+            out += &format!(
+                "Receive:  {} stop{} in the last 24 hours{}\n",
+                stops.len(),
+                if stops.len() == 1 { "" } else { "s" },
+                if open > 0 {
+                    format!(", {open} not back yet")
+                } else {
+                    String::new()
+                }
+            );
+        }
+    }
+    if let Some(list) = v["findings"].as_array() {
+        out += "Findings:\n";
+        for f in list {
+            let sev = match f["severity"].as_str() {
+                Some("bad") => "BAD ",
+                Some("warn") => "warn",
+                Some("info") => "info",
+                _ => "ok  ",
+            };
+            out += &format!("  {sev}  {}\n", s(&f["title"]));
+            if let Some(fix) = f["fix"].as_str() {
+                out += &format!("        Fix: {}\n", printable(fix));
+            }
+        }
+    }
+    out
+}
+
+/// Human-readable `network` output.
+fn format_network(v: &Value) -> String {
+    let q = &v["qos"];
+    let g = &v["igmp"];
+    let text = |t: &Value| {
+        if t.is_null() {
+            "starting".to_owned()
+        } else {
+            s(t)
+        }
+    };
+    let i = &v["interface"];
+    let mut out = String::new();
+    if i.is_object() {
+        out += &format!(
+            "Network check for {} ({}), checked {} s ago\n",
+            s(&i["name"]),
+            s(&i["ip"]),
+            s(&v["checked_s_ago"])
+        );
+        out += &format_interface(i, &v["traffic"]);
+    } else if v.get("checked_s_ago").is_some() {
+        out += "Network check: starting\n";
+    }
+    out += &format!("Markings: {}\n", markings_text(q));
+    let off = markings_not_applied(q);
+    if !off.is_empty() {
+        out += &format!(
+            "          not set on: {} (see the engine log)\n",
+            off.join(", ")
+        );
+    }
+    out += &format!(
+        "Querier:  {} (setting: {})\nRefresh:  {} (setting: {})\n",
+        text(&g["querier"]["text"]),
+        s(&v["settings"]["igmp_querier"]),
+        text(&g["refresh"]["text"]),
+        if v["settings"]["igmp_refresh"] == false {
+            "off"
+        } else {
+            "on"
+        }
+    );
+    if i.is_object() {
+        out += &format_check(v);
+    }
+    out
+}
+
+/// What `etheraudio network qos|querier|refresh` prints after the change.
+fn format_network_change(what: &str, v: &Value) -> String {
+    match what {
+        "qos" => {
+            let mut out = format!(
+                "Priority markings: {}. Applied at once, no restart.\n",
+                markings_text(&v["qos"])
+            );
+            if v["settings"]["qos"] != "aes67" {
+                out += "Audio is now marked DSCP 46, for a switch that gives DSCP 46 top \
+                        priority. Dante devices with current firmware use the AES67 markings in \
+                        AES67 mode, so keep aes67 unless the switch is set up for Dante.\n";
+            }
+            out
+        }
+        "querier" => format!(
+            "Backup IGMP querier: {}\n{}\n",
+            s(&v["settings"]["igmp_querier"]),
+            s(&v["igmp"]["querier"]["text"])
+        ),
+        _ => format!(
+            "Membership refresh: {}\n",
+            if v["settings"]["igmp_refresh"] == true {
+                "on"
+            } else {
+                "off"
+            }
+        ),
+    }
 }
 
 /// Human-readable `interface` output.
@@ -1138,6 +1434,8 @@ fn format_status(v: &Value) -> String {
         s(&c["mean_path_delay_ns"]),
         s(&c["epoch"])
     );
+    out += &format_clock_details(c);
+    out += &format_network_summary(&v["network_check"]);
     let d = &v["driver"];
     let restarting = if v["restart_pending"].as_bool().unwrap_or(false) {
         " (restarting)"
@@ -1190,6 +1488,12 @@ fn format_status(v: &Value) -> String {
                     s(&t["underruns"]),
                     s(&t["start_silence"])
                 );
+                // Sent 1 ms or more after their send time (SPEC 7.7);
+                // shown only when it happened.
+                if t["late_sends"].as_u64().unwrap_or(0) > 0 {
+                    out.pop();
+                    out += &format!("  sent late {}\n", s(&t["late_sends"]));
+                }
                 for key in ["error", "warning"] {
                     if let Some(m) = t[key].as_str() {
                         out += &format!("      {key}: {}\n", printable(m));
@@ -1220,12 +1524,101 @@ fn format_status(v: &Value) -> String {
                     s(&r["malformed"]),
                     s(&r["foreign"])
                 );
-                if let Some(m) = r["error"].as_str() {
-                    out += &format!("      error: {}\n", printable(m));
+                for key in ["error", "warning"] {
+                    if let Some(m) = r[key].as_str() {
+                        out += &format!("      {key}: {}\n", printable(m));
+                    }
                 }
             }
         }
         _ => out += "  (none)\n",
+    }
+    out
+}
+
+/// The network check lines of `status` (SPEC 8): one summary line and the
+/// worst findings. Nothing from an engine without the check.
+fn format_network_summary(n: &Value) -> String {
+    if !n.is_object() || n["state"] == "starting" {
+        return String::new();
+    }
+    let querier = match n["querier"].as_str() {
+        Some("querier") => "EtherAudio is the backup querier".to_owned(),
+        Some("other_querier") => "present".into(),
+        Some("listening") => "listening".into(),
+        Some("off") => "off".into(),
+        Some(o) => printable(o).replace('_', " "),
+        None => "-".into(),
+    };
+    let refresh = n["refresh"]
+        .as_str()
+        .map(|r| printable(r).replace('_', " "))
+        .unwrap_or_else(|| "-".into());
+    let mut out = format!(
+        "Network: querier {querier}, refresh {refresh}, markings {} (details: etheraudio network)\n",
+        s(&n["qos"])
+    );
+    for w in n["warnings"].as_array().into_iter().flatten() {
+        if let Some(w) = w.as_str() {
+            out += &format!("Network warning: {}\n", printable(w));
+        }
+    }
+    out
+}
+
+/// The clock diagnostics of `status` (SPEC 8): leader address, rate, PTP
+/// counters, clock leaders seen, and the clock warnings.
+fn format_clock_details(c: &Value) -> String {
+    let mut out = String::new();
+    if c.get("ptp").is_none() {
+        // An older engine without diagnostics.
+        return out;
+    }
+    let p = &c["ptp"];
+    if c["ptp_enabled"].as_bool().unwrap_or(false) {
+        out += &format!(
+            "         leader address {}, rate {} ppm, clock steps {}\n",
+            s(&c["master_ip"]),
+            s(&c["freq_ppm"]),
+            s(&c["media_steps"])
+        );
+        out += &format!(
+            "PTP:     sync {}, follow-up {}, delay requests sent {}, delay replies {} \
+             (unmatched {}), delay measurements {} (rejected {}), steps {}{}\n",
+            s(&p["rx_sync"]),
+            s(&p["rx_follow_up"]),
+            s(&p["tx_delay_req"]),
+            s(&p["rx_delay_resp"]),
+            s(&p["unmatched_delay_resp"]),
+            s(&p["delay_samples"]),
+            s(&p["delay_rejected"]),
+            s(&p["steps"]),
+            match p["outliers_ignored"].as_u64() {
+                Some(n) => format!(", late messages ignored {n}"),
+                None => String::new(),
+            }
+        );
+    }
+    if let Some(list) = c["foreign_masters"].as_array() {
+        for fm in list {
+            out += &format!(
+                "         clock leader seen: {} at {} (priority {}, class {}){}\n",
+                s(&fm["gm_identity"]),
+                s(&fm["ip"]),
+                s(&fm["priority1"]),
+                s(&fm["clock_class"]),
+                if fm["qualified"].as_bool().unwrap_or(false) {
+                    ""
+                } else {
+                    ", not qualified yet"
+                }
+            );
+        }
+    }
+    if let Some(ws) = c["warnings"].as_array() {
+        for w in ws.iter().filter_map(Value::as_str) {
+            out += &format!("Warning: {}\n", printable(w));
+        }
     }
     out
 }
@@ -1768,7 +2161,7 @@ mod tests {
             "routes": {"total": 3, "receiving": 1, "waiting": 2, "out_of_time": 0},
             "tx_bandwidth_mbps": 9.6,
             "tx": [{"name": "foh 1-8", "enabled": true, "channels": 8, "dest": "239.69.2.1", "port": 5004,
-                    "packets": 10, "underruns": 0, "start_silence": 3,
+                    "packets": 10, "underruns": 0, "start_silence": 3, "late_sends": 2,
                     "warning": "10.0.0.9 also sends \"Desk\u{1b}[2J\" to 239.69.2.1:5004"}],
             "rx": []
         });
@@ -1780,10 +2173,61 @@ mod tests {
             t.contains("3 total, 1 receiving, 2 waiting for source"),
             "{t}"
         );
-        assert!(t.contains("start silence 3"));
+        assert!(t.contains("start silence 3  sent late 2\n"), "{t}");
         assert!(t.contains("Desk?[2J"), "{t}");
         assert!(t.contains("Receiving:\n  (none)"));
         assert!(!t.chars().any(|c| c.is_control() && c != '\n'));
+        assert!(!t.contains("PTP:"), "no diagnostics from an older engine");
+    }
+
+    #[test]
+    fn status_shows_clock_diagnostics() {
+        let v = json!({
+            "version": "0.0.2", "device_name": "foh", "interface": "en0", "ip": "10.0.0.2",
+            "engine_state": 2, "uptime_s": 5,
+            "clock": {"role": "follower", "mode": "auto", "locked": true, "ptp_enabled": true,
+                "gm_identity": "00-1D-C1", "offset_ns": 12, "mean_path_delay_ns": 0, "epoch": 1,
+                "master_ip": "10.0.0.9", "freq_ppm": 8.125, "media_steps": 1,
+                "ptp": {"rx_sync": 800, "rx_follow_up": 800, "tx_delay_req": 100,
+                        "rx_delay_resp": 0, "unmatched_delay_resp": 3, "delay_samples": 0,
+                        "delay_rejected": 0, "steps": 1},
+                "foreign_masters": [{"gm_identity": "00-1D-C1", "ip": "10.0.0.9",
+                        "priority1": 100, "clock_class": 248, "qualified": true}],
+                "warnings": ["Following the network clock leader, but no delay measurement yet.\u{1b}"]},
+            "driver": {}, "routes": {}, "tx": [],
+            "rx": [{"name": "CL5", "dest": "239.1.1.1", "origin_ip": "10.0.0.9", "state": "receiving",
+                    "warning": "Some audio from this source arrives too late or too early to play (3% of packets)."}]
+        });
+        let t = format_status(&v);
+        assert!(
+            t.contains("leader address 10.0.0.9, rate 8.125 ppm, clock steps 1"),
+            "{t}"
+        );
+        assert!(
+            t.contains(
+                "delay requests sent 100, delay replies 0 (unmatched 3), delay measurements 0"
+            ),
+            "{t}"
+        );
+        assert!(t.contains("clock leader seen: 00-1D-C1 at 10.0.0.9 (priority 100, class 248)"));
+        assert!(t.contains(
+            "Warning: Following the network clock leader, but no delay measurement yet.?"
+        ));
+        assert!(
+            t.contains("      warning: Some audio from this source arrives too late"),
+            "{t}"
+        );
+        assert!(!t.chars().any(|c| c.is_control() && c != '\n'));
+        // PTP off: the reason, no counters.
+        let off = json!({"clock": {"ptp_enabled": false, "ptp": {}, "foreign_masters": [],
+            "warnings": ["PTP is off: UDP port 319 is in use by another program (Dante Virtual Soundcard?)."]},
+            "driver": {}, "routes": {}, "tx": [], "rx": []});
+        let t = format_status(&off);
+        assert!(
+            t.contains("Warning: PTP is off: UDP port 319 is in use"),
+            "{t}"
+        );
+        assert!(!t.contains("PTP:"));
     }
 
     #[test]
@@ -1972,6 +2416,190 @@ mod tests {
                 &json!({ "ops": [{ "op": "clear_source", "source": "aes67-0123456789abcdef" }] })
             )
         );
+    }
+
+    /// SPEC 8: `etheraudio network` and its setters.
+    #[test]
+    fn network_commands() {
+        assert_eq!(
+            network_put_body("qos", "dante").unwrap(),
+            json!({ "qos": "dante" })
+        );
+        assert_eq!(
+            network_put_body("qos", "dante_cs7").unwrap(),
+            json!({ "qos": "dante_cs7" })
+        );
+        assert_eq!(
+            network_put_body("querier", "off").unwrap(),
+            json!({ "igmp_querier": "off" })
+        );
+        assert_eq!(
+            network_put_body("refresh", "off").unwrap(),
+            json!({ "igmp_refresh": false })
+        );
+        assert_eq!(
+            network_put_body("refresh", "on").unwrap(),
+            json!({ "igmp_refresh": true })
+        );
+        assert!(network_put_body("qos", "ef")
+            .unwrap_err()
+            .contains("not aes67, dante or dante_cs7"));
+        assert!(network_put_body("querier", "always").is_err());
+        assert!(network_put_body("refresh", "yes").is_err());
+
+        let (api, h) = fake_api(1);
+        run_with(&api, &["network", "qos", "dante"]).unwrap();
+        let seen = h.join().unwrap();
+        assert_eq!(
+            (seen[0].0.as_str(), seen[0].1.as_str(), &seen[0].2),
+            ("PUT", "network", &json!({ "qos": "dante" }))
+        );
+        let (api, h) = fake_api(1);
+        run_with(&api, &["network", "querier", "on"]).unwrap();
+        assert_eq!(h.join().unwrap()[0].2, json!({ "igmp_querier": "on" }));
+        let (api, h) = fake_api(1);
+        run_with(&api, &["network"]).unwrap();
+        assert_eq!(h.join().unwrap()[0].0, "GET");
+        let (api, h) = fake_api(0);
+        for bad in [
+            &["network", "qos", "x"][..],
+            &["network", "qos"][..],
+            &["network", "speed", "1"][..],
+        ] {
+            assert_eq!(run_with(&api, bad).unwrap_err().code, 2, "{bad:?}");
+        }
+        drop(h);
+
+        let n = json!({
+            "settings": { "qos": "dante_cs7", "igmp_querier": "auto", "igmp_refresh": true },
+            "qos": { "profile": "dante_cs7", "label": "Dante, clock events CS7",
+                "audio_dscp": 46, "ptp_event_dscp": 56, "ptp_general_dscp": 46,
+                "socket_tos": { "audio": [{ "stream": "send-1.1", "tos": 184 },
+                    { "stream": "send-2.1", "tos": 136 }],
+                    "ptp_event": 224, "ptp_general": 184,
+                    "ptp_event_unicast": null, "ptp_general_unicast": null } },
+            "igmp": { "querier": { "text": "Listening \u{1b}[31mfor another IGMP querier." },
+                "refresh": { "state": "starting" } }
+        });
+        let out = format_network(&n);
+        assert_eq!(
+            out,
+            "Markings: Dante, clock events CS7: audio DSCP 46, clock DSCP 56 (timing messages) \
+             and 46 (others)\n          not set on: audio send-2.1 (see the engine log)\n\
+             Querier:  Listening ?[31mfor another IGMP querier. (setting: auto)\n\
+             Refresh:  starting (setting: on)\n"
+        );
+        let change = format_network_change("qos", &n);
+        assert!(change.contains("Applied at once, no restart."));
+        assert!(change.contains("for a switch that gives DSCP 46 top priority"));
+        let mut a = n.clone();
+        a["settings"]["qos"] = json!("aes67");
+        assert!(!format_network_change("qos", &a).contains("set up for Dante"));
+    }
+
+    /// SPEC 8: the network check output of `etheraudio network` and the
+    /// network lines of `etheraudio status`.
+    #[test]
+    fn network_check_output() {
+        let n = json!({
+            "checked_s_ago": 1,
+            "settings": { "qos": "aes67", "igmp_querier": "auto", "igmp_refresh": true },
+            "qos": { "profile": "aes67", "label": "AES67 (default)",
+                "audio_dscp": 34, "ptp_event_dscp": 46, "ptp_general_dscp": 46,
+                "socket_tos": { "audio": [{ "stream": "send-1.1", "tos": 136 }],
+                    "ptp_event": 184, "ptp_general": 184,
+                    "ptp_event_unicast": null, "ptp_general_unicast": null } },
+            "igmp": { "querier": { "text": "No other IGMP querier was heard. EtherAudio is the backup querier (one query every 60 s)." },
+                "refresh": { "text": "Keeping 3 multicast subscriptions alive (one report each every 60 s)." } },
+            "interface": { "name": "en10", "ip": "10.10.10.90", "kind": "usb",
+                "kind_text": "USB Ethernet adapter",
+                "usb": { "vendor": "Realtek", "product": "USB 10/100/1000 LAN",
+                    "vendor_id": "0bda", "product_id": "8153", "speed_text": "USB 3 (5 Gbit/s)",
+                    "hubs": 1 },
+                "link_active": true, "speed_mbps": 1000, "duplex": null, "eee": null, "mtu": 1500 },
+            "traffic": { "rx_mbps": 12.34, "tx_mbps": 9.9 },
+            "firewall": { "state": "on", "engine_allowed": true },
+            "ptp": { "enabled": true, "outliers_ignored": 3, "steps": 0, "window_min": 60 },
+            "receive": { "stops": [{ "recovered": false }] },
+            "findings": [
+                { "id": "rx_stopped_snooping", "severity": "bad",
+                  "title": "Audio from \"X32 : 1\" stopped 4 min 22 s after it started.\u{1b}[2J",
+                  "fix": "Turn on the IGMP querier in one switch.", "surface": true },
+                { "id": "usb_adapter", "severity": "info", "title": "USB Ethernet adapter.",
+                  "fix": null, "surface": false },
+                { "id": "qos_profile", "severity": "ok", "title": "Priority markings: AES67.",
+                  "fix": null, "surface": false }
+            ]
+        });
+        assert_eq!(
+            format_network(&n),
+            "Network check for en10 (10.10.10.90), checked 1 s ago\n\
+             Adapter:  USB Ethernet adapter, Realtek USB 10/100/1000 LAN (0bda:8153), USB 3 (5 Gbit/s), through 1 USB hub\n\
+             Link:     1000 Mbit/s, duplex not reported, MTU 1500\n\
+             Traffic:  in 12.3 Mbit/s, out 9.9 Mbit/s\n\
+             Markings: AES67 (default): audio DSCP 34, clock DSCP 46\n\
+             Querier:  No other IGMP querier was heard. EtherAudio is the backup querier (one query every 60 s). (setting: auto)\n\
+             Refresh:  Keeping 3 multicast subscriptions alive (one report each every 60 s). (setting: on)\n\
+             Firewall: on, allows EtherAudio\n\
+             Clock:    3 late clock messages ignored and 0 clock jumps in the last hour\n\
+             Receive:  1 stop in the last 24 hours, 1 not back yet\n\
+             Findings:\n  \
+             BAD   Audio from \"X32 : 1\" stopped 4 min 22 s after it started.?[2J\n        \
+             Fix: Turn on the IGMP querier in one switch.\n  \
+             info  USB Ethernet adapter.\n  \
+             ok    Priority markings: AES67.\n"
+        );
+        // Built-in Ethernet and loopback.
+        let mut b = n.clone();
+        b["interface"] = json!({ "name": "en0", "ip": "10.0.0.2", "kind": "builtin_ethernet",
+            "kind_text": "Built-in Ethernet", "usb": null, "controller": "Broadcom 57762-A0",
+            "link_active": true, "speed_mbps": 1000, "duplex": "full", "eee": false, "mtu": 1500 });
+        b["traffic"] = json!({ "rx_mbps": null, "tx_mbps": null });
+        b["ptp"] = json!({ "enabled": false });
+        let out = format_network(&b);
+        assert!(
+            out.contains("Adapter:  Built-in Ethernet, Broadcom 57762-A0\n"),
+            "{out}"
+        );
+        assert!(
+            out.contains("Link:     1000 Mbit/s, full duplex, MTU 1500, energy saving off\n"),
+            "{out}"
+        );
+        assert!(!out.contains("Traffic:"), "{out}");
+        assert!(out.contains("Clock:    PTP is off\n"), "{out}");
+        b["interface"] = json!({ "name": "lo0", "ip": "127.0.0.1", "kind": "loopback",
+            "kind_text": "Loopback (this Mac only)", "mtu": 16384 });
+        let out = format_network(&b);
+        assert!(
+            out.contains("Adapter:  Loopback (this Mac only)\nLink:     MTU 16384\n"),
+            "{out}"
+        );
+        // Before the first check.
+        let mut st = n.clone();
+        st["interface"] = Value::Null;
+        st["checked_s_ago"] = Value::Null;
+        assert!(format_network(&st).starts_with("Network check: starting\nMarkings:"));
+
+        let status = json!({ "interface": "en0", "ip": "10.0.0.2", "clock": {}, "driver": {},
+            "routes": {}, "rx": [], "tx": [],
+            "network_check": { "state": "checked", "qos": "aes67", "querier": "other_querier",
+                "refresh": "not_needed", "worst": "bad",
+                "warnings": ["The network link runs at half duplex.\u{1b}[31m Set the switch port."] } });
+        let out = format_status(&status);
+        assert!(
+            out.contains(
+                "Network: querier present, refresh not needed, markings aes67 (details: etheraudio network)\n\
+                 Network warning: The network link runs at half duplex.?[31m Set the switch port.\n"
+            ),
+            "{out}"
+        );
+        let mut old = status.clone();
+        old["network_check"] = json!({ "state": "starting" });
+        assert!(!format_status(&old).contains("Network:"));
+        old.as_object_mut().unwrap().remove("network_check");
+        assert!(!format_status(&old).contains("Network:"));
+        let c = json!({ "ptp_enabled": true, "ptp": { "steps": 1, "outliers_ignored": 4 } });
+        assert!(format_clock_details(&c).contains("steps 1, late messages ignored 4\n"));
     }
 
     #[test]

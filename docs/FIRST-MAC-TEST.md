@@ -13,7 +13,7 @@ passed on the Mac mini; it stays here for first installs on other Macs.
 Record every Part A item as **passed**, **failed** or **measured** (with the
 number) in the table at the end of Part A (A9).
 
-## Part A. 0.0.2 checks (about 3 hours, plus 1 hour with Dante)
+## Part A. 0.0.2 checks (about 4 hours, plus 2 hours with Dante)
 
 What 0.0.2 changes, and what has been tested so far:
 
@@ -32,12 +32,40 @@ What 0.0.2 changes, and what has been tested so far:
   the driver's settings logic (unit tests), the menu bar app's logic (unit
   tests against JSON captured from the real engine), and the packaging
   scripts' logic.
+- New in 0.0.2-alpha.5, after the first test with a Behringer X32 and an
+  X-DANTE card: EtherAudio follows a Dante clock leader that does not
+  answer its delay requests, shares the clock ports with Dante Virtual
+  Soundcard and retries them when they are busy, sends every packet
+  0.25 ms after its timestamp (Dante devices are expected to work at
+  2 ms latency; A8c checks it), shows clock warnings (routing page banner, Settings, menu bar, `etheraudio
+  status`) and a "partly late" warning on routes. The installer now
+  installs the `etheraudio` command. A8c tests this with real Dante gear;
+  A8d is the clock simulator run on the Mac mini alone.
+- Also new in 0.0.2-alpha.5 (network protection, docs/SPEC.md 7.9): a backup
+  IGMP querier and membership refresh for switches with IGMP snooping but
+  no querier, a Dante priority markings profile, and a network check
+  (`etheraudio network`, the routing page's Status tab, network warnings
+  in the banner, the menu bar and `etheraudio status`). Tested only on
+  loopback without root: no IGMP packet has been sent or received for
+  real yet, and the markings have not been seen on the wire. A10 checks
+  them on the installed engine with tcpdump.
 - Never run on a Mac yet: the driver's channel-count and latency changes
   inside Core Audio, the device icon, the app icon, the new menus, the
   upgrade from 0.0.1. Expect problems in A3 to A6 first.
 
+- Also in 0.0.2-alpha.5: every identifier now starts with
+  `org.fnlm.etheraudio` (it was `church.thebarn.etheraudio` before the
+  rename): the app and driver bundle ids, the engine's launch daemon
+  (`org.fnlm.etheraudio.engine`), the Mach service, the audio device's UID
+  and the installer receipt. Installing over an older 0.0.2 build moves
+  everything over. Apps must choose EtherAudio again once, because the
+  device UID changed. A2b checks the upgrade on the Mac mini.
+
 Work top to bottom. Use the Mac mini with 0.0.1 still installed (A2 checks
-the upgrade). Keep a Terminal open in the `etheraudio` folder.
+the upgrade). If the Mac has an earlier 0.0.2 build instead (the Mac mini
+has a test build called 0.0.2-alpha.4, made before the rename, with the old
+identifiers), do A2b in place of A2's install step. Keep a Terminal open in
+the `etheraudio` folder.
 
 ### A1. Get the code, run the tests, build with warnings as errors (about 30 minutes)
 
@@ -124,14 +152,13 @@ the upgrade). Keep a Terminal open in the `etheraudio` folder.
   EA_WARNINGS_AS_ERRORS=ON macos/packaging/install-dev.sh --build
   ```
 
-  Then install the new CLI (the 0.0.1 one does not know the new commands):
-
-  ```bash
-  cargo build --release -p ea-cli && sudo cp target/release/etheraudio /usr/local/bin/ && etheraudio version
-  ```
+  This also installs the new command-line tool at
+  `/usr/local/bin/etheraudio` (the 0.0.1 one does not know the new
+  commands), replacing a copy put there by hand.
 
   Pass: `etheraudio version` and `curl -s http://127.0.0.1:47800/api/v1/status | head -c 60`
-  both show `0.0.2-alpha.2`.
+  both show `0.0.2-alpha.5`, and `which etheraudio` shows
+  `/usr/local/bin/etheraudio`.
 
 - [ ] The old config was migrated and backed up:
 
@@ -168,14 +195,176 @@ the upgrade). Keep a Terminal open in the `etheraudio` folder.
       routes still play now, and still play after that Mac is upgraded too
       (they switch to the new identity by themselves).
 
+### A2b. Upgrade over a build with the old identifiers (identifier rename, about 30 minutes, needs sudo)
+
+The Mac mini has a build from before the rename (currently a test build
+called 0.0.2-alpha.4, with the old identifiers; 0.0.2-alpha.1, alpha.2 and
+the alpha.3 test builds are the same for this check), which uses
+`church.thebarn.etheraudio...`. Check which one:
+`defaults read /Applications/EtherAudio.app/Contents/Info.plist CFBundleIdentifier`
+prints `church.thebarn.etheraudio.app`. This checks that installing the new pkg
+over it moves everything to `org.fnlm.etheraudio...` and keeps the
+settings. Do it with the pkg (that is the path volunteers take), not with
+`install-dev.sh`. Keep the output: add `| tee -a ~/Desktop/ea-upgrade.txt`
+to the commands, or paste them into that file.
+
+Before the install, with the old build still running:
+
+- [ ] In the routing window (menu bar > Open Routing…), collapse one
+      device and expand another, and move the window somewhere easy to
+      recognise. Note which apps use EtherAudio (System Settings > Sound,
+      your DAW or OBS, Audio MIDI Setup's speaker setup).
+
+- [ ] Record the old state:
+
+  ```bash
+  etheraudio sends > ~/Desktop/ea-before-sends.txt; etheraudio routes > ~/Desktop/ea-before-routes.txt; etheraudio device > ~/Desktop/ea-before-device.txt
+  ```
+
+  ```bash
+  sudo launchctl print system/church.thebarn.etheraudio.engine | grep -E "state|pid"; pkgutil --pkgs | grep -i etheraudio; defaults read church.thebarn.etheraudio.app
+  ```
+
+  ```bash
+  sudo sfltool dumpbtm > ~/Desktop/ea-btm-before.txt; grep -n -i -B2 -A12 etheraudio ~/Desktop/ea-btm-before.txt | head -n 80
+  ```
+
+  Pass: the old engine is running, the receipt `church.thebarn.etheraudio.pkg`
+  is listed, and the old app preferences show `LoginItemRegisteredPath`.
+  The `sfltool` output lists the old login item and the old background
+  item; keep the file.
+
+Install (A1 built the pkg; if not, `EA_WARNINGS_AS_ERRORS=ON macos/packaging/build.sh` first):
+
+- [ ] `sudo installer -pkg dist/EtherAudio-0.0.2-alpha.5.pkg -target /`
+
+  Pass: "The install was successful." Sound stops for a moment (Core
+  Audio restarts) and the menu bar icon comes back by itself.
+
+After the install:
+
+- [ ] The old launch daemon is gone and the new one runs:
+
+  ```bash
+  sudo launchctl print system/church.thebarn.etheraudio.engine 2>&1 | head -n 2; sudo launchctl print system/org.fnlm.etheraudio.engine | grep -E "state|pid"; ls /Library/LaunchDaemons | grep -i etheraudio
+  ```
+
+  Pass: the old label says "Could not find service"; the new one is
+  `state = running` with a pid; only `org.fnlm.etheraudio.engine.plist`
+  is listed.
+
+- [ ] One installer receipt, the new one:
+
+  ```bash
+  pkgutil --pkgs | grep -i etheraudio; grep -i "EtherAudio p" /var/log/install.log | tail -n 30
+  ```
+
+  Pass: only `org.fnlm.etheraudio.pkg`. The install log shows
+  "stopping engine daemon church.thebarn.etheraudio.engine", "removing old
+  /Library/LaunchDaemons/church.thebarn.etheraudio.engine.plist", "removing
+  old /Applications/EtherAudio.app" and "forgetting old installer receipt",
+  and no warning.
+
+- [ ] Settings kept, driver and engine connected (the Mach service name
+      matches on both sides):
+
+  ```bash
+  etheraudio sends | diff ~/Desktop/ea-before-sends.txt -; etheraudio routes | diff ~/Desktop/ea-before-routes.txt -; etheraudio status | grep -i -E "driver|device"
+  ```
+
+  Pass: no difference in sends and routes (counters and "last seen" times
+  may differ), the driver is connected and in sync. `etheraudio device`
+  shows the same counts as `~/Desktop/ea-before-device.txt` (the device may
+  show 64 x 64 for a few seconds after the install, then the saved counts).
+
+- [ ] The app moved its preferences once:
+
+  ```bash
+  defaults read org.fnlm.etheraudio.app; log show --last 10m --predicate 'process == "EtherAudio"' | grep -i "moved settings\|routing window data\|login item"
+  ```
+
+  Pass: `LegacyDataMigrated = 1`, the window frame and
+  `LoginItemRegisteredPath = "/Applications/EtherAudio.app"`. The log
+  shows "moved settings from church.thebarn.etheraudio.app". The routing
+  window opens where you left it, with the same devices collapsed, and the
+  menu shows Open at Login checked.
+
+- [ ] Choose EtherAudio again where it was used: System Settings > Sound
+      (output and input), your DAW or OBS, Audio MIDI Setup's speaker
+      setup. Pass: EtherAudio is listed once in each, and audio plays
+      after choosing it. (Apps remember the device by its UID, which
+      changed; this is the expected one-time step.)
+
+- [ ] Login items and background items:
+
+  ```bash
+  sudo sfltool dumpbtm > ~/Desktop/ea-btm-after.txt; grep -n -i -B2 -A12 etheraudio ~/Desktop/ea-btm-after.txt | head -n 120
+  ```
+
+  Then open System Settings > General > Login Items. Record: how many
+  "EtherAudio" entries are under Open at Login, whether `sfltool` still
+  lists an item with identifier `church.thebarn.etheraudio.app`, and
+  whether "etheraudiod" is listed once under Allow in the Background
+  (with `org.fnlm.etheraudio.engine`, the old daemon item gone).
+
+- [ ] Log out and back in (or restart). Pass: one EtherAudio icon in the
+      menu bar and the routing window does not open by itself. Then:
+
+  ```bash
+  log show --last 10m --predicate 'process == "EtherAudio"' | grep -i "another copy\|login item"
+  ```
+
+  If it shows "started as a login item while another copy runs", both
+  entries start the app: note it in A9.
+
+- [ ] If two EtherAudio entries were listed under Open at Login: select
+      each and click the minus button, then turn on Open at Login in the
+      EtherAudio menu, log out and back in. Pass: one entry, one icon after
+      login. Record whether this manual step was needed.
+
+- [ ] One engine runs:
+
+  ```bash
+  pgrep -l etheraudiod; ls /Library/LaunchDaemons | grep -i etheraudio
+  ```
+
+  Pass: one `etheraudiod` process and one plist
+  (`org.fnlm.etheraudio.engine.plist`). Repeat this check after any later
+  reinstall.
+
+- [ ] Going back to an older build, if this upgrade goes wrong: do **not**
+      install the older pkg over this one. Older pkgs know only the old
+      names and would leave two engines running (both start at every boot
+      and fight over the same ports). First run this version's **Uninstall
+      EtherAudio** from its disk image (answer no to "Delete the settings
+      and logs as well?"), then install the older pkg, then check
+      `pgrep -l etheraudiod` lists one process. Note it in A9.
+
 ### A3. Icons and the menu bar app (spec item 3)
+
+What the icon should look like (new icon package in 0.0.2-alpha.5): the
+colour braid (a figure eight lying down, teal to violet to amber) on a
+dark midnight-blue gradient, in the rounded square that macOS gives every
+app icon, with a little margin and a soft shadow around it, like the other
+apps in the Dock. There must be no dark bars at the left and right edges
+(the old icon had them), and no sharp square corners. Sharp corners mean
+the build fell back to `iconutil` (no Xcode 26 or later): `build.sh` then
+printed "note: actool not found" or "actool could not compile"; note it and
+rebuild with Xcode. On macOS 26 or later the icon also follows the dark
+and tinted icon styles (System Settings > Appearance, icon style).
 
 - [ ] Audio MIDI Setup (`open -a "Audio MIDI Setup"`): **EtherAudio** shows
       64 outputs and 64 inputs at 48,000 Hz, with the EtherAudio icon (not
-      the generic one).
-- [ ] `/Applications/EtherAudio.app` shows the EtherAudio icon in Finder and
-      in "About EtherAudio" (menu bar menu), which reads "EtherAudio",
-      "0.0.2-alpha.2" and mentions The Barn Church and MPL-2.0.
+      the generic one) as described above.
+- [ ] The build used actool (the staged copy that A2 left):
+      `plutil -extract CFBundleIconName raw dist/root.noindex/Applications/EtherAudio.app/Contents/Info.plist`
+      prints `AppIcon`, and
+      `ls dist/root.noindex/Applications/EtherAudio.app/Contents/Resources/`
+      lists `Assets.car` and `AppIcon.icns`.
+- [ ] `/Applications/EtherAudio.app` shows the EtherAudio icon (as described
+      above) in Finder (also in Get Info and Quick Look) and in "About
+      EtherAudio" (menu bar menu), which reads "EtherAudio",
+      "0.0.2-alpha.5", the copyright line for Friday Night Light Ministries, Inc. and MPL-2.0.
 - [ ] The menu bar icon is the braid (a figure eight lying down), not a
       waveform or a warning triangle. Check it in a light and a dark menu
       bar (System Settings > Appearance: Light, then Dark) and when the menu
@@ -221,7 +410,7 @@ the upgrade). Keep a Terminal open in the `etheraudio` folder.
       (check Login Items > Allow in the Background)". Switch it back on.
       Pass: within about 10 seconds the menu shows the engine running. If it
       does not, run
-      `sudo launchctl kickstart -k system/church.thebarn.etheraudio.engine`
+      `sudo launchctl kickstart -k system/org.fnlm.etheraudio.engine`
       and note that it was needed.
 
 ### A4. Channel counts (spec item 4)
@@ -255,7 +444,7 @@ the upgrade). Keep a Terminal open in the `etheraudio` folder.
 - [ ] Restart the engine with unchanged counts:
 
   ```bash
-  sudo launchctl kickstart -k system/church.thebarn.etheraudio.engine
+  sudo launchctl kickstart -k system/org.fnlm.etheraudio.engine
   ```
 
   Pass: no "Audio device has not picked up the change" line in the menu
@@ -468,8 +657,8 @@ volunteer gets it. Do not use a service machine.
   macos/packaging/build.sh
   ```
 
-  It ends with `download for other Macs: .../dist/EtherAudio-0.0.2-alpha.2.dmg`.
-- [ ] Send `dist/EtherAudio-0.0.2-alpha.2.dmg` to the other Mac by AirDrop
+  It ends with `download for other Macs: .../dist/EtherAudio-0.0.2-alpha.5.dmg`.
+- [ ] Send `dist/EtherAudio-0.0.2-alpha.5.dmg` to the other Mac by AirDrop
       or a download link (not a USB stick), so macOS treats it like a real
       download.
 - [ ] On the other Mac, double-click the disk image. The window shows four
@@ -485,17 +674,288 @@ volunteer gets it. Do not use a service machine.
       (System Settings > Appearance) if you can.
 - [ ] After the install: the EtherAudio icon is in the menu bar, the menu
       does not say "Engine not running", and the EtherAudio device is in
-      Audio MIDI Setup.
+      Audio MIDI Setup. In a new Terminal window, `etheraudio status`
+      works (the installer put the command in `/usr/local/bin`, and made
+      that folder if the Mac had none).
 - [ ] Double-click Uninstall EtherAudio on the disk image. Answer `n`: it
       says "Nothing was removed." Double-click it again, answer `y`, then
       press Return to keep the settings, and enter the password. The menu
-      bar icon, `/Applications/EtherAudio.app` and the EtherAudio device
-      in Audio MIDI Setup are gone.
+      bar icon, `/Applications/EtherAudio.app`, the EtherAudio device
+      in Audio MIDI Setup and `/usr/local/bin/etheraudio` are gone, and
+      `/usr/local/bin` itself is still there.
 - [ ] Double-click Uninstall EtherAudio once more. It lists the kept
       settings and logs and asks only "Delete the leftover settings and
       logs?". Answer `y` and enter the password. Sound on the Mac does not
       stop, and `/Library/Application Support/EtherAudio` and
       `/Library/Logs/EtherAudio` are gone.
+
+### A8c. With a real Dante device (X32 or Wing with a Dante card, about 1 hour)
+
+This is the setup of the first field test: audio from EtherAudio into a
+console's Dante card (X32 with X-DANTE, or Wing with WING-DANTE) in AES67
+mode, through a switch. Use a MacBook or the Mac mini with 0.0.2-alpha.5 or later
+installed, wired (not Wi-Fi). Dante Virtual Soundcard may stay installed;
+one item below checks it.
+
+- [ ] Network first, per docs/NETWORK-SETUP.md: on the switch, IGMP
+      snooping with a querier (or snooping off on a small audio-only
+      switch), **Block Unknown Multicast off** on NETGEAR Plus switches
+      such as the GS908E, Energy Efficient Ethernet off. Record the switch
+      model and these three settings.
+- [ ] Dante Controller, the card: AES67 mode on (Device View > AES67
+      Config, reboot the card), "Enable Sync to External" on (the card
+      follows the console), and **Latency 5 ms** for now (Device View >
+      Latency). Record the card's firmware version, its latency as found
+      (often 1 ms), and the device Dante Controller shows as clock leader.
+- [ ] EtherAudio Settings: Clock role **Automatic**; Delay at the
+      receiving device 5 ms (`etheraudio latency playout 5`).
+- [ ] Clock. Within about 30 seconds the routing page's clock pill says
+      "Clock: locked to network leader" and there is no amber clock banner,
+      or only "Following the network clock leader, but no delay measurement
+      yet" (some Dante leaders never answer; audio still stays in step).
+      Then:
+
+  ```bash
+  etheraudio status | tee ~/Desktop/ea-dante-clock.txt
+  ```
+
+  Pass: the clock is a follower and locked, the leader address is the
+  Dante leader's, and "delay requests sent" grows. "clock steps" is
+  normally **1**: the Dante leader's time is never within 1 ms of this
+  Mac's own, so EtherAudio steps its clock once when it first locks.
+  Write the number down; it must not grow after this. Record whether
+  "delay replies" and "delay measurements" stay at 0.
+- [ ] EtherAudio to Dante at 5 ms: subscribe the card's inputs to an
+      EtherAudio send in Dante Controller and play music for 5 minutes.
+      Pass: clean, no static, no dropout. If not, stop here and send the
+      files listed at the end of this section; 2 ms will not do better.
+- [ ] EtherAudio to Dante at 2 ms: set the card's latency to **2 ms** and
+      EtherAudio's Delay at the receiving device to 2 ms (`etheraudio
+      latency playout 2`). Play music for **20 minutes**. Pass: clean the
+      whole time, no static, no dropout. Afterwards, `etheraudio status`:
+      "clock steps" the same number as written down above (no step after
+      the first lock) and "sent late" not shown (or only a handful).
+- [ ] Latency margin: set the card's latency to **1 ms** for 5 minutes.
+      Record whether it stays clean. This is untested, and the result
+      decides what docs/NETWORK-SETUP.md says about 1 ms. Then put the
+      card back to 2 ms if the 2 ms run passed, else 5 ms.
+- [ ] Dante to EtherAudio: an AES67 multicast flow from the card, routed
+      to 2 inputs, receive buffer 5 ms, 10 minutes. Pass: clean, the route
+      stays "Receiving" with no "arrives too late or too early" warning.
+- [ ] Warnings show and clear. Each takes a minute; check the routing page
+      banner, Settings > Clock and the menu bar menu ("Clock warning: ...")
+      every time:
+  - Clock role "Always lead (only when every device is EtherAudio)": the
+    banner says "Another clock leader is on the network. Set Clock role to
+    Automatic." Set it back to Automatic: the banner goes away.
+  - Unplug the Dante leader's cable for 10 seconds: "The network clock
+    leader stopped sending time messages." Plug it back: EtherAudio locks
+    again by itself and the banner clears. Record whether the audio came
+    back without touching anything.
+- [ ] Dante Virtual Soundcard on the same Mac: start DVS, then restart only
+      the EtherAudio engine
+      (`sudo launchctl kickstart -k system/org.fnlm.etheraudio.engine`).
+      Pass: EtherAudio still locks to the Dante leader (the "no delay
+      measurement yet" warning may show: DVS opened the ports first and
+      may get the leader's unicast answers), **and** Dante Controller
+      still shows DVS as synced to the leader (Clock Status tab), so
+      EtherAudio does not disturb DVS. Leave the config setting
+      `ptp.unicast_replies` off (the default) for this. If instead the
+      banner says "PTP is off: UDP port 319 is in use by another program",
+      record that, quit DVS, and check that EtherAudio locks within about
+      10 seconds without a restart.
+- [ ] If anything above failed: send `~/Desktop/ea-dante-clock.txt`, the
+      output of `curl -s http://127.0.0.1:47800/api/v1/status` taken right
+      at a dropout, and `/Library/Logs/EtherAudio/etheraudiod.log`.
+
+### A8d. Clock simulator acceptance run (Mac mini alone, about 45 minutes)
+
+This proves the clock fixes without Dante gear. `tools/ptp-leader-sim`
+plays a Dante-like clock leader whose clock runs 20 ppm fast or slow
+against the Mac, and it measures when EtherAudio's audio packets arrive.
+Everything runs on loopback with test ports, a test API port (47861) and a
+throw-away config, so the installed EtherAudio keeps running untouched.
+Do not run the simulator on 319/320 or on a real network interface.
+
+- [ ] Build once:
+
+  ```bash
+  cargo build --release -p ea-engine -p ptp-leader-sim
+  ```
+
+- [ ] Four runs of 10 minutes each (`tools/ptp-leader-sim/acceptance-run.sh
+      RESP PPM`). `none` is the Dante leader that never answers delay
+      requests; `unicast` is the leader whose answers Dante Virtual
+      Soundcard could take (here the engine opens the ports first, so it
+      gets them). The simulated leader's time starts 250 ms away from the
+      Mac's own, as a real Dante leader's does, so the engine steps its
+      clock once when it first locks:
+
+  ```bash
+  for run in "multicast 20" "multicast -20" "unicast 20" "none -20"; do
+    tools/ptp-leader-sim/acceptance-run.sh $run 600 | tee -a ~/Desktop/ea-acceptance.txt
+  done
+  ```
+
+  Each run prints a report every minute, a "final:" report, then the
+  engine's own counts and log lines. Pass, for each run:
+  - final report: `role "follower" locked true` and `epoch changes 0`;
+  - `offset` within plus or minus 100,000 ns (100 µs); with `none`, the
+    warning "Following the network clock leader, but no delay measurement
+    yet" is expected, with the others no warning;
+  - send age p50 and p99 between 0.25 and 0.6 ms;
+  - `engine: sent late 0, clock steps 1`, and the "engine log:" lines
+    show exactly one "ptp: stepping clock" and one "clock: stepped" line
+    (by about 250 ms, the first lock, within the first 15 seconds) and no
+    other;
+  - late at 2 ms and at 3 ms: each under 0.1%. The simulator's own
+    receiver is not a real-time thread, so on a Mac doing other work a few
+    single packets can arrive late at the simulator (a large "max") while
+    the engine reports "sent late 0". A late fraction that grows from one
+    minute's report to the next is a failure.
+
+  Measured on the Mac mini (M4) with 45-second runs while building this
+  checklist: `none 20` p50 0.4 ms, p99 0.4 ms, late at 2 ms 0.01%;
+  `unicast -20` p50 0.3, p99 0.4, late at 2 ms 0.02% (single packets up
+  to 7.8 ms late at the simulator); `multicast 20` (30 s) p50 0.3, p99 0.4,
+  max 0.68 ms, nothing late, sent late 0. All locked with no clock
+  steps (those runs started the leader at the Mac's own time; the
+  250 ms start and its one step were added afterwards and are covered by
+  the engine test `one_step_at_first_lock_then_none`).
+- [ ] A short run while the Mac is busy (for example during the A8 load
+      test or a big Xcode build): `tools/ptp-leader-sim/acceptance-run.sh
+      multicast 20 120`. Record the late percentages at 1 and 2 ms.
+
+### A10. Network protection (new in 0.0.2-alpha.5, about 1 hour, needs sudo)
+
+Run this on the installed engine (it runs as root, which the IGMP
+sockets need), wired, after A2 installed 0.0.2-alpha.5. `en0` below is
+the Mac mini's built-in port; on a MacBook use the adapter's name
+(`etheraudio interface`). tcpdump shows only what this Mac sends and
+receives. Keep the output: add `| tee -a ~/Desktop/ea-network.txt` to the
+`etheraudio` and `tcpdump` commands below, or paste it into that file.
+
+A10.1 Network check
+
+- [ ] `etheraudio network`. Pass: the Adapter line names the port
+      (Mac mini: "Built-in Ethernet", Broadcom; a USB adapter: its maker,
+      model and USB speed, and how many hubs are in between); Link "1000
+      Mbit/s, full duplex, MTU 1500"; Querier and Refresh lines in plain
+      words; Markings "aes67"; Firewall matches System Settings, Network,
+      Firewall; Findings sorted worst first, each with a fix.
+- [ ] `etheraudio --json network | grep -E '"raw_socket"|"router_alert"'`.
+      Pass: `"raw_socket": "ok"` and `"router_alert": true`. If it says
+      "unavailable", copy the `raw_socket_error` line: the querier and the
+      refresh cannot work on this Mac.
+- [ ] The routing page, Status tab, Network check card shows the same
+      facts and findings. `etheraudio status` has a "Network: querier ...,
+      refresh ..., markings aes67" line.
+- [ ] Firewall: turn the macOS firewall on (System Settings, Network,
+      Firewall). Within a minute (open the Status tab, or run `etheraudio
+      network`) the Firewall line says "on", and because this alpha is
+      not signed with a developer certificate, a "Network warning: The
+      macOS firewall is on and may block EtherAudio..." line appears (the
+      routing page banner, the menu bar menu and `etheraudio status`).
+      Record whether audio from the X-DANTE still arrives and whether
+      macOS asked anything. Then in Options add etheraudiod (in
+      /Library/Application Support/EtherAudio) with **Allow incoming
+      connections**: within a minute the line says "on, allows
+      EtherAudio" and the warning clears. In Options turn on **Block all incoming connections**: within a
+      minute an amber network banner appears in the routing page, the
+      Network pill turns amber, the menu bar menu shows a "Network
+      warning: The macOS firewall blocks all incoming connections..."
+      line and `etheraudio status` a "Network warning:" line. Turn the
+      option and the firewall back to how they were: the warnings clear
+      within about a minute.
+
+A10.2 Querier and refresh in a capture
+
+Have audio running: a send enabled (EtherAudio sends multicast) or a
+route receiving a multicast source.
+
+- [ ] Network **with** a querier (the switch's querier on, or a router
+      that queries):
+
+  ```bash
+  sudo tcpdump -i en0 -n -v igmp -c 40
+  ```
+
+  Pass: queries from the switch's address arrive (`igmp query v2` or
+  `v3`), and none come from this Mac's address. `etheraudio network`:
+  Querier "Another IGMP querier is active: ...", Refresh "Not needed".
+  Reports from this Mac (answers to the switch, sent by macOS) are normal.
+- [ ] Network **without** a querier (on the GS908E: IGMP snooping on, no
+      querier; or turn the switch's querier off). Restart the engine so it
+      listens afresh, and delete the remembered sighting of the switch's
+      querier first, or EtherAudio stays off for 24 hours on purpose:
+
+  ```bash
+  sudo rm -f "/Library/Application Support/EtherAudio/network-state.json"; sudo launchctl kickstart -k system/org.fnlm.etheraudio.engine
+  ```
+
+  ```bash
+  sudo tcpdump -i en0 -n -v igmp
+  ```
+
+  Pass, within about 2 minutes 30 seconds: two `igmp query v2` from this
+  Mac's address to 224.0.0.1, 15 s apart, then one every 60 s; each shows
+  `ttl 1` and `options (RA)` (Router Alert). About 11 s after each query,
+  `igmp v2 report` from this Mac for each group it receives (239.69.x.x),
+  224.0.1.129 (clock) and 239.255.255.255 (announcements). There is never
+  an `igmp leave`. `etheraudio network`: Querier "No other IGMP querier
+  was heard. EtherAudio is the backup querier", Refresh active. Stop
+  tcpdump with Ctrl-C.
+- [ ] `etheraudio network querier off`: the queries stop at once (no new
+      query from this Mac for 2 minutes); the reports go on every 60 s.
+      `etheraudio network querier auto` brings the queries back after the
+      listen time.
+- [ ] Turn the switch's querier back on. Pass: if the switch's address
+      is lower than the Mac's, EtherAudio stops querying at its first
+      query; if it is higher, the switch stops querying instead (the
+      usual IGMP rule). Record which happened. Either way there is
+      exactly one querier.
+- [ ] The snooping test that matters (GS908E, X-DANTE in AES67 mode, as
+      in A8c; switch querier off, snooping on, Block Unknown Multicast
+      off): route a Dante flow to EtherAudio and play for 15 minutes.
+      Pass: it never stops. Then `etheraudio network querier off` and
+      `etheraudio network refresh off` and play 10 more minutes: record
+      whether it stops (and after how long), and whether the network
+      check then shows "Audio from ... stopped ... after it started ...
+      That may be a switch that forgets multicast". Turn both back on
+      (`querier auto`, `refresh on`): it plays again within about 2
+      minutes. If the stream never stops with both off, this switch keeps
+      memberships without a querier; record that.
+
+A10.3 Priority markings in a capture
+
+- [ ] Audio, default markings (a send to 239.69.x.x running):
+
+  ```bash
+  sudo tcpdump -i en0 -n -v -c 5 'udp and src host '"$(ipconfig getifaddr en0)"' and dst net 239.69.0.0/16'
+  ```
+
+  Pass: each line shows `tos 0x88`.
+- [ ] `etheraudio network qos dante`, then the same capture. Pass: `tos
+      0xb8`, with no restart and no dropout heard.
+- [ ] Clock packets from this Mac (as follower it sends delay requests on
+      port 319):
+
+  ```bash
+  sudo tcpdump -i en0 -n -v -c 6 'src host '"$(ipconfig getifaddr en0)"' and (udp port 319 or udp port 320)'
+  ```
+
+  Pass: `tos 0xb8`. Then `etheraudio network qos dante_cs7` and capture
+  again: port 319 shows `tos 0xe0`, port 320 (if any) `tos 0xb8`.
+- [ ] What the Dante device itself marks (with the X-DANTE in the A8c
+      setup): `sudo tcpdump -i en0 -n -v -c 10 'src host X.X.X.X'` with the
+      card's address. Record the `tos` of its audio (port 5004 or its
+      flow's port) and of its clock packets (319 and 320), and the card's
+      Dante firmware version (Dante Controller, Device View, Status). Audio
+      `0x88` with clock `0xb8` (Dante firmware 4.x) matches `aes67`; audio
+      `0xb8` with clock `0xe0` (3.x) matches `dante_cs7`. No documented
+      Dante firmware sends what `dante` does (all `0xb8`).
+- [ ] Set the markings back: `etheraudio network qos aes67` (or keep the
+      profile that matches, if the switch is set up for Dante).
 
 ### A9. Results
 
@@ -506,7 +966,10 @@ Copy this table into your reply and fill it in.
 | A1 tests, load test numbers | | |
 | A1 driver build, warnings as errors, libASPL warnings | | |
 | A2 upgrade: send kept, loop route Receiving | | |
-| A3 icons (device, app, menu bar light/dark), menu | | |
+| A2b upgrade over the old-identifier build: old daemon, plist and receipt gone; settings, window frame, collapse choices and Open at Login kept | | |
+| A2b apps had to choose EtherAudio again (which); device counts right after the install | | |
+| A2b login items: EtherAudio entries before/after, old item still in sfltool, manual step needed, routing window opened at login | | |
+| A3 icons (device, app: braid on midnight, rounded, no side bars; menu bar light/dark), menu | | |
 | A4 128 x 32 without restarting coreaudiod, time taken | | |
 | A4 engine restart, no "not picked up" warning | | |
 | A4 production app follows size change | | |
@@ -525,11 +988,24 @@ Copy this table into your reply and fill it in.
 | A8 CPU / memory at 256 x 256 (Mac mini, M1 Pro) | | |
 | A8 IGMP snooping on the switch? | | |
 | A8b other Mac: disk image icon and items, Gatekeeper message, installer pages, uninstall | | |
+| A8c Dante: switch model and IGMP / Block Unknown Multicast / EEE settings; card firmware; clock leader | | |
+| A8c Dante: clock locked, delay replies and measurements (0 or growing), clock steps at lock (normally 1) and after 20 minutes (unchanged) | | |
+| A8c Dante: latency found on the card; 5 minutes at 5 ms clean; 20 minutes at 2 ms clean; 1 ms clean? | | |
+| A8c Dante to EtherAudio 10 minutes; warnings show and clear; DVS on the same Mac | | |
+| A8d simulator: epoch changes, offset, send age p50/p99, late at 2 and 3 ms, per run | | |
+| A10.1 network check: adapter, link, firewall lines right; raw_socket ok; firewall warning shows and clears (banner, menu, status) | | |
+| A10.2 with a querier: none from this Mac; without: queries with ttl 1 and RA, reports, no leave; querier off stops them | | |
+| A10.2 switch querier back on: who stopped (EtherAudio or the switch) | | |
+| A10.2 GS908E: stream with querier auto 15 min clean; with querier and refresh off, stopped after (time) or never | | |
+| A10.3 markings: audio 0x88, then 0xb8 with dante; clock 0xb8, 0xe0 on 319 with dante_cs7; what the X-DANTE marks (audio, 319, 320) | | |
 
 Send back with the table: `~/Desktop/ea-cmake.log`,
 `~/Desktop/ea-driver-build.log`, `~/Desktop/ea-dante-streams.json`,
 `~/Desktop/ea-sample-32x32.txt` (and `~/Desktop/ea-32x32.trace` if you
-recorded one), and the section B9 files (status JSON, driver log, engine
+recorded one), `~/Desktop/ea-dante-clock.txt`, `~/Desktop/ea-acceptance.txt`,
+`~/Desktop/ea-network.txt`, `~/Desktop/ea-upgrade.txt`,
+`~/Desktop/ea-btm-before.txt` and `~/Desktop/ea-btm-after.txt`,
+and the section B9 files (status JSON, driver log, engine
 log).
 
 ## Troubleshooting
@@ -546,11 +1022,11 @@ Keep it switched on. After switching it back on, the menu should show the
 engine running within about 10 seconds; if not:
 
 ```bash
-sudo launchctl kickstart -k system/church.thebarn.etheraudio.engine
+sudo launchctl kickstart -k system/org.fnlm.etheraudio.engine
 ```
 
 ```bash
-sudo launchctl print system/church.thebarn.etheraudio.engine | grep -E "state|pid"
+sudo launchctl print system/org.fnlm.etheraudio.engine | grep -E "state|pid"
 ```
 
 Pass: `state = running` and a pid. If it still does not run, send
@@ -710,7 +1186,7 @@ Open Terminal and run these one at a time.
 - [ ] The engine runs:
 
   ```bash
-  sudo launchctl print system/church.thebarn.etheraudio.engine | grep -E "state|pid"
+  sudo launchctl print system/org.fnlm.etheraudio.engine | grep -E "state|pid"
   ```
 
   Pass: `state = running` and a pid.
@@ -722,18 +1198,20 @@ Open Terminal and run these one at a time.
   ```
 
   Pass: JSON that includes `"version":"` and the version you built
-  (0.0.1, or 0.0.2-alpha.2 for the 0.0.2 branch). If it fails: send
+  (0.0.1, or 0.0.2-alpha.5 for the 0.0.2 branch). If it fails: send
   `/Library/Logs/EtherAudio/etheraudiod.log`.
 
-- [ ] Build the CLI (the installer does not include it yet):
+- [ ] The command-line tool (installed by the step above and by the
+      installer; do not build or copy it by hand, which would replace the
+      signed copy):
 
   ```bash
-  cargo build --release -p ea-cli && sudo mkdir -p /usr/local/bin && sudo cp target/release/etheraudio /usr/local/bin/
+  which etheraudio && etheraudio status
   ```
 
-  ```bash
-  etheraudio status
-  ```
+  Pass: `/usr/local/bin/etheraudio`, then the status. If `which` prints
+  nothing: send the output of `ls -l /usr/local/bin` and
+  `pkgutil --files org.fnlm.etheraudio.pkg | grep etheraudio$`.
 
 ### B4. Is the driver loaded? (the biggest unknown)
 
@@ -763,7 +1241,7 @@ Open Terminal and run these one at a time.
 - [ ] The driver connected to the engine:
 
   ```bash
-  log show --last 10m --info --predicate 'subsystem == "church.thebarn.etheraudio.driver"'
+  log show --last 10m --info --predicate 'subsystem == "org.fnlm.etheraudio.driver"'
   ```
 
   Pass: `engine link: connected to engine region`.
@@ -827,7 +1305,7 @@ EtherAudio and no reselecting the device in any app.
 - [ ] Restart the engine:
 
   ```bash
-  sudo launchctl kickstart -k system/church.thebarn.etheraudio.engine
+  sudo launchctl kickstart -k system/org.fnlm.etheraudio.engine
   ```
 
 - [ ] Restart Core Audio (audio in all apps cuts out for a moment):
@@ -914,7 +1392,7 @@ etheraudio status --json > ~/Desktop/ea-status.json
 ```
 
 ```bash
-log show --last 1h --info --predicate 'subsystem == "church.thebarn.etheraudio.driver"' > ~/Desktop/ea-driver.log
+log show --last 1h --info --predicate 'subsystem == "org.fnlm.etheraudio.driver"' > ~/Desktop/ea-driver.log
 ```
 
 ```bash

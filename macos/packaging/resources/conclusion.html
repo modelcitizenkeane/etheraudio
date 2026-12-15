@@ -31,6 +31,12 @@
 <p>The EtherAudio icon, a sideways figure eight, is in the menu bar at the top right of the screen. Click it for the status, the device channels and <b>Open Routing</b>. EtherAudio normally opens by itself when you log in. If it does not, open EtherAudio from Applications and turn on <b>Open at Login</b> in its menu.</p>
 <p>If the menu says &ldquo;Engine not running&rdquo;, open System Settings &gt; General &gt; Login Items and turn on <b>etheraudiod</b> under Allow in the Background.</p>
 
+<h2>Installed over an earlier test version?</h2>
+<p>If this Mac already had EtherAudio (any earlier version, including the test builds called 0.0.2-alpha.3 and 0.0.2-alpha.4), choose EtherAudio again in Sound settings and in each app that used it. The audio device has a new internal name, so they forget it once. Your sends, routes and presets are kept. Where EtherAudio is still chosen, there is nothing to change (a late test copy called 0.0.2-alpha.4 may already have used the new name).</p>
+
+<h2>For Terminal</h2>
+<p>The installer also added the <code>etheraudio</code> command. In a new Terminal window, type <code>etheraudio status</code> to see the status, or <code>etheraudio help</code> for everything else it can do.</p>
+
 <h2>How to uninstall</h2>
 <p>Double-click <b>Uninstall EtherAudio</b> on the EtherAudio disk image. It says what it removes and asks before it removes anything.</p>
 <p>Without the disk image, paste this into Terminal:<br>

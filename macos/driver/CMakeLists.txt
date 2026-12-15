@@ -65,14 +65,14 @@ if(EA_WARNINGS_AS_ERRORS)
 endif()
 
 # Identifiers (docs/SPEC.md §2, §4). EA_VERSION is the full version string
-# (e.g. 0.0.2-alpha.2: CFBundleShortVersionString, kVersion); CFBundleVersion
+# (e.g. 0.0.2-alpha.5: CFBundleShortVersionString, kVersion); CFBundleVersion
 # takes the numeric part.
 set(EA_VERSION "${EA_VERSION_STRING}")
 set(EA_BUNDLE_VERSION "${PROJECT_VERSION}")
 set(EA_DRIVER_NAME "EtherAudio")
 set(EA_DRIVER_EXECUTABLE "EtherAudio")
-set(EA_DRIVER_BUNDLE_ID "church.thebarn.etheraudio.driver")
-set(EA_MACH_SERVICE "church.thebarn.etheraudio.engine.shm")
+set(EA_DRIVER_BUNDLE_ID "org.fnlm.etheraudio.driver")
+set(EA_MACH_SERVICE "org.fnlm.etheraudio.engine.shm")
 # Fixed CFPlugIn factory UUID of EtherAudio.driver. Never change it: the HAL
 # and users' Audio MIDI Setup state are keyed on it.
 set(EA_DRIVER_FACTORY_UUID "0F05E42C-4E7C-4DCD-97DA-3C1459AB0BEA")
@@ -176,33 +176,84 @@ set_target_properties(EtherAudio PROPERTIES
   VISIBILITY_INLINES_HIDDEN ON
 )
 
-# Device icon (SPEC 9.1, 12.9): DeviceIcon.icns from the brand kit's
-# AppIcon.appiconset (finished PNGs, iconutil names; Contents.json left out),
-# copied into EtherAudio.driver/Contents/Resources/. Without the kit the
+# Device icon (SPEC 9.1, 12.9): DeviceIcon.icns from the icon package,
+# EtherAudio-Icon-Package/, copied into EtherAudio.driver/Contents/Resources/.
+# cmake/make-device-icon.cmake compiles the Icon Composer file EtherAudio.icon
+# with actool (Xcode 26 or later) the way macos/app/build-app.sh does and uses
+# the rounded AppIcon.icns it generates; without actool (command line tools
+# only, or EA_ACTOOL set empty) it runs iconutil on AppIcon.appiconset (PNGs
+# with iconutil names; Contents.json left out). Without the package the
 # bundle has no icon and the build still succeeds.
-set(EA_APPICONSET "${CMAKE_CURRENT_LIST_DIR}/../../EtherAudio-Brand-Kit/AppIcon.appiconset")
+set(EA_ICON_PACKAGE "${CMAKE_CURRENT_LIST_DIR}/../../EtherAudio-Icon-Package")
+set(EA_ICON_FILE "${EA_ICON_PACKAGE}/EtherAudio.icon")
+set(EA_APPICONSET "${EA_ICON_PACKAGE}/AppIcon.appiconset")
+if(NOT DEFINED EA_ACTOOL)
+  set(_ea_actool "")
+  find_program(EA_XCRUN xcrun)
+  if(EA_XCRUN)
+    execute_process(COMMAND "${EA_XCRUN}" --find actool
+                    OUTPUT_VARIABLE _ea_actool OUTPUT_STRIP_TRAILING_WHITESPACE
+                    ERROR_QUIET RESULT_VARIABLE _ea_rc)
+    if(NOT _ea_rc EQUAL 0)
+      set(_ea_actool "")
+    endif()
+  endif()
+  set(EA_ACTOOL "${_ea_actool}" CACHE FILEPATH
+      "actool for the layered device icon (empty: iconutil fallback)")
+endif()
 if(EXISTS "${EA_APPICONSET}")
   find_program(EA_ICONUTIL iconutil)
   if(EA_ICONUTIL)
     file(GLOB _ea_icon_pngs "${EA_APPICONSET}/*.png")
-    set(_ea_iconset "${CMAKE_CURRENT_BINARY_DIR}/DeviceIcon.iconset")
+    file(GLOB_RECURSE _ea_icon_layers "${EA_ICON_FILE}/*")
     set(_ea_icns "${CMAKE_CURRENT_BINARY_DIR}/DeviceIcon.icns")
+    set(_ea_icon_script "${CMAKE_CURRENT_LIST_DIR}/cmake/make-device-icon.cmake")
     add_custom_command(OUTPUT "${_ea_icns}"
-      COMMAND ${CMAKE_COMMAND} -E rm -rf "${_ea_iconset}"
-      COMMAND ${CMAKE_COMMAND} -E make_directory "${_ea_iconset}"
-      COMMAND ${CMAKE_COMMAND} -E copy ${_ea_icon_pngs} "${_ea_iconset}/"
-      COMMAND "${EA_ICONUTIL}" -c icns "${_ea_iconset}" -o "${_ea_icns}"
-      DEPENDS ${_ea_icon_pngs}
-      COMMENT "Building DeviceIcon.icns from the brand kit"
+      COMMAND ${CMAKE_COMMAND}
+              "-DICON=${EA_ICON_FILE}"
+              "-DAPPICONSET=${EA_APPICONSET}"
+              "-DOUT=${_ea_icns}"
+              "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/DeviceIcon.work"
+              "-DACTOOL=${EA_ACTOOL}"
+              "-DICONUTIL=${EA_ICONUTIL}"
+              "-DMIN_MACOS=${CMAKE_OSX_DEPLOYMENT_TARGET}"
+              -P "${_ea_icon_script}"
+      DEPENDS ${_ea_icon_pngs} ${_ea_icon_layers} "${_ea_icon_script}"
+      COMMENT "Building DeviceIcon.icns from the icon package"
       VERBATIM
     )
     target_sources(EtherAudio PRIVATE "${_ea_icns}")
     set_source_files_properties("${_ea_icns}" PROPERTIES MACOSX_PACKAGE_LOCATION Resources)
+    if(EA_ACTOOL)
+      message(STATUS "EtherAudio driver: device icon from EtherAudio.icon with ${EA_ACTOOL}")
+    else()
+      message(STATUS "EtherAudio driver: actool not found (no Xcode 26 or later); the device "
+                     "icon is made with iconutil from AppIcon.appiconset, a square without "
+                     "the rounded macOS shape")
+    endif()
+    if(EA_DRIVER_BUILD_TESTS)
+      # The script on its own: the iconutil fallback always, and actool's
+      # rounded icon when actool was found (it must not fall back then).
+      add_test(NAME driver_device_icon_fallback
+        COMMAND ${CMAKE_COMMAND} "-DICON=${EA_ICON_FILE}" "-DAPPICONSET=${EA_APPICONSET}"
+                "-DOUT=${CMAKE_CURRENT_BINARY_DIR}/test-icon/fallback.icns"
+                "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/test-icon/fallback.work"
+                "-DACTOOL=" "-DICONUTIL=${EA_ICONUTIL}" -P "${_ea_icon_script}")
+      if(EA_ACTOOL)
+        add_test(NAME driver_device_icon_actool
+          COMMAND ${CMAKE_COMMAND} "-DICON=${EA_ICON_FILE}" "-DAPPICONSET=${EA_APPICONSET}"
+                  "-DOUT=${CMAKE_CURRENT_BINARY_DIR}/test-icon/actool.icns"
+                  "-DWORK=${CMAKE_CURRENT_BINARY_DIR}/test-icon/actool.work"
+                  "-DACTOOL=${EA_ACTOOL}" "-DICONUTIL=${EA_ICONUTIL}"
+                  "-DMIN_MACOS=${CMAKE_OSX_DEPLOYMENT_TARGET}" -DREQUIRE_ACTOOL=ON
+                  -P "${_ea_icon_script}")
+      endif()
+    endif()
   else()
     message(WARNING "iconutil not found: EtherAudio.driver is built without a device icon")
   endif()
 else()
-  message(STATUS "EtherAudio driver: no brand kit iconset, building without a device icon")
+  message(STATUS "EtherAudio driver: no icon package, building without a device icon")
 endif()
 
 if(NOT EA_CODESIGN_ID STREQUAL "")

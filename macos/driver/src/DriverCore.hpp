@@ -977,6 +977,11 @@ private:
 /// are only one EA_ZERO_TS_PERIOD apart (the stale write then lands up to
 /// EA_RING_FRAMES ahead of M(now)); PlaybackWriter::Write handles that case
 /// by abandoning a play timeline that has not started yet. RT-safe.
+/// Frames past M(now) the engine may already have sent: it sends packet
+/// [S, S + EA_TX_PACKET_FRAMES) at media time S + EA_TX_PATH_FRAMES
+/// (SPEC 3.1).
+constexpr uint64_t kTxSentAheadFrames = EA_TX_PACKET_FRAMES - EA_TX_PATH_FRAMES;
+
 inline bool PlayWriteTimePlausible(uint64_t media, uint64_t mediaNow) noexcept
 {
     const uint64_t lo = mediaNow > EA_PLAY_VALID_FRAMES ? mediaNow - EA_PLAY_VALID_FRAMES : 0;
@@ -989,7 +994,8 @@ inline bool PlayWriteTimePlausible(uint64_t media, uint64_t mediaNow) noexcept
 /// time through the device clock, drops implausibly timed writes, and starts
 /// a new play timeline on the first write of a new device timeline or
 /// mapping (SPEC 3.1), or on a write that lies entirely before a play
-/// timeline which has not started playing yet. Not thread-safe: used only on
+/// timeline which has not started playing yet (none of its frames can have
+/// been sent: vf > M(now) + kTxSentAheadFrames). Not thread-safe: used only on
 /// the HAL IO path (and in StartIO, which libASPL serialises with it).
 /// RT-safe.
 class PlaybackWriter
@@ -1030,16 +1036,21 @@ public:
             implausible_.fetch_add(1, std::memory_order_relaxed);
             return false;
         }
-        // A play timeline that begins in the future (vf > M(now)) and that
-        // this write lies entirely before was started by a mistimed write
-        // (a stale HAL cycle that passed the plausibility bound): on that
-        // timeline this write could never enter the engine's window, and
-        // neither could any correctly timed write until real time reached
-        // vf. Begin a new play timeline here instead. A timeline that is
-        // already playing has vf <= M(now), so one stray old write can never
-        // tear it down. The driver is the only writer: relaxed is enough.
+        // A play timeline that has not started playing and that this write
+        // lies entirely before was started by a mistimed write (a stale HAL
+        // cycle that passed the plausibility bound): on that timeline this
+        // write could never enter the engine's window, and neither could
+        // any correctly timed write until real time reached vf. Begin a new
+        // play timeline here instead. "Started playing" follows the
+        // engine's send rule: packet [S, S+48) leaves at media time
+        // S + EA_TX_PATH_FRAMES, so by M(now) the engine may have sent
+        // frames up to M(now) + kTxSentAheadFrames. A timeline with vf at or
+        // below that may already be on the wire, so one stray old write can
+        // never tear it down. The driver is the only writer: relaxed is
+        // enough.
         const uint64_t vf = h->play_valid_from.load(std::memory_order_relaxed);
-        const bool futureTimelineSkipped = vf != EA_PLAY_WINDOW_CLOSED && vf > mediaNow &&
+        const bool futureTimelineSkipped = vf != EA_PLAY_WINDOW_CLOSED &&
+                                           vf > mediaNow + kTxSentAheadFrames &&
                                            media + uint64_t(frames) <= vf;
         const bool newTimeline = generation_ != clock.Generation() || mapping_ != mapping ||
                                  futureTimelineSkipped;

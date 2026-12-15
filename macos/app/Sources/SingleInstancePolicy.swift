@@ -31,7 +31,17 @@ struct AppInstance: Equatable {
 enum SingleInstancePolicy {
     /// Distributed notification the quitting copy posts; the running copy
     /// answers it like a reopen from Finder (it shows the routing window).
-    static let reopenNotificationName = "church.thebarn.etheraudio.app.reopen"
+    static let reopenNotificationName = "org.fnlm.etheraudio.app.reopen"
+
+    /// Whether the quitting copy asks the running one to show its routing
+    /// window. Not when macOS started this copy as a login item: two login
+    /// items for the same app (for example one left from the bundle id that
+    /// builds before the rename used, which macOS may keep, SPEC 11) must not
+    /// open the routing window at every login. A launch from Finder or
+    /// Launchpad still shows it.
+    static func shouldShowRunningCopy(launchedAsLoginItem: Bool) -> Bool {
+        !launchedAsLoginItem
+    }
 
     /// True when `a` was launched before `b`. Earlier launch date first;
     /// when a date is missing or the dates are equal, the lower pid first,

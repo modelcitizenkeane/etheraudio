@@ -26,7 +26,7 @@ use socket2::{SockAddr, Socket};
 use crate::net;
 
 /// Frames per transmitted packet (1 ms at 48 kHz, SPEC 5).
-pub const TX_FRAMES_PER_PACKET: u64 = 48;
+pub const TX_FRAMES_PER_PACKET: u64 = ea_core::shm::EA_TX_PACKET_FRAMES as u64;
 
 /// A cell whose contents are mutated by exactly one designated thread.
 ///
@@ -71,6 +71,9 @@ pub struct TxCounters {
     pub skipped: AtomicU64,
     /// Failed sends (`send`, or `sendto` on an unconnected socket).
     pub send_errors: AtomicU64,
+    /// Packets sent one tx wake (1 ms) or more after their send instant
+    /// (the tx thread was held up, or the driver wrote them late), SPEC 7.7.
+    pub late_sends: AtomicU64,
 }
 
 /// A transmit socket as the tx thread uses it: connected to the stream's
@@ -115,6 +118,9 @@ struct TxSocketState {
     dest: Option<SocketAddrV4>,
     /// `IP_MULTICAST_LOOP` as set on `current`.
     mcast_loop: bool,
+    /// `IP_TOS` for `current` and every socket created later (config
+    /// `network.qos`, [`crate::qos`]).
+    tos: u8,
 }
 
 /// Long-lived per-stream transmit state, shared across stream tables.
@@ -134,10 +140,11 @@ pub struct TxRuntime {
 
 impl TxRuntime {
     /// Creates the runtime with a fresh (not yet connected) socket,
-    /// multicast loopback off, and random SSRC and initial sequence number
-    /// from the OS RNG (SPEC 5). [`TxRuntime::prepare`] connects it.
-    pub fn new(iface_ip: Ipv4Addr) -> io::Result<TxRuntime> {
-        let socket = net::tx_socket(iface_ip, false)?;
+    /// multicast loopback off, `IP_TOS` = `tos`, and random SSRC and initial
+    /// sequence number from the OS RNG (SPEC 5). [`TxRuntime::prepare`]
+    /// connects it.
+    pub fn new(iface_ip: Ipv4Addr, tos: u8) -> io::Result<TxRuntime> {
+        let socket = net::tx_socket(iface_ip, false, tos)?;
         let mut r = [0u8; 6];
         getrandom::getrandom(&mut r).map_err(|e| io::Error::other(e.to_string()))?;
         Ok(TxRuntime {
@@ -149,6 +156,7 @@ impl TxRuntime {
                 }),
                 dest: None,
                 mcast_loop: false,
+                tos,
             }),
             ssrc: u32::from_le_bytes([r[0], r[1], r[2], r[3]]),
             seq: AtomicU32::new(u16::from_le_bytes([r[4], r[5]]) as u32),
@@ -197,7 +205,7 @@ impl TxRuntime {
                 }
             }
             if st.dest != Some(dest) {
-                let socket = net::tx_socket(self.iface_ip, mcast_loop)?;
+                let socket = net::tx_socket(self.iface_ip, mcast_loop, st.tos)?;
                 let connected = connect(&socket);
                 st.current = Arc::new(TxSocket { socket, connected });
                 st.dest = Some(dest);
@@ -211,6 +219,26 @@ impl TxRuntime {
             }
         }
         Ok(Arc::clone(&st.current))
+    }
+
+    /// Changes `IP_TOS` (config `network.qos`) on the current socket, in
+    /// place (safe while the tx thread sends on it), and for every socket
+    /// created later. A socket an older stream table still holds keeps the
+    /// old marking until that table is reclaimed (milliseconds). Control
+    /// plane only; a failure is logged.
+    pub fn set_tos(&self, tos: u8) {
+        let mut st = self.sock.lock().unwrap_or_else(|e| e.into_inner());
+        st.tos = tos;
+        if let Err(e) = net::set_tos(&st.current.socket, tos) {
+            log::warn!("transmit socket: IP_TOS {tos:#04x}: {e}");
+        }
+    }
+
+    /// `IP_TOS` as set on the current socket (getsockopt), for the API.
+    /// The socket's setting, not proof of what reaches the wire.
+    pub fn socket_tos(&self) -> Option<u8> {
+        let st = self.sock.lock().unwrap_or_else(|e| e.into_inner());
+        net::tos(&st.current.socket).ok()
     }
 
     /// `IP_MULTICAST_LOOP` as last set by [`TxRuntime::prepare`].
@@ -472,6 +500,7 @@ pub struct TxStats {
     pub start_silence: u64,
     pub skipped: u64,
     pub send_errors: u64,
+    pub late_sends: u64,
 }
 
 impl TxCounters {
@@ -483,6 +512,7 @@ impl TxCounters {
             start_silence: self.start_silence.load(Relaxed),
             skipped: self.skipped.load(Relaxed),
             send_errors: self.send_errors.load(Relaxed),
+            late_sends: self.late_sends.load(Relaxed),
         }
     }
 }
@@ -590,8 +620,8 @@ mod tests {
 
     #[test]
     fn tx_runtime_random_ids() {
-        let a = TxRuntime::new(Ipv4Addr::LOCALHOST).unwrap();
-        let b = TxRuntime::new(Ipv4Addr::LOCALHOST).unwrap();
+        let a = TxRuntime::new(Ipv4Addr::LOCALHOST, net::RTP_IP_TOS).unwrap();
+        let b = TxRuntime::new(Ipv4Addr::LOCALHOST, net::RTP_IP_TOS).unwrap();
         // Random 32-bit SSRCs colliding is a 1 in 4 billion event.
         assert_ne!(a.ssrc, b.ssrc);
         assert!(a.seq.load(Relaxed) <= u16::MAX as u32);
@@ -612,12 +642,35 @@ mod tests {
         sock.socket.peer_addr().unwrap().as_socket_ipv4().unwrap()
     }
 
+    /// SPEC 5, 7.9: config `network.qos` changes the marking of a running
+    /// stream's socket in place, and sockets created later (a new
+    /// destination) get the new marking.
+    #[test]
+    fn tx_marking_changes_live_and_sticks() {
+        let rt = TxRuntime::new(Ipv4Addr::LOCALHOST, 0x88).unwrap();
+        let (_a, a_addr) = udp_sink();
+        let (_b, b_addr) = udp_sink();
+        let s1 = rt.prepare(a_addr, false).unwrap();
+        assert_eq!(net::tos(&s1.socket).unwrap(), 0x88);
+        assert_eq!(rt.socket_tos(), Some(0x88));
+        rt.set_tos(0xB8);
+        assert_eq!(net::tos(&s1.socket).unwrap(), 0xB8, "same socket, in place");
+        assert_eq!(rt.socket_tos(), Some(0xB8));
+        // New destination while a table holds s1: a new socket, new marking.
+        let s2 = rt.prepare(b_addr, false).unwrap();
+        assert!(!Arc::ptr_eq(&s1, &s2));
+        assert_eq!(net::tos(&s2.socket).unwrap(), 0xB8);
+        rt.set_tos(0x88);
+        assert_eq!(net::tos(&s2.socket).unwrap(), 0x88);
+        assert_eq!(rt.socket_tos(), Some(0x88));
+    }
+
     /// Owner's Mac mini profile: TX sockets are connected to their
     /// destination and send with send(); a new destination gets a newly
     /// connected socket while tables holding the old one keep it.
     #[test]
     fn tx_socket_is_connected_and_follows_the_destination() {
-        let rt = TxRuntime::new(Ipv4Addr::LOCALHOST).unwrap();
+        let rt = TxRuntime::new(Ipv4Addr::LOCALHOST, net::RTP_IP_TOS).unwrap();
         let (a, a_addr) = udp_sink();
         let (b, b_addr) = udp_sink();
         let s1 = rt.prepare(a_addr, false).unwrap();
@@ -659,7 +712,7 @@ mod tests {
     fn connected_send_survives_port_unreachable() {
         let (probe, dest) = udp_sink();
         drop(probe); // nobody listens: the kernel answers with ICMP
-        let rt = TxRuntime::new(Ipv4Addr::LOCALHOST).unwrap();
+        let rt = TxRuntime::new(Ipv4Addr::LOCALHOST, net::RTP_IP_TOS).unwrap();
         let s = rt.prepare(dest, false).unwrap();
         let any = tx_dest(Ipv4Addr::UNSPECIFIED, 9);
         s.send(b"lost", &any).unwrap();
@@ -704,7 +757,7 @@ mod tests {
         let rx = net::rx_socket(0, Some(group), None, ip).unwrap();
         let port = rx.local_addr().unwrap().as_socket_ipv4().unwrap().port();
         let dest = SocketAddrV4::new(group, port);
-        let rt = TxRuntime::new(ip).unwrap();
+        let rt = TxRuntime::new(ip, net::RTP_IP_TOS).unwrap();
         let mut buf = [0u8; 16];
         let mut drain = || {
             std::thread::sleep(std::time::Duration::from_millis(50));

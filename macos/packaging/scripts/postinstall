@@ -8,10 +8,18 @@
 #
 #   $1 = package path, $2 = install location, $3 = target volume ("/")
 #
-# Fixes ownership and permissions, creates the log directory, (re)loads the
-# engine launchd daemon, restarts coreaudiod so it loads the new driver, and
-# relaunches the menu bar app for the logged-in user. The engine creates its
+# Fixes ownership and permissions (and puts back the owner and mode of an
+# existing /usr/local or /usr/local/bin, as preinstall recorded them),
+# creates the log directory, (re)loads the engine launchd daemon, restarts
+# coreaudiod so it loads the new driver, and relaunches the menu bar app for
+# the logged-in user. The engine creates its
 # default config file itself on first start.
+#
+# Upgrade from builds before the identifier rename (prefix
+# church.thebarn.etheraudio, docs/SPEC.md section 11): makes sure the old
+# launch daemon is unloaded and its plist gone before the new one loads
+# (preinstall normally did both), and forgets the old installer receipt.
+# The menu bar app moves its own preferences on its first launch.
 #
 # Best-effort and idempotent: safe to run repeatedly; problems are reported
 # but the script exits 0 so the installer does not roll back a correct file
@@ -19,16 +27,21 @@
 
 set -euo pipefail
 
-LABEL="church.thebarn.etheraudio.engine"
+LABEL="org.fnlm.etheraudio.engine"
+# Before the rename. Used only to clean up an older install.
+OLD_LABEL="church.thebarn.etheraudio.engine"
+OLD_RECEIPT_PATTERN='^church\.thebarn\.etheraudio\.'
 TARGET_VOLUME="${3:-/}"
 TARGET_VOLUME="${TARGET_VOLUME%/}"   # "/" -> "", "/Volumes/X/" -> "/Volumes/X"
 
 PLIST="$TARGET_VOLUME/Library/LaunchDaemons/$LABEL.plist"
+OLD_PLIST="$TARGET_VOLUME/Library/LaunchDaemons/$OLD_LABEL.plist"
 SUPPORT_DIR="$TARGET_VOLUME/Library/Application Support/EtherAudio"
 ENGINE="$SUPPORT_DIR/etheraudiod"
 DRIVER="$TARGET_VOLUME/Library/Audio/Plug-Ins/HAL/EtherAudio.driver"
 APP="$TARGET_VOLUME/Applications/EtherAudio.app"
 LOG_DIR="$TARGET_VOLUME/Library/Logs/EtherAudio"
+CLI="$TARGET_VOLUME/usr/local/bin/etheraudio"
 
 log() {
     echo "EtherAudio postinstall: $*"
@@ -71,6 +84,52 @@ else
     warn "$DRIVER is missing"
 fi
 
+if [ -f "$CLI" ]; then
+    chown root:wheel "$CLI" || warn "chown $CLI failed"
+    chmod 755 "$CLI" || warn "chmod $CLI failed"
+else
+    warn "$CLI is missing"
+fi
+
+# The installer may have given an existing /usr/local or /usr/local/bin the
+# payload's root:wheel 0755; put back what preinstall recorded. A folder the
+# installer created keeps root:wheel 0755.
+if [ -n "${INSTALLER_TEMP:-}" ] && [ -f "$INSTALLER_TEMP/etheraudio-dir-modes" ]; then
+    while read -r owner mode dir; do
+        [ -n "$dir" ] && [ -d "$dir" ] && [ ! -L "$dir" ] || continue
+        now="$(stat -f '%u:%g %Lp' "$dir" 2>/dev/null || true)"
+        if [ "$now" != "$owner $mode" ]; then
+            log "putting back owner $owner and mode $mode of $dir"
+            chown "$owner" "$dir" || warn "chown $dir failed"
+            chmod "$mode" "$dir" || warn "chmod $dir failed"
+        fi
+    done < "$INSTALLER_TEMP/etheraudio-dir-modes"
+    rm -f "$INSTALLER_TEMP/etheraudio-dir-modes" || true
+fi
+
+# --- Before the rename ------------------------------------------------------
+
+if [ -e "$OLD_PLIST" ] || [ -L "$OLD_PLIST" ]; then
+    log "removing old $OLD_PLIST"
+    rm -f "$OLD_PLIST" || warn "could not remove $OLD_PLIST"
+fi
+
+# The old receipt lists the same files under the old package id; forget it
+# so pkgutil and uninstall.sh see one EtherAudio. Read the whole list first
+# (grep stopping early would make pkgutil fail under pipefail).
+old_pkgs="$(pkgutil --volume "${TARGET_VOLUME:-/}" --pkgs 2>/dev/null || true)"
+old_pkgs="$(printf '%s\n' "$old_pkgs" | grep "$OLD_RECEIPT_PATTERN" || true)"
+if [ -n "$old_pkgs" ]; then
+    while IFS= read -r pkg; do
+        [ -n "$pkg" ] || continue
+        log "forgetting old installer receipt $pkg"
+        pkgutil --volume "${TARGET_VOLUME:-/}" --forget "$pkg" >/dev/null 2>&1 \
+            || warn "pkgutil --forget $pkg failed"
+    done <<RECEIPTS
+$old_pkgs
+RECEIPTS
+fi
+
 if [ -n "$TARGET_VOLUME" ]; then
     log "installed onto $TARGET_VOLUME; services start when that system boots"
     exit 0
@@ -78,17 +137,21 @@ fi
 
 # --- Engine daemon -----------------------------------------------------------
 
-# Idempotent: unload whatever is loaded (preinstall normally did this), make
-# sure the label is not disabled, then load the installed plist.
-if launchctl print "system/$LABEL" >/dev/null 2>&1; then
-    log "unloading running engine daemon"
-    launchctl bootout "system/$LABEL" 2>/dev/null || warn "launchctl bootout failed"
-    i=0
-    while [ "$i" -lt 20 ] && launchctl print "system/$LABEL" >/dev/null 2>&1; do
-        sleep 0.5
-        i=$((i + 1))
-    done
-fi
+# Idempotent: unload whatever is loaded (preinstall normally did this; the
+# old label too, which holds the network ports and must be gone before the
+# new engine starts), make sure the label is not disabled, then load the
+# installed plist.
+for label in "$OLD_LABEL" "$LABEL"; do
+    if launchctl print "system/$label" >/dev/null 2>&1; then
+        log "unloading running engine daemon $label"
+        launchctl bootout "system/$label" 2>/dev/null || warn "launchctl bootout $label failed"
+        i=0
+        while [ "$i" -lt 20 ] && launchctl print "system/$label" >/dev/null 2>&1; do
+            sleep 0.5
+            i=$((i + 1))
+        done
+    fi
+done
 launchctl enable "system/$LABEL" 2>/dev/null || warn "launchctl enable failed"
 
 if [ -f "$PLIST" ]; then

@@ -53,7 +53,7 @@ std::string DeviceIconURL()
     std::string result;
     // Get rule: the bundle is not owned by us.
     CFBundleRef bundle =
-        CFBundleGetBundleWithIdentifier(CFSTR("church.thebarn.etheraudio.driver"));
+        CFBundleGetBundleWithIdentifier(CFSTR("org.fnlm.etheraudio.driver"));
     if (!bundle) {
         return result;
     }

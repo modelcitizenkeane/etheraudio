@@ -6,9 +6,12 @@
 # Developer install without a .pkg (docs/SPEC.md section 11). Copies the
 # staged, signed build products from dist/root.noindex into place and runs the same
 # preinstall/postinstall steps as the installer package: stop the old
-# engine, install files, (re)load the launchd daemon, restart coreaudiod,
-# relaunch the menu bar app. Files are copied without extended attributes,
-# so nothing carries a quarantine flag.
+# engine, install files (the command-line tool to /usr/local/bin/etheraudio,
+# creating /usr/local/bin when it is missing), (re)load the launchd daemon,
+# restart coreaudiod, relaunch the menu bar app. Files are copied without
+# extended attributes, so nothing carries a quarantine flag. Over a build
+# from before the identifier rename, the same scripts stop and remove the
+# old launch daemon and forget the old receipt (docs/SPEC.md section 11).
 #
 # Build the products first with:  macos/packaging/build.sh --no-pkg
 # (or pass --build to do it from here).
@@ -27,13 +30,14 @@ REPO_ROOT="$(cd "$PACKAGING_DIR/../.." && pwd)"
 DIST_DIR="$REPO_ROOT/dist"
 DO_BUILD=0
 
-LABEL="church.thebarn.etheraudio.engine"
+LABEL="org.fnlm.etheraudio.engine"
 REL_DRIVER="Library/Audio/Plug-Ins/HAL/EtherAudio.driver"
 REL_APP="Applications/EtherAudio.app"
 REL_SUPPORT="Library/Application Support/EtherAudio"
 REL_ENGINE="$REL_SUPPORT/etheraudiod"
 REL_UNINSTALL="$REL_SUPPORT/uninstall.sh"
 REL_PLIST="Library/LaunchDaemons/$LABEL.plist"
+REL_CLI="usr/local/bin/etheraudio"
 
 usage() {
     sed -n '/^# Usage:/,/^#   -h, --help/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
@@ -73,7 +77,7 @@ fi
 DIST_DIR="$(cd "$DIST_DIR" && pwd)"
 ROOT_DIR="$DIST_DIR/root.noindex"
 
-for rel in "$REL_DRIVER" "$REL_APP" "$REL_ENGINE" "$REL_PLIST"; do
+for rel in "$REL_DRIVER" "$REL_APP" "$REL_ENGINE" "$REL_PLIST" "$REL_CLI"; do
     [ -e "$ROOT_DIR/$rel" ] || die "$ROOT_DIR/$rel is missing; run macos/packaging/build.sh --no-pkg first"
 done
 
@@ -108,8 +112,17 @@ if [ -e "$ROOT_DIR/$REL_UNINSTALL" ]; then
     install_item "$REL_UNINSTALL" root:wheel
 fi
 install_item "$REL_PLIST" root:wheel
+# /usr/local/bin is on the default PATH (/etc/paths) but missing on some
+# fresh Macs. An existing one keeps its owner and mode (Homebrew on Intel
+# Macs owns it).
+if [ ! -d "/$(dirname "$REL_CLI")" ]; then
+    mkdir -p "/$(dirname "$REL_CLI")"
+    chown root:wheel "/$(dirname "$REL_CLI")"
+    chmod 755 "/$(dirname "$REL_CLI")"
+fi
+install_item "$REL_CLI" root:wheel
 chmod 644 "/$REL_PLIST"
-chmod 755 "/$REL_ENGINE"
+chmod 755 "/$REL_ENGINE" "/$REL_CLI"
 
 step "Starting engine and restarting Core Audio"
 /bin/bash "$PACKAGING_DIR/scripts/postinstall" "$DIST_DIR" "/" "/"
@@ -118,5 +131,6 @@ echo
 step "Installed. Useful commands:"
 echo "    sudo launchctl print system/$LABEL | head -n 30"
 echo "    tail -f /Library/Logs/EtherAudio/etheraudiod.log"
+echo "    etheraudio status"
 echo "    curl -s http://127.0.0.1:47800/api/v1/status"
 echo "    sudo \"/$REL_UNINSTALL\"    # uninstall"

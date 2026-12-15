@@ -217,8 +217,8 @@ input[aria-invalid="true"] { border-color: var(--bad); box-shadow: 0 0 0 1px var
 .names-grid input { flex: 1; min-width: 0; min-height: 1.75rem; padding: .15rem .4rem; }
 .state-t { white-space: nowrap; }
 .st-ok { color: var(--ok); }
-.st-warn { color: var(--warn); }
-.st-bad { color: var(--bad); }
+.st-warn, .facts dt.st-warn { color: var(--warn); }
+.st-bad, .facts dt.st-bad { color: var(--bad); }
 
 /* ---------- receive tab: toolbar ---------- */
 .mx-tab { display: flex; flex-direction: column; height: 100%; min-height: 0; max-width: none; padding: .5rem 0 0; }

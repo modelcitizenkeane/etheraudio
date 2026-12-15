@@ -12,7 +12,10 @@
 # missing. Nothing is removed unless the answer to the first question is y.
 # When EtherAudio itself is gone but settings or logs from an earlier
 # uninstall are left, it asks only whether to delete those.
-# Tested by tests/test-uninstall-command.sh (a copy with its paths moved
+# An installed uninstaller from a build before the identifier rename
+# (prefix church.thebarn.etheraudio) does not know the current names, so
+# the copy on the disk image, which removes both, is used instead of it.
+# Tested by tests/test-uninstall-flows.sh (a copy with its paths moved
 # into a temporary folder).
 
 set -u
@@ -56,13 +59,16 @@ installed=0
 for path in \
     "/Applications/EtherAudio.app" \
     "/Library/Audio/Plug-Ins/HAL/EtherAudio.driver" \
+    "/Library/LaunchDaemons/org.fnlm.etheraudio.engine.plist" \
     "/Library/LaunchDaemons/church.thebarn.etheraudio.engine.plist" \
     "/Library/Application Support/EtherAudio/etheraudiod"; do
     if [ -e "$path" ]; then
         installed=1
     fi
 done
-if pkgutil --pkgs 2>/dev/null | grep -q '^church\.thebarn\.etheraudio\.'; then
+# Receipts of this and earlier builds. The whole list is read first.
+receipts="$(pkgutil --pkgs 2>/dev/null)"
+if printf '%s\n' "$receipts" | grep -q '^\(org\.fnlm\|church\.thebarn\)\.etheraudio\.'; then
     installed=1
 fi
 
@@ -80,7 +86,12 @@ if [ "$installed" -eq 0 ] && [ "${#leftovers[@]}" -eq 0 ]; then
     finish 0
 fi
 
-if [ -f "$INSTALLED_UNINSTALLER" ]; then
+# The installed uninstaller matches what is installed, unless it is from a
+# build before the rename (it does not know org.fnlm.etheraudio) and this
+# disk image has its own copy.
+if [ -f "$INSTALLED_UNINSTALLER" ] \
+    && { grep -q 'org\.fnlm\.etheraudio' "$INSTALLED_UNINSTALLER" 2>/dev/null \
+         || [ ! -f "$BUNDLED_UNINSTALLER" ]; }; then
     UNINSTALLER="$INSTALLED_UNINSTALLER"
 elif [ -f "$BUNDLED_UNINSTALLER" ]; then
     UNINSTALLER="$BUNDLED_UNINSTALLER"
@@ -113,6 +124,7 @@ else
     echo "  - the EtherAudio audio device (its Core Audio driver)"
     echo "  - the EtherAudio engine, the background service that sends and"
     echo "    receives the network audio"
+    echo "  - the etheraudio command for Terminal"
     echo
     echo "At the end Core Audio restarts, so sound in every app on this Mac stops"
     echo "for a moment. Do not do this during a service, a stream or a recording."

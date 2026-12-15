@@ -49,10 +49,16 @@ pub const EA_MAX_IO_FRAMES: u32 = 6_144;
 pub const EA_PLAY_VALID_FRAMES: u32 = EA_RING_FRAMES - EA_MAX_IO_FRAMES;
 /// `play_valid_from` value meaning "no play frame is valid" (SPEC 3.1).
 pub const EA_PLAY_WINDOW_CLOSED: u64 = u64::MAX;
-/// Time this Mac needs to put a frame on the wire: one packet plus one TX
-/// wake (SPEC 3.4). A margin used up inside the receiver's latency; not
-/// reported to Core Audio.
-pub const EA_TX_PATH_FRAMES: u32 = 96;
+/// Send lead: the engine sends packet `[S, S+48)` at media time
+/// `S + EA_TX_PATH_FRAMES` (0.25 ms after its first frame), which is the
+/// time this Mac's audio needs to get on the wire (SPEC 3.1, 3.4). Used up
+/// inside the receiver's latency; not reported to Core Audio. (Up to
+/// 0.0.2-alpha.2 this was 96: one packet plus one TX wake.)
+pub const EA_TX_PATH_FRAMES: u32 = 12;
+/// Frames per AES67 packet the engine sends (1 ms at 48 kHz). By media time
+/// `M` the engine may have sent frames up to
+/// `M + EA_TX_PACKET_FRAMES - EA_TX_PATH_FRAMES` (SPEC 3.1).
+pub const EA_TX_PACKET_FRAMES: u32 = 48;
 /// Device safety offset reported to Core Audio (SPEC 3.4).
 pub const EA_IO_SAFETY_FRAMES: u32 = 48;
 /// Default receive buffer, 5 ms.
@@ -1152,7 +1158,7 @@ mod tests {
         assert_eq!((EA_MIN_CHANNELS, EA_MAX_CHANNELS), (1, 256));
         assert_eq!(EA_DEFAULT_CHANNELS, 64);
         assert!(EA_RING_FRAMES.is_power_of_two());
-        assert_eq!(EA_TX_PATH_FRAMES, 96);
+        assert_eq!(EA_TX_PATH_FRAMES, 12);
         assert_eq!(EA_IO_SAFETY_FRAMES, 48);
         assert_eq!(EA_DEFAULT_REC_LATENCY_FRAMES, 240);
         assert_eq!(EA_DEFAULT_PLAY_LATENCY_FRAMES, 240);
@@ -1632,6 +1638,7 @@ mod tests {
             ("EA_ZERO_TS_PERIOD", u64::from(EA_ZERO_TS_PERIOD)),
             ("EA_MAX_IO_FRAMES", u64::from(EA_MAX_IO_FRAMES)),
             ("EA_TX_PATH_FRAMES", u64::from(EA_TX_PATH_FRAMES)),
+            ("EA_TX_PACKET_FRAMES", u64::from(EA_TX_PACKET_FRAMES)),
             ("EA_IO_SAFETY_FRAMES", u64::from(EA_IO_SAFETY_FRAMES)),
             (
                 "EA_DEFAULT_REC_LATENCY_FRAMES",

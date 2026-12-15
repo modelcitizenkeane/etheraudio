@@ -170,6 +170,9 @@ struct EngineStatus: Codable, Equatable {
     var rx: [RxStreamStatus]
     /// Route counts by state; nil from 0.0.1 engines.
     var routes: RouteCounts?
+    /// The network check summary (SPEC 7.8 `network_check`, 0.0.2-alpha.5);
+    /// nil from older engines.
+    var networkCheck: NetworkCheckStatus?
 
     enum CodingKeys: String, CodingKey {
         case version
@@ -199,6 +202,7 @@ struct EngineStatus: Codable, Equatable {
         case tx
         case rx
         case routes
+        case networkCheck = "network_check"
     }
 
     init(version: String, hostname: String, interface: String, ip: String,
@@ -250,6 +254,7 @@ struct EngineStatus: Codable, Equatable {
         tx = c.list(TxStreamStatus.self, .tx)
         rx = c.list(RxStreamStatus.self, .rx)
         routes = c.lenientOptional(RouteCounts.self, .routes)
+        networkCheck = c.lenientOptional(NetworkCheckStatus.self, .networkCheck)
     }
 
     /// The counts the device has or is about to get: the saved counts while
@@ -334,6 +339,48 @@ struct LatencyFrames: Codable, Equatable {
     var outputMs: Double { Double(outputFrames + safetyOffsetFrames) / 48.0 }
 }
 
+/// `network_check` object (SPEC 7.8, 7.9, 0.0.2-alpha.5): the engine's
+/// network check summary. `warnings` holds at most 3 plain-words sentences
+/// (title and fix), worst first; empty while all is well or while the first
+/// check is still running (`state` "starting").
+struct NetworkCheckStatus: Codable, Equatable {
+    /// "checked" or "starting".
+    var state: String = ""
+    var warnings: [String] = []
+    /// Worst finding: "ok", "info", "warn" or "bad"; nil before the first check.
+    var worst: String?
+    /// Markings profile ("aes67", "dante", "dante_cs7"), querier state
+    /// ("querier", "other_querier", "listening", "off") and refresh state.
+    var qos: String?
+    var querier: String?
+    var refresh: String?
+
+    enum CodingKeys: String, CodingKey {
+        case state, warnings, worst, qos, querier, refresh
+    }
+
+    init() {}
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        state = c.lenient(String.self, .state, "")
+        // One non-string entry must not drop the others.
+        warnings = (try? c.decode([LenientString].self, forKey: .warnings))?.compactMap { $0.value } ?? []
+        worst = c.lenientOptional(String.self, .worst)
+        qos = c.lenientOptional(String.self, .qos)
+        querier = c.lenientOptional(String.self, .querier)
+        refresh = c.lenientOptional(String.self, .refresh)
+    }
+}
+
+/// A list entry that is a string, or nil for anything else.
+struct LenientString: Decodable {
+    var value: String?
+    init(from decoder: Decoder) throws {
+        value = try? decoder.singleValueContainer().decode(String.self)
+    }
+}
+
 /// `routes` object: number of routes per state (SPEC 7.6, 7.8).
 struct RouteCounts: Codable, Equatable {
     var total: Int = 0
@@ -389,6 +436,13 @@ struct ClockStatus: Codable, Equatable {
     var offsetNs: Double?
     var meanPathDelayNs: Double?
     var epoch: Int = 0
+    /// False when PTP is off (the clock ports could not be opened, or
+    /// `--no-ptp`). Nil from 0.0.2-alpha.2 and earlier engines, which left it out.
+    var ptpEnabled: Bool?
+    /// Plain-language clock warnings (SPEC 7.8 `clock.warnings`, 0.0.2-alpha.5):
+    /// PTP off and why, another clock leader, the leader stopped, no delay
+    /// measurement. Empty when all is well and from older engines.
+    var warnings: [String] = []
 
     enum CodingKeys: String, CodingKey {
         case mode
@@ -398,6 +452,8 @@ struct ClockStatus: Codable, Equatable {
         case offsetNs = "offset_ns"
         case meanPathDelayNs = "mean_path_delay_ns"
         case epoch
+        case ptpEnabled = "ptp_enabled"
+        case warnings
     }
 
     init() {}
@@ -411,6 +467,8 @@ struct ClockStatus: Codable, Equatable {
         offsetNs = c.lenientOptional(Double.self, .offsetNs)
         meanPathDelayNs = c.lenientOptional(Double.self, .meanPathDelayNs)
         epoch = c.integer(.epoch)
+        ptpEnabled = c.lenientOptional(Bool.self, .ptpEnabled)
+        warnings = c.lenient([String].self, .warnings, [])
     }
 }
 

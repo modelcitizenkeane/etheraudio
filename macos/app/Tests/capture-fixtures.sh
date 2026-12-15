@@ -11,8 +11,10 @@
 #
 # Works on Linux and macOS. Needs a built engine (cargo build -p ea-engine),
 # curl and python3. The engine runs with a throw-away config on
-# 127.0.0.1:47911 (no PTP, its own shm name) and exits at the end (the
-# channel-count change makes it restart itself, which by hand means exit).
+# 127.0.0.1:47911 (no PTP, its own shm name, loopback only: lo0 on macOS,
+# lo on Linux, so its streams and announcements never reach a real network
+# or an installed EtherAudio) and exits at the end (the channel-count
+# change makes it restart itself, which by hand means exit).
 #
 # Usage: macos/app/Tests/capture-fixtures.sh [path/to/etheraudiod]
 
@@ -25,6 +27,10 @@ OUT="$HERE/fixtures"
 PORT=47911
 API="http://127.0.0.1:$PORT/api/v1"
 CT="Content-Type: application/json"
+case "$(uname -s)" in
+    Darwin) LO=lo0 ;;
+    *) LO=lo ;;
+esac
 
 [ -x "$ENGINE" ] || { echo "capture: $ENGINE not found; run cargo build -p ea-engine" >&2; exit 1; }
 
@@ -40,7 +46,7 @@ cleanup() {
 trap cleanup EXIT
 
 "$ENGINE" --config "$WORK/config.json" --api-bind "127.0.0.1:$PORT" \
-    --shm-name /etheraudio-capture --no-ptp >"$WORK/engine.log" 2>&1 &
+    --interface "$LO" --shm-name /etheraudio-capture --no-ptp >"$WORK/engine.log" 2>&1 &
 ENGINE_PID=$!
 
 for _ in $(seq 1 50); do

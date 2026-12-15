@@ -33,9 +33,10 @@ struct StatusPresentation: Equatable {
     var symbolName: String
     /// Short tooltip / accessibility description.
     var tooltip: String
-    /// Status lines in display order (engine, clock, driver, network,
-    /// network problem, device, receive buffer, sending, routes, lock,
-    /// identity conflict, device not in sync, stream errors).
+    /// Status lines in display order (engine, clock, clock warnings,
+    /// driver, network, network problem, network warnings, device, receive
+    /// buffer, sending,
+    /// routes, lock, identity conflict, device not in sync, stream errors).
     var lines: [String]
 }
 
@@ -105,8 +106,10 @@ enum StatusPresenter {
         }
         lines.append(engine)
 
-        // Clock
+        // Clock, then one short line per clock warning (shown as text, like
+        // the identity conflict: the icon stays as it is).
         lines.append("Clock: \(clockText(s.clock))")
+        lines.append(contentsOf: clockWarningLines(s.clock))
 
         // Driver
         lines.append("Driver: \(driverText(s.driver))")
@@ -122,6 +125,9 @@ enum StatusPresenter {
         if let problem = interfaceProblem {
             lines.append("Network problem: " + problem)
         }
+        // The network check's worst findings (text only, like the clock
+        // warnings: the icon stays as it is).
+        lines.append(contentsOf: networkWarningLines(s.networkCheck))
 
         // Device size and latency (0.0.2 engines)
         if let device = deviceText(s) {
@@ -185,6 +191,8 @@ enum StatusPresenter {
     }
 
     static func clockText(_ c: ClockStatus) -> String {
+        // PTP could not start (clock ports busy) or was switched off.
+        if c.ptpEnabled == false { return "PTP off (this Mac's own clock)" }
         switch c.role.lowercased() {
         case "leader":
             return "PTP leader (this Mac)"
@@ -230,6 +238,39 @@ enum StatusPresenter {
         if line.isEmpty { return nil }
         if line.count <= maxProblemLength { return line }
         return String(line.prefix(maxProblemLength - 1)) + "…"
+    }
+
+    /// Warnings longer than this are cut to their first sentence.
+    static let maxClockWarningLength = 80
+
+    /// One short line per clock warning (SPEC 7.8 `clock.warnings`), e.g.
+    /// "Clock warning: Another clock leader is on the network. Set Clock
+    /// role to Automatic." A longer warning is cut to its first sentence
+    /// ("Clock warning: PTP is off: UDP port 319 is in use by another
+    /// program (Dante Virtual Soundcard?)."); the routing window's Settings
+    /// page shows the whole text.
+    static func clockWarningLines(_ c: ClockStatus) -> [String] {
+        c.warnings.compactMap { w in shortWarning(w).map { "Clock warning: " + $0 } }
+    }
+
+    /// A warning on one line, cut to its first sentence when longer than
+    /// `maxClockWarningLength`; nil when empty.
+    static func shortWarning(_ w: String) -> String? {
+        guard var text = problemText(w) else { return nil }
+        if text.count > maxClockWarningLength, let end = text.range(of: ". ") {
+            text = String(text[..<end.lowerBound]) + "."
+        }
+        return text
+    }
+
+    /// One short line per network check warning (SPEC 7.8
+    /// `network_check.warnings`, at most 3), e.g. "Network warning: The
+    /// network link runs at half duplex." Cut to the first sentence when
+    /// longer than `maxClockWarningLength`, as the clock warnings are; the
+    /// routing window's Status page shows the whole text and the fix.
+    static func networkWarningLines(_ n: NetworkCheckStatus?) -> [String] {
+        guard let n = n else { return [] }
+        return n.warnings.prefix(3).compactMap { w in shortWarning(w).map { "Network warning: " + $0 } }
     }
 
     /// One line per stream that reports an `error` (SPEC section 7: its

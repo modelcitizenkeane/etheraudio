@@ -52,6 +52,48 @@ pub fn list_quick() -> io::Result<Vec<NetInterface>> {
     list_with(&WirelessNames::none())
 }
 
+/// The netmask of address `ip` on interface `name` (one `getifaddrs`
+/// call; not for real-time threads).
+pub fn netmask_of(name: &str, ip: Ipv4Addr) -> Option<Ipv4Addr> {
+    let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: valid out pointer; freed with freeifaddrs below.
+    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+        return None;
+    }
+    let mut found = None;
+    let mut cur = head;
+    while !cur.is_null() {
+        // SAFETY: cur is a valid node of the list returned by getifaddrs.
+        let ifa = unsafe { &*cur };
+        cur = ifa.ifa_next;
+        if ifa.ifa_name.is_null() || ifa.ifa_addr.is_null() || ifa.ifa_netmask.is_null() {
+            continue;
+        }
+        // SAFETY: ifa_addr points to a sockaddr of at least sa_family size.
+        if unsafe { (*ifa.ifa_addr).sa_family } as libc::c_int != libc::AF_INET {
+            continue;
+        }
+        // SAFETY: ifa_name is a NUL-terminated string owned by the list.
+        if unsafe { CStr::from_ptr(ifa.ifa_name) }.to_bytes() != name.as_bytes() {
+            continue;
+        }
+        // SAFETY: AF_INET entries carry sockaddr_in address and netmask.
+        let (addr, mask) = unsafe {
+            (
+                &*(ifa.ifa_addr as *const libc::sockaddr_in),
+                &*(ifa.ifa_netmask as *const libc::sockaddr_in),
+            )
+        };
+        if Ipv4Addr::from(u32::from_be(addr.sin_addr.s_addr)) == ip {
+            found = Some(Ipv4Addr::from(u32::from_be(mask.sin_addr.s_addr)));
+            break;
+        }
+    }
+    // SAFETY: head came from getifaddrs.
+    unsafe { libc::freeifaddrs(head) };
+    found
+}
+
 fn list_with(wireless: &WirelessNames) -> io::Result<Vec<NetInterface>> {
     let mut head: *mut libc::ifaddrs = std::ptr::null_mut();
     // SAFETY: valid out pointer; freed with freeifaddrs below.
