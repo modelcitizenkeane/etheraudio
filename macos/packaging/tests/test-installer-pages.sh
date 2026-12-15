@@ -45,6 +45,15 @@ expect_contains() {
     fi
 }
 
+# expect_lacks NAME FILE NEEDLE (fixed string)
+expect_lacks() {
+    checks=$((checks + 1))
+    if grep -qF -- "$3" "$2"; then
+        failures=$((failures + 1))
+        echo "FAIL [$1]: '$3' found in $(basename "$2")"
+    fi
+}
+
 # expect_eq NAME ACTUAL EXPECTED
 expect_eq() {
     checks=$((checks + 1))
@@ -126,6 +135,7 @@ expect_contains "welcome: engine" "$RES/welcome.html" "background service"
 expect_contains "welcome: uninstaller" "$RES/welcome.html" "an uninstaller"
 expect_contains "welcome: command" "$RES/welcome.html" "<code>etheraudio</code> command for Terminal"
 expect_contains "welcome: Core Audio restart" "$RES/welcome.html" "Core Audio restarts, so sound in every app on this Mac stops for a moment"
+expect_contains "welcome: clean slate" "$RES/welcome.html" "Installing cleans up earlier versions of EtherAudio and keeps your settings."
 expect_contains "conclusion: menu bar icon" "$RES/conclusion.html" "in the menu bar at the top right of the screen"
 expect_contains "conclusion: engine help" "$RES/conclusion.html" "Allow in the Background"
 expect_contains "conclusion: uninstall item" "$RES/conclusion.html" "Uninstall EtherAudio"
@@ -133,8 +143,11 @@ expect_contains "conclusion: uninstall command" "$RES/conclusion.html" 'sudo "/L
 expect_contains "conclusion: command" "$RES/conclusion.html" "<code>etheraudio status</code>"
 expect_contains "conclusion: login fallback" "$RES/conclusion.html" "If it does not, open EtherAudio from Applications and turn on <b>Open at Login</b>"
 expect_contains "conclusion: upgrade note" "$RES/conclusion.html" "choose EtherAudio again in Sound settings and in each app that used it"
-expect_contains "conclusion: upgrade note covers the alpha.3 and alpha.4 test builds" "$RES/conclusion.html" "including the test builds called 0.0.2-alpha.3 and 0.0.2-alpha.4"
+expect_contains "conclusion: upgrade note covers the builds before the rename" "$RES/conclusion.html" "(0.0.1, 0.0.2-alpha.1 or alpha.2, or the test builds called 0.0.2-alpha.3 and 0.0.2-alpha.4)"
 expect_contains "conclusion: upgrade note allows for an alpha.4 with the new name" "$RES/conclusion.html" "Where EtherAudio is still chosen, there is nothing to change"
+expect_contains "conclusion: nothing to change over alpha.5" "$RES/conclusion.html" "Installed over 0.0.2-alpha.5 or later: nothing changes in Sound settings or in your apps."
+expect_contains "conclusion: the rename came with alpha.5" "$RES/conclusion.html" "The audio device got a new internal name in 0.0.2-alpha.5."
+expect_lacks "conclusion: no claim that every earlier version needs it" "$RES/conclusion.html" "any earlier version"
 
 # --- Disk image texts -------------------------------------------------------------------
 
@@ -144,11 +157,15 @@ for needle in "@VERSION@" "@PKG@" "sudo installer -target / -pkg" "drag @PKG@" \
     "turn on Open at Login" "LICENSE.txt" "   etheraudio status" \
     "UPGRADING FROM AN EARLIER VERSION" "test builds called 0.0.2-alpha.3 and 0.0.2-alpha.4" \
     "Where EtherAudio is still chosen, there is" \
+    "Installing over 0.0.2-alpha.5 or later changes nothing in Sound settings" \
+    "got a new internal name in 0.0.2-alpha.5" \
     "choose EtherAudio again in" "lists EtherAudio twice" \
     "GOING BACK TO AN OLDER VERSION" "two EtherAudio engines running" \
-    "\"Delete the settings and logs as well?\", answer no"; do
+    "\"Delete the settings and logs as well?\", answer no" \
+    "Installing cleans up earlier versions of EtherAudio and keeps your settings."; do
     expect_contains "Read Me template" "$README_TEMPLATE" "$needle"
 done
+expect_lacks "Read Me template: no claim that every earlier version needs it" "$README_TEMPLATE" "any earlier version"
 # The Read Me does not depend on where macOS mounts the image ("... 1" when
 # a volume of that name is already mounted).
 checks=$((checks + 1))

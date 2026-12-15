@@ -148,6 +148,7 @@ fn follows_leader_that_never_answers_delay_req() {
     });
     let c = &st["clock"];
     assert_eq!(c["role"], "follower");
+    assert_eq!(c["lock_state"], "locked_without_delay", "{c}");
     assert_eq!(c["mean_path_delay_ns"], 0);
     assert_eq!(c["master_ip"], "127.0.0.1");
     assert_eq!(c["gm_identity"], "02-50-54-FF-FE-51-4D-01");
@@ -168,13 +169,16 @@ fn follows_leader_that_never_answers_delay_req() {
         w.iter().any(|w| w.contains("no delay measurement yet")),
         "{w:?}"
     );
-    // At most one Delay_Req per second while the leader's interval is unknown.
+    // One Delay_Req per second on average while the leader's interval is
+    // unknown: intervals drawn from 0..2 s (1588-2008 9.5.11.2), so 5 s
+    // hold 5 on average (standard deviation about 1.3), not the 40 that 8
+    // per second would give.
     let n0 = c["ptp"]["tx_delay_req"].as_u64().unwrap();
     std::thread::sleep(Duration::from_secs(5));
     let st2 = e.get("status");
     let c2 = &st2["clock"];
     let n = c2["ptp"]["tx_delay_req"].as_u64().unwrap() - n0;
-    assert!((3..=7).contains(&n), "{n} Delay_Req in 5 s");
+    assert!((1..=12).contains(&n), "{n} Delay_Req in 5 s");
     // No steps after locking: the rate is followed, not stepped.
     assert_eq!(c2["ptp"]["steps"], c["ptp"]["steps"], "{c2}");
     assert_eq!(c2["media_steps"], c["media_steps"], "{c2}");
@@ -396,5 +400,132 @@ fn no_ptp_status_explains() {
     for k in ["rx_sync", "tx_delay_req", "unmatched_delay_resp", "steps"] {
         assert_eq!(st["clock"]["ptp"][k], 0, "{k}");
     }
+    assert!(e.terminate().success());
+}
+
+/// 1588 audit F9: on loopback (no MAC address) the engine makes a random
+/// clock identity once, saves it in the config and logs that it is
+/// non-standard; a second start with that config uses the same identity.
+#[test]
+fn clock_identity_without_mac_is_saved_and_reused() {
+    let mut e = EngineProc::start("ptp-id-1", base_config("auto"), &["--no-ptp"]);
+    let id = e.get("status")["clock"]["identity"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let saved: Value =
+        serde_json::from_str(&std::fs::read_to_string(e.dir.join("config.json")).unwrap()).unwrap();
+    assert_eq!(saved["ptp"]["fallback_clock_identity"], id.as_str());
+    assert!(e.log().contains("non-standard"), "{}", e.log());
+    assert!(e.terminate().success());
+
+    let mut again = EngineProc::start("ptp-id-2", saved.clone(), &["--no-ptp"]);
+    assert_eq!(again.get("status")["clock"]["identity"], id.as_str());
+    assert!(
+        again.log().contains("using the saved clock identity"),
+        "{}",
+        again.log()
+    );
+    assert!(again.terminate().success());
+
+    // A fresh config gets another identity.
+    let mut other = EngineProc::start("ptp-id-3", base_config("auto"), &["--no-ptp"]);
+    assert_ne!(other.get("status")["clock"]["identity"], id.as_str());
+    assert!(other.terminate().success());
+}
+
+/// A management request laid out by hand as linuxptp's `pmc -4 -b 0`
+/// sends it (portNumber = its process id), to every clock.
+fn pmc_request(seq: u16, action: u8, id: u16, data: &[u8]) -> Vec<u8> {
+    let len = 54 + data.len();
+    let mut b = vec![0x0D, 0x02];
+    b.extend_from_slice(&(len as u16).to_be_bytes());
+    b.extend_from_slice(&[0, 0, 0, 0]);
+    b.extend_from_slice(&[0; 12]);
+    b.extend_from_slice(&[0x52, 0x54, 0x00, 0xFF, 0xFE, 0x12, 0x34, 0x56, 0x30, 0x39]);
+    b.extend_from_slice(&seq.to_be_bytes());
+    b.extend_from_slice(&[0x04, 0x7F]);
+    b.extend_from_slice(&[0xFF; 10]);
+    b.extend_from_slice(&[0, 0, action, 0, 0x00, 0x01]);
+    b.extend_from_slice(&((2 + data.len()) as u16).to_be_bytes());
+    b.extend_from_slice(&id.to_be_bytes());
+    b.extend_from_slice(data);
+    b
+}
+
+/// Clause 15 end to end: a test engine answers a pmc-style GET sent to
+/// the PTP group on its (test) general port with a RESPONSE carrying
+/// DEFAULT_DATA_SET, refuses a SET with NOT_SUPPORTED and keeps its
+/// priority; the status counts both and reports the lock state and the
+/// receive timestamp kind.
+#[test]
+fn management_get_is_answered_and_set_refused() {
+    use ea_core::ptp::mgmt::{error, Action, ManagementMessage, ManagementTlv};
+    let ports = test_ports();
+    let mut e = start("ptp-management", "leader", ports);
+    let st = wait_status(&e, 10, "never led", |st| st["clock"]["role"] == "leader");
+    let identity = st["clock"]["identity"].as_str().unwrap().replace('-', "");
+    let group = Ipv4Addr::new(224, 0, 1, 129);
+    let s = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::DGRAM, None).unwrap();
+    s.set_reuse_address(true).unwrap();
+    s.set_reuse_port(true).unwrap();
+    let addr: SocketAddr = ([0, 0, 0, 0], ports.1).into();
+    s.bind(&addr.into()).unwrap();
+    s.join_multicast_v4(&group, &Ipv4Addr::LOCALHOST).unwrap();
+    s.set_multicast_if_v4(&Ipv4Addr::LOCALHOST).unwrap();
+    s.set_multicast_loop_v4(true).unwrap();
+    s.set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let sock = UdpSocket::from(s);
+    let dest: SocketAddr = (group, ports.1).into();
+    // The reply to `seq`, skipping the engine's Announces and Follow_Ups.
+    let ask = |seq: u16, req: Vec<u8>| -> ManagementMessage {
+        sock.send_to(&req, dest).unwrap();
+        let mut buf = [0u8; 1500];
+        let end = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < end {
+            let Ok((n, _)) = sock.recv_from(&mut buf) else {
+                continue;
+            };
+            if let Ok(Some(m)) = ManagementMessage::parse(&buf[..n]) {
+                if m.header.sequence_id == seq
+                    && m.action() != Some(Action::Get)
+                    && m.action() != Some(Action::Set)
+                {
+                    return m;
+                }
+            }
+        }
+        panic!("no management reply to {seq}\n{}", e.log());
+    };
+    let r = ask(41, pmc_request(41, 0, 0x2000, &[]));
+    assert_eq!(r.action(), Some(Action::Response));
+    let Some(ManagementTlv::Management { id: 0x2000, data }) = r.tlv else {
+        panic!("{r:?}")
+    };
+    assert_eq!(data.len(), 20);
+    assert_eq!(data[4], 250, "priority1");
+    let got: String = data[10..18].iter().map(|b| format!("{b:02X}")).collect();
+    assert_eq!(got, identity);
+    let r = ask(42, pmc_request(42, 1, 0x2005, &[1, 0]));
+    assert_eq!(
+        r.tlv,
+        Some(ManagementTlv::Error {
+            error_id: error::NOT_SUPPORTED,
+            id: 0x2005,
+            display: vec![]
+        })
+    );
+    let st = wait_status(&e, 5, "management not counted", |st| {
+        st["clock"]["ptp"]["tx_management"] == 2 && st["clock"]["rx_timestamps"] != "none"
+    });
+    let c = &st["clock"];
+    assert_eq!(c["role"], "leader", "{c}");
+    assert_eq!(c["lock_state"], "leader");
+    assert_eq!(c["ptp"]["rx_management"], 2, "{c}");
+    assert_eq!(c["ptp"]["tx_management"], 2, "{c}");
+    assert_eq!(e.get("config")["ptp"]["priority1"], 250);
+    #[cfg(target_vendor = "apple")]
+    assert_eq!(c["rx_timestamps"], "monotonic", "{c}");
     assert!(e.terminate().success());
 }

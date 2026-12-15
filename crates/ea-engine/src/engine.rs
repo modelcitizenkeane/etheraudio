@@ -102,6 +102,18 @@ pub const SAP_GM_GRACE_NS: u64 = ea_core::ptp::port::AUTO_MIN_LISTEN_NS + 1_000_
 /// It follows the PTP role: the followed grandmaster, or our own identity
 /// while leading. While listening (no master) the last known value is
 /// kept (holdover).
+///
+/// With PTP off the SDP still uses the PTP form with our own identity
+/// (`a=ts-refclk:ptp=IEEE1588-2008:<own id>:<domain>`), not RFC 7273's
+/// `a=ts-refclk:local`, on purpose: AES67-2018 signals the reference clock
+/// with the IEEE 1588-2008 form and requires receivers to support only
+/// that, and Dante silently ignores SDP it does not consider well formed
+/// (Audinate's SDP notes), so `local` would risk the stream not being
+/// received at all. The PTP form stays true: our
+/// RTP timestamps come from our own clock on the PTP epoch (TAI from
+/// CLOCK_REALTIME), named by our own clock identity, exactly as when we
+/// lead; a receiver comparing grandmasters sees a different one and
+/// treats the stream as from another clock domain, which it is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AnnouncedGm {
     gm: Option<ClockIdentity>,
@@ -728,6 +740,9 @@ impl Engine {
                 domain: cfg.ptp.domain,
                 priority1: cfg.ptp.priority1,
                 priority2: cfg.ptp.priority2,
+                log_announce_interval: cfg.ptp.log_announce_interval,
+                log_min_delay_req_interval: cfg.ptp.log_min_delay_req_interval,
+                announce_receipt_timeout: cfg.ptp.announce_receipt_timeout,
                 unicast_replies: cfg.ptp.unicast_replies,
                 qos: cfg.qos_profile(),
             });

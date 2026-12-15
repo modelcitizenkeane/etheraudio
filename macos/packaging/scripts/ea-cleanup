@@ -1,0 +1,849 @@
+#!/bin/bash
+# This Source Code Form is subject to the terms of the Mozilla Public
+# License, v. 2.0. If a copy of the MPL was not distributed with this
+# file, You can obtain one at https://mozilla.org/MPL/2.0/.
+#
+# ea-cleanup: the one list of everything any EtherAudio version installed,
+# and the code that removes it (docs/SPEC.md section 11). Every install
+# starts from a clean slate: scripts/preinstall runs it before the pkg lays
+# down its files (install-dev.sh runs preinstall too), and uninstall.sh uses
+# the same list, so an upgrade and an uninstall remove the same things.
+# Only the settings stay: config.json, its backups and network-state.json
+# in /Library/Application Support/EtherAudio are never touched here, and
+# the logs in /Library/Logs/EtherAudio are kept (the engine log is rotated).
+#
+# Inventory, from the history of macos/packaging since 0.0.1. Builds up to
+# the 0.0.2-alpha.4 test builds made before the identifier rename used the
+# prefix church.thebarn.etheraudio, later ones org.fnlm.etheraudio, with the
+# same suffixes:
+#   launchd jobs   org.fnlm.etheraudio.engine and
+#                  church.thebarn.etheraudio.engine, plists
+#                  /Library/LaunchDaemons/<label>.plist. No version installed
+#                  a launch agent, but any job or plist whose label starts
+#                  with either prefix goes: in the system domain, in the gui
+#                  domain of every logged-in user, in /Library/LaunchAgents
+#                  and in /Users/*/Library/LaunchAgents.
+#   Mach services  <label>.shm, registered by the daemon (gone with it).
+#   app            /Applications/EtherAudio.app (bundle ids
+#                  org.fnlm.etheraudio.app, church.thebarn.etheraudio.app),
+#                  the copy the installer once put beside an app with
+#                  another bundle id
+#                  (/Applications/EtherAudio.localized/EtherAudio.app), and
+#                  any other copy one folder below /Applications that an
+#                  EtherAudio receipt lists. A running menu bar app is quit
+#                  wherever it runs from (executable
+#                  .../EtherAudio.app/Contents/MacOS/EtherAudio, every
+#                  version), for every user.
+#   driver         /Library/Audio/Plug-Ins/HAL/EtherAudio.driver
+#   engine         /Library/Application Support/EtherAudio/etheraudiod, and
+#                  any etheraudiod process still running after the launchd
+#                  jobs stopped (started by hand, or left over).
+#   uninstallers   uninstall.sh and ea-cleanup in
+#                  /Library/Application Support/EtherAudio (every install
+#                  puts in new ones).
+#   command        /usr/local/bin/etheraudio, only when it is EtherAudio's:
+#                  signed org.fnlm.etheraudio.cli or
+#                  church.thebarn.etheraudio.cli, or not signed and listed
+#                  in an EtherAudio receipt. Never the folder.
+#   receipts       any receipt whose id starts with either prefix
+#                  (org.fnlm.etheraudio.pkg, church.thebarn.etheraudio.pkg).
+#   logs           /Library/Logs/EtherAudio: kept. etheraudiod.log moves to
+#                  etheraudiod.log.1 on every install (up to .5 are kept);
+#                  this script's own log is install.log there.
+#   settings       config.json, config.json.v1-backup*, config.json.bad-*,
+#                  network-state.json: never touched.
+#
+# Nothing else is ever removed: every removal goes through ea_allowed,
+# which accepts only the paths above, and ea_remove, which also refuses a
+# path where a folder on the way is a symbolic link (ea_real_dir).
+#
+# Order (ea_cleanup): stop every EtherAudio launchd job and wait; quit every
+# running menu bar app (SIGTERM, which closes it as Quit does, then SIGKILL
+# after 5 s) and wait; stop any etheraudiod still running (SIGTERM, then
+# SIGKILL after 10 s) and wait; remove the launchd plists, the app and its
+# copies, the driver, the engine, the uninstallers (upgrade only) and the
+# command when it is EtherAudio's; rotate the engine log (upgrade only);
+# forget the receipts (on upgrade every one but org.fnlm.etheraudio.pkg,
+# which the installer writes again).
+#
+# Idempotent and safe under set -e (every command that may fail is
+# checked). Every action is logged with a timestamp to stdout (the
+# installer copies it into /var/log/install.log) and appended to
+# /Library/Logs/EtherAudio/install.log.
+#
+# Usage: ea-cleanup [options]     (as root)
+#   --upgrade         before an install (the default): keeps the settings,
+#                     the logs and the current receipt
+#   --uninstall       as uninstall.sh uses it: also forgets the current
+#                     receipt and leaves uninstall.sh and ea-cleanup to
+#                     uninstall.sh
+#   --target VOLUME   the volume to clean (default /); on another volume
+#                     only files and receipts are handled
+#   -h, --help        show this help
+#
+# Sourced by scripts/preinstall, scripts/postinstall and uninstall.sh,
+# which use the inventory and the functions below. Tested by
+# tests/test-cleanup.sh and tests/test-upgrade.sh.
+
+# --- Inventory -----------------------------------------------------------------
+
+# The scripts that source this file use the names this one does not.
+# shellcheck disable=SC2034
+{
+EA_PREFIX="org.fnlm.etheraudio"
+# Before the identifier rename. Used only to clean up an older install.
+EA_OLD_PREFIX="church.thebarn.etheraudio"
+EA_LABEL="org.fnlm.etheraudio.engine"
+EA_OLD_LABEL="church.thebarn.etheraudio.engine"
+EA_LABELS="org.fnlm.etheraudio.engine church.thebarn.etheraudio.engine"
+EA_MACH_SERVICES="org.fnlm.etheraudio.engine.shm church.thebarn.etheraudio.engine.shm"
+EA_APP_ID="org.fnlm.etheraudio.app"
+EA_APP_IDS="org.fnlm.etheraudio.app church.thebarn.etheraudio.app"
+EA_DRIVER_IDS="org.fnlm.etheraudio.driver church.thebarn.etheraudio.driver"
+EA_PKG_ID="org.fnlm.etheraudio.pkg"
+EA_PKG_IDS="org.fnlm.etheraudio.pkg church.thebarn.etheraudio.pkg"
+EA_CLI_ID="org.fnlm.etheraudio.cli"
+EA_CLI_IDS="org.fnlm.etheraudio.cli church.thebarn.etheraudio.cli"
+# The menu bar app's executable inside any EtherAudio.app, every version.
+EA_APP_EXEC_TAIL="/EtherAudio.app/Contents/MacOS/EtherAudio"
+EA_ENGINE_NAME="etheraudiod"
+# Previous engine logs kept by the rotation.
+EA_LOG_KEEP=5
+# install.log moves to install.log.1 when it grows past this (bytes).
+EA_INSTALL_LOG_MAX=1048576
+
+# Process tools by absolute path, and Launch Services' tool (postinstall
+# only reads its list of apps, -dump). The tests replace these three lines'
+# paths with stand-ins and refuse to run a copy that still names them.
+EA_PS="/bin/ps"
+EA_KILL="/bin/kill"
+EA_LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+
+# Name at the start of each log line, and whether install.log may be
+# created (an uninstall writes to it only when the log folder exists).
+EA_NAME="${EA_NAME:-ea-cleanup}"
+EA_LOG_CREATE=1
+# Set to 1 when any part of EtherAudio (not the command alone, not kept
+# settings) was found: a job, a process, a file or a receipt.
+EA_FOUND=0
+EA_PROBLEMS=0
+
+# ea_set_target VOLUME: sets every path for the target volume ("/" or
+# "/Volumes/X").
+ea_set_target() {
+    EA_VOL="${1:-/}"
+    EA_VOL="${EA_VOL%/}"   # "/" -> "", "/Volumes/X/" -> "/Volumes/X"
+    EA_APPS="$EA_VOL/Applications"
+    EA_APP="$EA_VOL/Applications/EtherAudio.app"
+    EA_APP_LOCALIZED="$EA_VOL/Applications/EtherAudio.localized"
+    EA_DRIVER="$EA_VOL/Library/Audio/Plug-Ins/HAL/EtherAudio.driver"
+    EA_SUPPORT="$EA_VOL/Library/Application Support/EtherAudio"
+    EA_ENGINE="$EA_VOL/Library/Application Support/EtherAudio/etheraudiod"
+    EA_UNINSTALLER="$EA_VOL/Library/Application Support/EtherAudio/uninstall.sh"
+    EA_CLEANUP="$EA_VOL/Library/Application Support/EtherAudio/ea-cleanup"
+    EA_DAEMONS="$EA_VOL/Library/LaunchDaemons"
+    EA_AGENTS="$EA_VOL/Library/LaunchAgents"
+    EA_USERS="$EA_VOL/Users"
+    EA_PLIST="$EA_VOL/Library/LaunchDaemons/$EA_LABEL.plist"
+    EA_LOG_DIR="$EA_VOL/Library/Logs/EtherAudio"
+    EA_ENGINE_LOG="$EA_VOL/Library/Logs/EtherAudio/etheraudiod.log"
+    EA_INSTALL_LOG="$EA_VOL/Library/Logs/EtherAudio/install.log"
+    EA_CLI="$EA_VOL/usr/local/bin/etheraudio"
+}
+ea_set_target /
+}
+
+# --- Logging -------------------------------------------------------------------
+
+# ea_log MESSAGE: a timestamped line on stdout and in install.log.
+ea_log() {
+    local line
+    line="$(date '+%Y-%m-%d %H:%M:%S') EtherAudio $EA_NAME: $*"
+    printf '%s\n' "$line"
+    if [ ! -d "$EA_LOG_DIR" ]; then
+        [ "$EA_LOG_CREATE" -eq 1 ] || return 0
+        mkdir -p "$EA_LOG_DIR" 2>/dev/null || return 0
+        chmod 755 "$EA_LOG_DIR" 2>/dev/null || true
+    fi
+    printf '%s\n' "$line" >> "$EA_INSTALL_LOG" 2>/dev/null || true
+    return 0
+}
+
+ea_warn() {
+    EA_PROBLEMS=$((EA_PROBLEMS + 1))
+    ea_log "warning: $*"
+}
+
+# ea_rotate_install_log: install.log moves to install.log.1 when it is large.
+ea_rotate_install_log() {
+    local size
+    [ -f "$EA_INSTALL_LOG" ] || return 0
+    size="$(wc -c < "$EA_INSTALL_LOG" 2>/dev/null || echo 0)"
+    size="${size//[!0-9]/}"
+    if [ "${size:-0}" -gt "$EA_INSTALL_LOG_MAX" ]; then
+        mv -f "$EA_INSTALL_LOG" "$EA_INSTALL_LOG.1" 2>/dev/null || true
+    fi
+    return 0
+}
+
+# --- Small helpers -------------------------------------------------------------
+
+# ea_in_list WORD LIST: true when WORD is one of the words of LIST.
+ea_in_list() {
+    case " $2 " in
+        *" $1 "*) return 0 ;;
+    esac
+    return 1
+}
+
+ea_exists() {
+    [ -e "$1" ] || [ -L "$1" ]
+}
+
+# ea_is_ours_label NAME: true for a launchd label that starts with
+# EtherAudio's prefix or the one from before the rename.
+ea_is_ours_label() {
+    local rest
+    case "$1" in
+        "$EA_PREFIX".*) rest="${1#"$EA_PREFIX".}" ;;
+        "$EA_OLD_PREFIX".*) rest="${1#"$EA_OLD_PREFIX".}" ;;
+        *) return 1 ;;
+    esac
+    case "$rest" in
+        ""|*[!A-Za-z0-9._-]*) return 1 ;;
+    esac
+    return 0
+}
+
+# ea_bundle_value BUNDLE KEY: a top-level Info.plist value, or nothing.
+ea_bundle_value() {
+    [ -f "$1/Contents/Info.plist" ] || return 0
+    plutil -extract "$2" raw -o - "$1/Contents/Info.plist" 2>/dev/null || true
+}
+
+# ea_pkgutil ARGS...: pkgutil on the target volume.
+ea_pkgutil() {
+    if [ -n "$EA_VOL" ]; then
+        pkgutil --volume "$EA_VOL" "$@"
+    else
+        pkgutil "$@"
+    fi
+}
+
+# --- What may be removed -------------------------------------------------------
+
+# ea_allowed PATH: true only for a path of the inventory: the fixed paths,
+# an EtherAudio.app exactly one folder below /Applications, and plists of
+# EtherAudio labels in the launchd folders. Settings and logs are not on it.
+ea_allowed() {
+    local p="$1" rest base dir
+    case "$p" in
+        ""|*/../*|*/..|*/./*|*/.) return 1 ;;
+    esac
+    case "$p" in
+        "$EA_APP"|"$EA_DRIVER"|"$EA_ENGINE"|"$EA_UNINSTALLER"|"$EA_CLEANUP"|"$EA_CLI")
+            return 0 ;;
+        "$EA_APPS"/*/EtherAudio.app)
+            rest="${p#"$EA_APPS"/}"
+            rest="${rest%/EtherAudio.app}"
+            case "$rest" in
+                ""|.|..|*/*) return 1 ;;
+            esac
+            return 0 ;;
+        *.plist)
+            base="${p##*/}"
+            dir="${p%/*}"
+            ea_is_ours_label "${base%.plist}" || return 1
+            [ "$dir" = "$EA_DAEMONS" ] && return 0
+            [ "$dir" = "$EA_AGENTS" ] && return 0
+            case "$dir" in
+                "$EA_USERS"/*/Library/LaunchAgents)
+                    rest="${dir#"$EA_USERS"/}"
+                    rest="${rest%/Library/LaunchAgents}"
+                    case "$rest" in
+                        ""|.|..|*/*) return 1 ;;
+                    esac
+                    return 0 ;;
+            esac
+            return 1 ;;
+    esac
+    return 1
+}
+
+# ea_real_dir DIR: true when DIR is a real folder: no folder on the way
+# down to it from its top folder on the volume (Applications, Library,
+# Users or usr) is a symbolic link. A user can replace a folder in their
+# home (Library, LaunchAgents) with a link, and root must not follow it out
+# of the list. Sets EA_REAL_DIR to the physical path DIR must have, which
+# ea_remove and postinstall compare with the folder they are in before
+# they remove or move anything there.
+ea_real_dir() {
+    local dir="$1" top rest d phys
+    EA_REAL_DIR=""
+    for top in "$EA_APPS" "$EA_VOL/Library" "$EA_USERS" "$EA_VOL/usr"; do
+        case "$dir" in
+            "$top"|"$top"/*) break ;;
+        esac
+        top=""
+    done
+    [ -n "$top" ] || return 1
+    rest="${dir#"$top"}"
+    d="$dir"
+    while [ "$d" != "$top" ]; do
+        if [ -L "$d" ] || [ ! -d "$d" ]; then
+            return 1
+        fi
+        d="${d%/*}"
+    done
+    phys="$(cd -P -- "$top" 2>/dev/null && pwd -P)" || return 1
+    EA_REAL_DIR="$phys$rest"
+    return 0
+}
+
+# ea_remove PATH [WHAT]: removes PATH when it is on the list; refuses
+# anything else, and a path where a folder on the way is a symbolic link.
+# rm runs inside the folder (cd -P, then checked against EA_REAL_DIR), so a
+# folder swapped for a link after the check is not followed either.
+ea_remove() {
+    local parent base
+    if ! ea_allowed "$1"; then
+        ea_warn "not removing $1 (not one of EtherAudio's files)"
+        return 0
+    fi
+    ea_exists "$1" || return 0
+    parent="${1%/*}"
+    base="${1##*/}"
+    if ! ea_real_dir "$parent"; then
+        ea_warn "not removing $1 (a folder on its path is a symbolic link)"
+        return 0
+    fi
+    ea_log "removing $1${2:+ ($2)}"
+    (cd -P -- "$parent" 2>/dev/null && [ "$(pwd -P)" = "$EA_REAL_DIR" ] && rm -rf -- "./$base" 2>/dev/null) \
+        || ea_warn "could not remove $1"
+    return 0
+}
+
+# --- Processes -----------------------------------------------------------------
+
+# ea_procs: "pid uid executable-path" for every process.
+ea_procs() {
+    "$EA_PS" -axww -o pid=,uid=,comm= 2>/dev/null || true
+}
+
+# ea_app_procs: the EtherAudio menu bar apps, any version, any path, any user.
+ea_app_procs() {
+    local pid uid path out
+    out="$(ea_procs)"
+    while read -r pid uid path; do
+        case "$path" in
+            *"$EA_APP_EXEC_TAIL") printf '%s %s %s\n' "$pid" "$uid" "$path" ;;
+        esac
+    done <<EOF
+$out
+EOF
+    return 0
+}
+
+# ea_engine_procs: every etheraudiod process, any path.
+ea_engine_procs() {
+    local pid uid path out
+    out="$(ea_procs)"
+    while read -r pid uid path; do
+        case "$path" in
+            "$EA_ENGINE_NAME"|*/"$EA_ENGINE_NAME") printf '%s %s %s\n' "$pid" "$uid" "$path" ;;
+        esac
+    done <<EOF
+$out
+EOF
+    return 0
+}
+
+# ea_alive_of PIDS...: the ones still running.
+ea_alive_of() {
+    local pid alive=""
+    for pid in "$@"; do
+        if "$EA_KILL" -0 "$pid" 2>/dev/null; then
+            alive="$alive $pid"
+        fi
+    done
+    printf '%s\n' "${alive# }"
+}
+
+# ea_stop_procs WHAT GRACE LIST: asks each process of LIST ("pid uid path"
+# lines) to quit with SIGTERM, waits up to GRACE seconds, then stops the
+# rest with SIGKILL and waits up to 2 s more.
+ea_stop_procs() {
+    local what="$1" grace="$2" list="$3" pid uid path pids="" left i
+    [ -n "$list" ] || return 0
+    while read -r pid uid path; do
+        [ -n "$pid" ] || continue
+        EA_FOUND=1
+        ea_log "asking $what to quit: pid $pid, user id $uid, $path"
+        "$EA_KILL" -TERM "$pid" 2>/dev/null || true
+        pids="$pids $pid"
+    done <<EOF
+$list
+EOF
+    [ -n "$pids" ] || return 0
+    # shellcheck disable=SC2086
+    left="$(ea_alive_of $pids)"
+    i=0
+    while [ -n "$left" ] && [ "$i" -lt $((grace * 2)) ]; do
+        sleep 0.5
+        i=$((i + 1))
+        # shellcheck disable=SC2086
+        left="$(ea_alive_of $left)"
+    done
+    [ -n "$left" ] || { ea_log "$what stopped"; return 0; }
+    for pid in $left; do
+        ea_log "$what pid $pid did not quit within $grace s; stopping it"
+        "$EA_KILL" -KILL "$pid" 2>/dev/null || true
+    done
+    i=0
+    while [ -n "$left" ] && [ "$i" -lt 4 ]; do
+        sleep 0.5
+        i=$((i + 1))
+        # shellcheck disable=SC2086
+        left="$(ea_alive_of $left)"
+    done
+    if [ -n "$left" ]; then
+        ea_warn "$what still running: pid $left"
+    else
+        ea_log "$what stopped"
+    fi
+    return 0
+}
+
+# ea_quit_apps: quits every running EtherAudio menu bar app.
+ea_quit_apps() {
+    local list
+    list="$(ea_app_procs)"
+    if [ -z "$list" ]; then
+        ea_log "no EtherAudio menu bar app running"
+        return 0
+    fi
+    ea_stop_procs "the EtherAudio menu bar app" 5 "$list"
+}
+
+# ea_stop_engines: stops any etheraudiod still running (after the launchd
+# jobs are stopped: started by hand, or left over).
+ea_stop_engines() {
+    local list
+    list="$(ea_engine_procs)"
+    if [ -z "$list" ]; then
+        ea_log "no etheraudiod process running"
+        return 0
+    fi
+    ea_stop_procs "etheraudiod (not started by launchd)" 10 "$list"
+}
+
+# --- launchd -------------------------------------------------------------------
+
+# ea_loaded TARGET: true when launchctl knows the service (system/LABEL,
+# gui/UID/LABEL).
+ea_loaded() {
+    launchctl print "$1" >/dev/null 2>&1
+}
+
+# ea_domain_labels DOMAIN: EtherAudio labels loaded in DOMAIN (system, gui/UID).
+ea_domain_labels() {
+    local out label
+    out="$(launchctl print "$1" 2>/dev/null || true)"
+    out="$(printf '%s\n' "$out" | awk '/^\tservices = \{/ { s = 1; next } s && /^\t\}/ { s = 0 } s { print $NF }')"
+    while read -r label; do
+        if [ -n "$label" ] && ea_is_ours_label "$label"; then
+            printf '%s\n' "$label"
+        fi
+    done <<EOF
+$out
+EOF
+    return 0
+}
+
+# ea_gui_uids: user ids with a login session (a loginwindow process), and
+# the user at the console.
+ea_gui_uids() {
+    local pid uid path out user cuid
+    out="$(ea_procs)"
+    {
+        while read -r pid uid path; do
+            case "$path" in
+                */loginwindow)
+                    if [ -n "$uid" ] && [ "$uid" != 0 ]; then
+                        printf '%s\n' "$uid"
+                    fi ;;
+            esac
+        done <<EOF
+$out
+EOF
+        user="$(stat -f %Su /dev/console 2>/dev/null || true)"
+        if [ -n "$user" ] && [ "$user" != root ] && [ "$user" != loginwindow ]; then
+            cuid="$(id -u "$user" 2>/dev/null || true)"
+            if [ -n "$cuid" ] && [ "$cuid" != 0 ]; then
+                printf '%s\n' "$cuid"
+            fi
+        fi
+    } | sort -un
+    return 0
+}
+
+# ea_bootout TARGET: boots out a service and waits up to 10 s for it to go.
+ea_bootout() {
+    local i=0
+    EA_FOUND=1
+    ea_log "stopping launchd job $1"
+    launchctl bootout "$1" 2>/dev/null || ea_log "launchctl bootout $1 returned an error"
+    while [ "$i" -lt 20 ] && ea_loaded "$1"; do
+        sleep 0.5
+        i=$((i + 1))
+    done
+    if ea_loaded "$1"; then
+        ea_warn "launchd job $1 is still loaded"
+    fi
+    return 0
+}
+
+# ea_stop_jobs [KEEP]: boots out every EtherAudio launchd job but the
+# label KEEP, in the system domain and in each logged-in user's gui domain.
+ea_stop_jobs() {
+    local keep="${1:-}" labels label uid
+    labels="$(
+        for label in $EA_LABELS; do printf '%s\n' "$label"; done
+        ea_domain_labels system
+    )"
+    labels="$(printf '%s\n' "$labels" | sort -u)"
+    for label in $labels; do
+        [ "$label" != "$keep" ] || continue
+        if ea_loaded "system/$label"; then
+            ea_bootout "system/$label"
+        elif ea_in_list "$label" "$EA_LABELS"; then
+            ea_log "launchd job system/$label not loaded"
+        fi
+    done
+    for uid in $(ea_gui_uids); do
+        for label in $(ea_domain_labels "gui/$uid"); do
+            [ "$label" != "$keep" ] || continue
+            ea_bootout "gui/$uid/$label"
+        done
+    done
+    return 0
+}
+
+# ea_remove_plists [KEEP]: removes the plist of every EtherAudio launchd
+# job (label KEEP excepted) from the daemon and agent folders.
+ea_remove_plists() {
+    local keep="${1:-}" f base
+    for f in "$EA_DAEMONS"/*.plist "$EA_AGENTS"/*.plist "$EA_USERS"/*/Library/LaunchAgents/*.plist; do
+        ea_exists "$f" || continue
+        base="${f##*/}"
+        base="${base%.plist}"
+        ea_is_ours_label "$base" || continue
+        [ "$base" != "$keep" ] || continue
+        EA_FOUND=1
+        ea_remove "$f" "launchd job $base"
+    done
+    return 0
+}
+
+# --- Bundles -------------------------------------------------------------------
+
+# ea_receipt_app_paths: EtherAudio.app paths that EtherAudio receipts list
+# (/Applications/EtherAudio.app or one folder below /Applications).
+ea_receipt_app_paths() {
+    local id files rel
+    for id in $(ea_receipts); do
+        files="$(ea_pkgutil --files "$id" 2>/dev/null || true)"
+        files="$(printf '%s\n' "$files" | sed 's|^\./||' | grep -E '^Applications/([^/]+/)?EtherAudio\.app$' || true)"
+        while read -r rel; do
+            [ -n "$rel" ] || continue
+            printf '%s\n' "$EA_VOL/$rel"
+        done <<EOF
+$files
+EOF
+    done
+    return 0
+}
+
+# ea_app_copies: every place an EtherAudio.app may be: /Applications, the
+# installer's EtherAudio.localized folder, and what receipts list.
+ea_app_copies() {
+    {
+        printf '%s\n' "$EA_APP" "$EA_APP_LOCALIZED/EtherAudio.app"
+        ea_receipt_app_paths
+    } | awk '!seen[$0]++'
+    return 0
+}
+
+# ea_remove_app PATH: removes an EtherAudio.app if it is one (bundle id of
+# any version; at /Applications also a bundle without a readable Info.plist,
+# which only a broken copy is). Another program's app of that name is kept
+# (at /Applications/EtherAudio.app a pkg install or install-dev.sh never
+# gets here with one: preinstall stops first, ea_not_ours_at_install_paths).
+ea_remove_app() {
+    local path="$1" id
+    ea_exists "$path" || return 0
+    if [ -L "$path" ]; then
+        EA_FOUND=1
+        ea_remove "$path" "a link"
+        return 0
+    fi
+    [ -d "$path" ] || return 0
+    id="$(ea_bundle_value "$path" CFBundleIdentifier)"
+    if ea_in_list "$id" "$EA_APP_IDS"; then
+        EA_FOUND=1
+        ea_remove "$path" "$id"
+    elif [ -z "$id" ] && [ "$path" = "$EA_APP" ]; then
+        EA_FOUND=1
+        ea_remove "$path" "no readable Info.plist"
+    else
+        ea_warn "keeping $path (bundle id '${id:-none}' is not EtherAudio's)"
+    fi
+    return 0
+}
+
+# ea_remove_localized_dir: the EtherAudio.localized folder the installer
+# made, once it holds no app (only Finder's .localized and .DS_Store).
+ea_remove_localized_dir() {
+    local d="$EA_APP_LOCALIZED" item
+    [ -d "$d" ] && [ ! -L "$d" ] || return 0
+    for item in "$d"/* "$d"/.[!.]*; do
+        ea_exists "$item" || continue
+        case "${item##*/}" in
+            .localized|.DS_Store) ;;
+            *) ea_log "keeping $d (it holds ${item##*/})"; return 0 ;;
+        esac
+    done
+    ea_log "removing the empty folder $d"
+    rm -rf "$d/.localized" "$d/.DS_Store" 2>/dev/null || true
+    rmdir "$d" 2>/dev/null || ea_warn "could not remove $d"
+    return 0
+}
+
+# ea_remove_apps: every copy of the app (see ea_app_copies).
+ea_remove_apps() {
+    local copy copies
+    copies="$(ea_app_copies)"
+    while read -r copy; do
+        [ -n "$copy" ] || continue
+        ea_remove_app "$copy"
+    done <<EOF
+$copies
+EOF
+    ea_remove_localized_dir
+    return 0
+}
+
+# ea_remove_driver: the HAL plug-in (coreaudiod keeps its loaded copy until
+# it restarts). A symbolic link at the driver path is removed whatever it
+# points to (what it points to stays), as ea_remove_app does: the payload
+# would otherwise be written through it into another program's driver.
+ea_remove_driver() {
+    local id
+    ea_exists "$EA_DRIVER" || return 0
+    if [ -L "$EA_DRIVER" ]; then
+        EA_FOUND=1
+        ea_remove "$EA_DRIVER" "a link"
+        return 0
+    fi
+    id="$(ea_bundle_value "$EA_DRIVER" CFBundleIdentifier)"
+    if [ -z "$id" ] || ea_in_list "$id" "$EA_DRIVER_IDS"; then
+        EA_FOUND=1
+        ea_remove "$EA_DRIVER" "${id:-driver}"
+    else
+        ea_warn "keeping $EA_DRIVER (bundle id '$id' is not EtherAudio's)"
+    fi
+    return 0
+}
+
+# ea_not_ours_at_install_paths: true (and each one logged) when another
+# program's bundle is where the install puts the app or the driver: a
+# folder with a readable bundle id that is not EtherAudio's, the bundles
+# ea_remove_app and ea_remove_driver keep (a symbolic link at either path
+# is not counted: the cleanup removes the link, never what it points to,
+# before the payload goes in). The package replaces whatever
+# bundle is at those paths (build.sh: no strict identifier, overwrite
+# upgrade), so preinstall stops the install before anything changes
+# instead (install-dev.sh runs preinstall first, so it stops too).
+ea_not_ours_at_install_paths() {
+    local found=1 id
+    if [ -d "$EA_APP" ] && [ ! -L "$EA_APP" ]; then
+        id="$(ea_bundle_value "$EA_APP" CFBundleIdentifier)"
+        if [ -n "$id" ] && ! ea_in_list "$id" "$EA_APP_IDS"; then
+            ea_log "error: $EA_APP belongs to another program (bundle id '$id'), and installing EtherAudio would replace it. Nothing was removed or installed. Rename or move that app, then install again."
+            found=0
+        fi
+    fi
+    if [ -d "$EA_DRIVER" ] && [ ! -L "$EA_DRIVER" ]; then
+        id="$(ea_bundle_value "$EA_DRIVER" CFBundleIdentifier)"
+        if [ -n "$id" ] && ! ea_in_list "$id" "$EA_DRIVER_IDS"; then
+            ea_log "error: $EA_DRIVER belongs to another program (bundle id '$id'), and installing EtherAudio would replace it. Nothing was removed or installed. Move that driver, then install again."
+            found=0
+        fi
+    fi
+    return "$found"
+}
+
+# ea_cli_is_ours: true when $EA_CLI is the command-line tool EtherAudio
+# installed: its code signature identifier is one of $EA_CLI_IDS (build.sh
+# signs it so, pkg and install-dev.sh alike), or it has no readable
+# signature and an EtherAudio receipt lists it. A file signed with any other
+# identifier (a copy built by hand, which the linker signs as
+# etheraudio-<hash>, or another program) is left alone even when a receipt
+# lists the path: the receipt says what the pkg once put there, not what is
+# there now.
+ea_cli_is_ours() {
+    local info files id
+    info="$(codesign --display --verbose=1 "$EA_CLI" 2>&1 || true)"
+    for id in $EA_CLI_IDS; do
+        case $'\n'"$info"$'\n' in
+            *$'\n'"Identifier=$id"$'\n'*) return 0 ;;
+        esac
+    done
+    case $'\n'"$info"$'\n' in
+        *$'\n'"Identifier="*) return 1 ;;
+    esac
+    # Read the whole list first: grep -q stopping early would make pkgutil
+    # fail (pipefail).
+    for id in $EA_PKG_IDS; do
+        files="$(ea_pkgutil --files "$id" 2>/dev/null || true)"
+        case $'\n'"$files"$'\n' in
+            *$'\n''usr/local/bin/etheraudio'$'\n'*) return 0 ;;
+        esac
+    done
+    return 1
+}
+
+# ea_remove_cli MODE: the command-line tool, when it is EtherAudio's
+# (checked before the receipts are forgotten). Not counted as found: alone
+# it needs no Core Audio restart. Any other etheraudio (one built by hand)
+# is kept by an uninstall; an install puts EtherAudio's in its place, and
+# the log says so.
+ea_remove_cli() {
+    ea_exists "$EA_CLI" || return 0
+    if ea_cli_is_ours; then
+        ea_remove "$EA_CLI" "command-line tool"
+    elif [ "${1:-}" = upgrade ]; then
+        ea_log "not removing $EA_CLI (not installed by EtherAudio); the install replaces it with EtherAudio's etheraudio command"
+    else
+        ea_log "keeping $EA_CLI (not installed by EtherAudio)"
+    fi
+    return 0
+}
+
+# --- Logs and receipts -------------------------------------------------------------
+
+# ea_rotate_engine_log: etheraudiod.log -> etheraudiod.log.1 (.1 -> .2 ...,
+# up to $EA_LOG_KEEP), so the new engine starts a new log.
+ea_rotate_engine_log() {
+    local n="$EA_LOG_KEEP"
+    [ -s "$EA_ENGINE_LOG" ] || return 0
+    rm -f "$EA_ENGINE_LOG.$n" 2>/dev/null || true
+    while [ "$n" -gt 1 ]; do
+        if [ -e "$EA_ENGINE_LOG.$((n - 1))" ]; then
+            mv -f "$EA_ENGINE_LOG.$((n - 1))" "$EA_ENGINE_LOG.$n" 2>/dev/null || true
+        fi
+        n=$((n - 1))
+    done
+    if mv -f "$EA_ENGINE_LOG" "$EA_ENGINE_LOG.1" 2>/dev/null; then
+        ea_log "kept the previous engine log as $EA_ENGINE_LOG.1"
+    else
+        ea_warn "could not rotate $EA_ENGINE_LOG"
+    fi
+    return 0
+}
+
+# ea_receipts: EtherAudio receipts on the target volume (read whole first).
+ea_receipts() {
+    local out
+    out="$(ea_pkgutil --pkgs 2>/dev/null || true)"
+    printf '%s\n' "$out" | grep -E '^(org\.fnlm|church\.thebarn)\.etheraudio\.' || true
+    return 0
+}
+
+# ea_forget_receipts [KEEP]: forgets every EtherAudio receipt but KEEP.
+ea_forget_receipts() {
+    local keep="${1:-}" id
+    for id in $(ea_receipts); do
+        [ "$id" != "$keep" ] || continue
+        EA_FOUND=1
+        ea_log "forgetting installer receipt $id"
+        ea_pkgutil --forget "$id" >/dev/null 2>&1 || ea_warn "pkgutil --forget $id failed"
+    done
+    return 0
+}
+
+# --- The whole cleanup ---------------------------------------------------------
+
+# ea_cleanup MODE: MODE is upgrade (before an install) or uninstall.
+ea_cleanup() {
+    local mode="$1" keep_receipt=""
+    case "$mode" in
+        upgrade) EA_LOG_CREATE=1; keep_receipt="$EA_PKG_ID"; ea_rotate_install_log ;;
+        uninstall) EA_LOG_CREATE=0 ;;
+        *) ea_warn "unknown cleanup mode '$mode'"; return 0 ;;
+    esac
+    EA_FOUND=0
+    EA_PROBLEMS=0
+    ea_log "cleaning up every earlier EtherAudio ($mode, volume ${EA_VOL:-/}); settings are kept"
+
+    if [ -z "$EA_VOL" ]; then
+        ea_stop_jobs
+        ea_quit_apps
+        ea_stop_engines
+    else
+        ea_log "volume $EA_VOL is not the running system: no services or processes to stop"
+    fi
+
+    ea_remove_plists
+    ea_remove_apps
+    ea_remove_driver
+    if ea_exists "$EA_ENGINE"; then
+        EA_FOUND=1
+        ea_remove "$EA_ENGINE" "engine"
+    fi
+    if [ "$mode" = upgrade ]; then
+        # The install puts in new ones (uninstall.sh keeps or removes its own).
+        ea_remove "$EA_UNINSTALLER" "uninstaller"
+        ea_remove "$EA_CLEANUP" "uninstaller"
+    fi
+    ea_remove_cli "$mode"
+    if [ "$mode" = upgrade ]; then
+        ea_rotate_engine_log
+    fi
+    ea_forget_receipts "$keep_receipt"
+
+    if [ "$EA_PROBLEMS" -eq 0 ]; then
+        ea_log "cleanup done"
+    else
+        ea_log "cleanup done with $EA_PROBLEMS warning(s)"
+    fi
+    return 0
+}
+
+ea_usage() {
+    sed -n '/^# Usage:/,/^#   -h, --help/p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+}
+
+ea_main() {
+    local mode=upgrade target=/
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --upgrade) mode=upgrade ;;
+            --uninstall) mode=uninstall ;;
+            --target)
+                [ $# -ge 2 ] || { echo "ea-cleanup: --target needs a volume" >&2; exit 2; }
+                target="$2"
+                shift ;;
+            -h|--help) ea_usage; exit 0 ;;
+            *) echo "ea-cleanup: unknown option: $1 (see --help)" >&2; exit 2 ;;
+        esac
+        shift
+    done
+    ea_set_target "$target"
+    ea_cleanup "$mode"
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+    set -euo pipefail
+    ea_main "$@"
+fi

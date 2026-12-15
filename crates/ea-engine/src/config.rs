@@ -107,6 +107,22 @@ pub struct PtpSection {
     /// socket then takes all unicast PTP sent to this Mac, including the
     /// other program's (SPEC 6).
     pub unicast_replies: bool,
+    /// Leader: log2 of the Announce interval. Default 0 (1 s, faster
+    /// failover); the AES67 default is 1 (2 s); range 0..4 (SPEC 6).
+    pub log_announce_interval: i8,
+    /// Leader: logMinDelayReqInterval told to followers in Delay_Resp.
+    /// Default -3 (8 per second, a better path delay); the AES67 default is
+    /// 0 (1 per second); range -3..2 (AES67 -3..5, and 1588-2008 7.7.2.4
+    /// allows at most logSyncInterval + 5 = 2) (SPEC 6).
+    pub log_min_delay_req_interval: i8,
+    /// announceReceiptTimeout in announce intervals: how long the followed
+    /// leader may be silent before it is dropped. Default 3 (also the AES67
+    /// default); range 2..10 (SPEC 6).
+    pub announce_receipt_timeout: u8,
+    /// The PTP clock identity used when the host has no usable MAC address
+    /// (SPEC 6): written once by the engine, so it stays the same across
+    /// restarts. Empty until then.
+    pub fallback_clock_identity: String,
 }
 
 impl Default for PtpSection {
@@ -117,7 +133,19 @@ impl Default for PtpSection {
             priority1: 250,
             priority2: 250,
             unicast_replies: false,
+            log_announce_interval: 0,
+            log_min_delay_req_interval: -3,
+            announce_receipt_timeout: 3,
+            fallback_clock_identity: String::new(),
         }
+    }
+}
+
+impl PtpSection {
+    /// The persisted fallback clock identity, if set and valid.
+    pub fn fallback_identity(&self) -> Option<ea_core::ptp::ClockIdentity> {
+        ea_core::ptp::ClockIdentity::parse_dashed_hex(&self.fallback_clock_identity)
+            .filter(|id| id.is_local_random())
     }
 }
 
@@ -578,6 +606,50 @@ impl Config {
         }
         if self.ptp.domain > 127 {
             return Err(invalid("ptp.domain must be 0..127"));
+        }
+        {
+            use ea_core::ptp::port::{
+                log_min_delay_req_interval_range, ANNOUNCE_RECEIPT_TIMEOUT_RANGE,
+                DEFAULT_LOG_SYNC_INTERVAL, LOG_ANNOUNCE_INTERVAL_RANGE,
+            };
+            let ranges: [(&str, i32, std::ops::RangeInclusive<i32>); 3] = [
+                (
+                    "ptp.log_announce_interval",
+                    self.ptp.log_announce_interval.into(),
+                    (*LOG_ANNOUNCE_INTERVAL_RANGE.start()).into()
+                        ..=(*LOG_ANNOUNCE_INTERVAL_RANGE.end()).into(),
+                ),
+                (
+                    "ptp.log_min_delay_req_interval",
+                    self.ptp.log_min_delay_req_interval.into(),
+                    {
+                        let r = log_min_delay_req_interval_range(DEFAULT_LOG_SYNC_INTERVAL);
+                        (*r.start()).into()..=(*r.end()).into()
+                    },
+                ),
+                (
+                    "ptp.announce_receipt_timeout",
+                    self.ptp.announce_receipt_timeout.into(),
+                    (*ANNOUNCE_RECEIPT_TIMEOUT_RANGE.start()).into()
+                        ..=(*ANNOUNCE_RECEIPT_TIMEOUT_RANGE.end()).into(),
+                ),
+            ];
+            for (name, v, r) in ranges {
+                if !r.contains(&v) {
+                    return Err(invalid(format!(
+                        "{name} must be {}..{} (got {v})",
+                        r.start(),
+                        r.end()
+                    )));
+                }
+            }
+        }
+        if !self.ptp.fallback_clock_identity.is_empty() && self.ptp.fallback_identity().is_none() {
+            return Err(invalid(format!(
+                "ptp.fallback_clock_identity must be empty or a locally administered clock \
+                 identity like 02-1D-C1-FF-FE-12-34-56 (got {:?})",
+                self.ptp.fallback_clock_identity
+            )));
         }
         if crate::qos::QosProfile::parse(&self.network.qos).is_none() {
             return Err(invalid(crate::qos::parse_error(
@@ -1641,6 +1713,105 @@ mod tests {
             .unwrap_err()
             .to_string()
             .contains("network.foo"));
+    }
+
+    /// PTP profile values (SPEC 6): EtherAudio's defaults, the AES67
+    /// defaults selectable, range checks, files without the fields keep
+    /// the defaults and are not rewritten; the fallback identity is
+    /// checked.
+    #[test]
+    fn ptp_profile_settings() {
+        let d = PtpSection::default();
+        assert_eq!(
+            (
+                d.log_announce_interval,
+                d.log_min_delay_req_interval,
+                d.announce_receipt_timeout
+            ),
+            (0, -3, 3)
+        );
+        let mut v = serde_json::to_value(base()).unwrap();
+        for k in [
+            "log_announce_interval",
+            "log_min_delay_req_interval",
+            "announce_receipt_timeout",
+            "fallback_clock_identity",
+        ] {
+            v["ptp"].as_object_mut().unwrap().remove(k);
+        }
+        let Loaded::V2 {
+            cfg,
+            warnings,
+            changed,
+        } = load_text(&v.to_string(), "studio").unwrap()
+        else {
+            panic!("not v2")
+        };
+        assert!(!changed, "an older file must not be rewritten");
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(cfg.ptp, PtpSection::default());
+        let mut c = base();
+        // The AES67-2018 Annex A defaults.
+        c.ptp.log_announce_interval = 1;
+        c.ptp.log_min_delay_req_interval = 0;
+        c.ptp.announce_receipt_timeout = 3;
+        c.validate().unwrap();
+        let back = parse_strict(&serde_json::to_value(&c).unwrap()).unwrap();
+        assert_eq!(back.ptp, c.ptp);
+        for (f, want) in [
+            (
+                (|c: &mut Config| c.ptp.log_announce_interval = -1) as fn(&mut Config),
+                "ptp.log_announce_interval must be 0..4 (got -1)",
+            ),
+            (
+                |c| c.ptp.log_announce_interval = 5,
+                "ptp.log_announce_interval must be 0..4 (got 5)",
+            ),
+            (
+                |c| c.ptp.log_min_delay_req_interval = -4,
+                "ptp.log_min_delay_req_interval must be -3..2 (got -4)",
+            ),
+            (
+                |c| c.ptp.log_min_delay_req_interval = 3,
+                "ptp.log_min_delay_req_interval must be -3..2 (got 3)",
+            ),
+            (
+                |c| c.ptp.announce_receipt_timeout = 1,
+                "ptp.announce_receipt_timeout must be 2..10 (got 1)",
+            ),
+            (
+                |c| c.ptp.announce_receipt_timeout = 11,
+                "ptp.announce_receipt_timeout must be 2..10 (got 11)",
+            ),
+        ] {
+            let mut c = base();
+            f(&mut c);
+            assert_eq!(c.validate().unwrap_err().to_string(), want);
+        }
+        for v in 0..=4 {
+            let mut c = base();
+            c.ptp.log_announce_interval = v;
+            c.validate().unwrap();
+        }
+        let mut c = base();
+        c.ptp.log_min_delay_req_interval = 2;
+        c.ptp.announce_receipt_timeout = 10;
+        c.validate().unwrap();
+        c.ptp.announce_receipt_timeout = 2;
+        c.validate().unwrap();
+        // Fallback identity: empty, or a locally administered EUI-64.
+        let mut c = base();
+        c.ptp.fallback_clock_identity = "02-1D-C1-FF-FE-12-34-56".into();
+        c.validate().unwrap();
+        assert!(c.ptp.fallback_identity().is_some());
+        for bad in ["00-1D-C1-FF-FE-12-34-56", "02-1D-C1", "hello"] {
+            c.ptp.fallback_clock_identity = bad.into();
+            assert!(c
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("ptp.fallback_clock_identity"));
+        }
     }
 
     #[test]

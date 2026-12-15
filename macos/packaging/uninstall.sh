@@ -3,25 +3,30 @@
 # License, v. 2.0. If a copy of the MPL was not distributed with this
 # file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
-# Removes EtherAudio from this Mac (docs/SPEC.md section 11): stops and
-# unloads the engine daemon, quits the menu bar app, deletes the driver, app,
-# engine and launchd plist, deletes the command-line tool
-# /usr/local/bin/etheraudio when it is EtherAudio's (never the folder),
-# forgets the installer receipts and restarts coreaudiod. The configuration (/Library/Application Support/EtherAudio/
-# config.json, plus the config.json.v1-backup* copy the 0.0.2 engine makes
-# when it migrates a 0.0.1 file and any config.json.bad-* files) and the
-# engine log are kept unless --purge is given; --purge also deletes the
-# app's preferences of the user logged in at the console. When settings or
-# logs are kept, the installed copy of this script is kept with them, so
+# Removes EtherAudio from this Mac (docs/SPEC.md section 11), using the
+# same list as every install (ea-cleanup, next to this script; in the
+# repository scripts/ea-cleanup): stops every EtherAudio launchd job (the
+# engine daemon of this and earlier versions, in the system domain and each
+# logged-in user's gui domain), quits every running EtherAudio menu bar
+# app, stops any etheraudiod still running, deletes the launchd plists, the
+# app (and a copy an earlier installer put in
+# /Applications/EtherAudio.localized), the driver and the engine, deletes the
+# command-line tool /usr/local/bin/etheraudio when it is EtherAudio's (never
+# the folder), forgets every EtherAudio installer receipt and restarts
+# coreaudiod. It also removes what builds before the identifier rename
+# left (prefix church.thebarn.etheraudio), so it uninstalls an older
+# EtherAudio as well as this one.
+#
+# The configuration (/Library/Application Support/EtherAudio/config.json,
+# plus the config.json.v1-backup* copy the 0.0.2 engine makes when it
+# migrates a 0.0.1 file and any config.json.bad-* files) and the logs are
+# kept unless --purge is given; --purge also deletes the app's preferences
+# of the user logged in at the console. When settings or logs are kept, the
+# installed copies of this script and ea-cleanup are kept with them, so
 # running it again with --purge deletes them later. Core Audio is restarted
 # only when EtherAudio itself was found (not when only kept settings and
 # logs are left). network-state.json (the engine's memory of another IGMP
 # querier on the network, a cache rather than a setting) is always removed.
-#
-# Also removes what builds before the identifier rename left (prefix
-# church.thebarn.etheraudio, docs/SPEC.md section 11): their launch daemon
-# label and plist, installer receipt, command-line tool signature and app
-# preferences, so it uninstalls an older EtherAudio as well as this one.
 #
 # Installed copy: /Library/Application Support/EtherAudio/uninstall.sh
 #
@@ -37,32 +42,7 @@
 
 set -euo pipefail
 
-LABEL="org.fnlm.etheraudio.engine"
-# Before the rename (0.0.2-alpha.1, alpha.2, the test builds alpha.3 and the
-# alpha.4 test builds made before the rename).
-OLD_LABEL="church.thebarn.etheraudio.engine"
-DRIVER="/Library/Audio/Plug-Ins/HAL/EtherAudio.driver"
-APP="/Applications/EtherAudio.app"
-SUPPORT_DIR="/Library/Application Support/EtherAudio"
-ENGINE="$SUPPORT_DIR/etheraudiod"
-SELF_COPY="$SUPPORT_DIR/uninstall.sh"
-CONFIG="$SUPPORT_DIR/config.json"
-# The engine's cache of a querier heard on the network (SPEC 7.9): never kept.
-NET_STATE="$SUPPORT_DIR/network-state.json"
-PLIST="/Library/LaunchDaemons/$LABEL.plist"
-OLD_PLIST="/Library/LaunchDaemons/$OLD_LABEL.plist"
-LOG_DIR="/Library/Logs/EtherAudio"
-CLI="/usr/local/bin/etheraudio"
-# build.sh signs the command-line tool with this identifier.
-CLI_ID="org.fnlm.etheraudio.cli"
-PKG_ID="org.fnlm.etheraudio.pkg"
-# The same before the rename.
-OLD_CLI_ID="church.thebarn.etheraudio.cli"
-OLD_PKG_ID="church.thebarn.etheraudio.pkg"
-# The menu bar app's bundle ids: its preferences domains and data folders.
-APP_IDS="org.fnlm.etheraudio.app church.thebarn.etheraudio.app"
-# Installer receipts of this and earlier builds.
-RECEIPT_PATTERN='^\(org\.fnlm\|church\.thebarn\)\.etheraudio\.'
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 PURGE=0
 ASSUME_YES=0
@@ -125,32 +105,26 @@ fi
 
 # --- From here on we are root. --------------------------------------------------
 
-# Engine daemon (and the one of a build before the rename).
-daemon_found=0
-for label in "$LABEL" "$OLD_LABEL"; do
-    if launchctl print "system/$label" >/dev/null 2>&1; then
-        FOUND=1
-        daemon_found=1
-        log "Stopping engine daemon $label"
-        launchctl bootout "system/$label" 2>/dev/null || warn "launchctl bootout $label failed"
-        i=0
-        while [ "$i" -lt 20 ] && launchctl print "system/$label" >/dev/null 2>&1; do
-            sleep 0.5
-            i=$((i + 1))
-        done
+# The list of what EtherAudio installs, and the code that removes it: next
+# to this script (installed copy, disk image), or in scripts/ (repository).
+CLEANUP=""
+for candidate in "$HERE/ea-cleanup" "$HERE/scripts/ea-cleanup"; do
+    if [ -f "$candidate" ]; then
+        CLEANUP="$candidate"
+        break
     fi
 done
-if [ "$daemon_found" -eq 0 ]; then
-    log "Engine daemon not loaded"
-fi
+[ -n "$CLEANUP" ] || die "ea-cleanup was not found next to ${BASH_SOURCE[0]}; use the uninstaller on the EtherAudio disk image"
+# shellcheck source=SCRIPTDIR/scripts/ea-cleanup
+. "$CLEANUP"
+EA_NAME="uninstall"
+ea_set_target /
 
-# Menu bar app.
-if pkill -x EtherAudio >/dev/null 2>&1; then
-    FOUND=1
-    log "Quit EtherAudio.app"
-fi
+CONFIG="$EA_SUPPORT/config.json"
+# The engine's cache of a querier heard on the network (SPEC 7.9): never kept.
+NET_STATE="$EA_SUPPORT/network-state.json"
 
-# forget_app_prefs: for each of the app's bundle ids ($APP_IDS, current
+# forget_app_prefs: for each of the app's bundle ids ($EA_APP_IDS, current
 # and before the rename), deletes the preferences domain (routing window
 # frame, LoginItemDefaultApplied, LoginItemRegisteredPath,
 # LegacyDataMigrated) and the routing window's web data
@@ -172,7 +146,7 @@ forget_app_prefs() {
     if [ -z "$uid" ]; then
         return 0
     fi
-    for id in $APP_IDS; do
+    for id in $EA_APP_IDS; do
         if launchctl asuser "$uid" sudo -u "$user" \
             defaults delete "$id" >/dev/null 2>&1; then
             echo "    deleted the app preferences of $user ($id)"
@@ -187,7 +161,8 @@ forget_app_prefs() {
     return 0
 }
 
-# remove PATH: deletes a file or directory if present.
+# remove PATH: deletes a file or directory if present (the settings and
+# logs with --purge, which ea-cleanup never touches).
 remove() {
     if [ -e "$1" ] || [ -L "$1" ]; then
         echo "    removing $1"
@@ -195,59 +170,16 @@ remove() {
     fi
 }
 
-# cli_is_ours: true when $CLI is the command-line tool EtherAudio installed:
-# its code signature carries $CLI_ID or, from a build before the rename,
-# $OLD_CLI_ID (build.sh signs it so, pkg and install-dev.sh alike), or it
-# has no readable signature and an installer receipt ($PKG_ID or
-# $OLD_PKG_ID) lists it. A file signed with any other identifier (a copy built by
-# hand, which the linker signs as etheraudio-<hash>, or another program) is
-# left alone even when the receipt lists the path: the receipt says what the
-# pkg once put there, not what is there now.
-cli_is_ours() {
-    local info files
-    info="$(codesign --display --verbose=1 "$CLI" 2>&1 || true)"
-    case $'\n'"$info"$'\n' in
-        *$'\n'"Identifier=$CLI_ID"$'\n'*) return 0 ;;
-        *$'\n'"Identifier=$OLD_CLI_ID"$'\n'*) return 0 ;;
-        *$'\n'"Identifier="*) return 1 ;;
-    esac
-    # Read the whole list first: grep -q stopping early would make pkgutil
-    # fail (pipefail).
-    local pkg
-    for pkg in "$PKG_ID" "$OLD_PKG_ID"; do
-        files="$(pkgutil --files "$pkg" 2>/dev/null || true)"
-        case $'\n'"$files"$'\n' in
-            *$'\n''usr/local/bin/etheraudio'$'\n'*) return 0 ;;
-        esac
-    done
-    return 1
-}
-
-log "Removing files"
-for path in "$PLIST" "$OLD_PLIST" "$DRIVER" "$APP" "$ENGINE"; do
-    if [ -e "$path" ] || [ -L "$path" ]; then
-        FOUND=1
-    fi
-done
-remove "$PLIST"
-remove "$OLD_PLIST"
-remove "$DRIVER"
-remove "$APP"
-remove "$ENGINE"
-# Not counted as found: on its own it needs no Core Audio restart. Checked
-# before the receipts are forgotten below.
-if [ -f "$CLI" ] || [ -L "$CLI" ]; then
-    if cli_is_ours; then
-        remove "$CLI"
-    else
-        echo "    keeping $CLI (not installed by EtherAudio)"
-    fi
-fi
+# Everything EtherAudio installed, as an install would clean it up, and
+# every receipt. uninstall.sh and ea-cleanup themselves are kept or removed
+# below.
+ea_cleanup uninstall
+FOUND="$EA_FOUND"
 
 if [ "$PURGE" -eq 1 ]; then
     # Deleting the running script is safe: bash keeps the open file.
-    remove "$SUPPORT_DIR"
-    remove "$LOG_DIR"
+    remove "$EA_SUPPORT"
+    remove "$EA_LOG_DIR"
     forget_app_prefs
 else
     remove "$NET_STATE"
@@ -263,34 +195,19 @@ else
             kept=1
         fi
     done
-    if [ -d "$LOG_DIR" ]; then
-        echo "    keeping $LOG_DIR"
+    if [ -d "$EA_LOG_DIR" ]; then
+        echo "    keeping $EA_LOG_DIR"
         kept=1
     fi
-    if [ "$kept" -eq 1 ] && [ -f "$SELF_COPY" ]; then
+    if [ "$kept" -eq 1 ] && [ -f "$EA_UNINSTALLER" ]; then
         # Kept with the settings, so they can be deleted later with --purge.
-        echo "    keeping $SELF_COPY (it can delete the kept files later)"
+        echo "    keeping $EA_UNINSTALLER and $EA_CLEANUP (they can delete the kept files later)"
     else
-        remove "$SELF_COPY"
+        remove "$EA_UNINSTALLER"
+        remove "$EA_CLEANUP"
         # Remove the support directory only if nothing is left in it.
-        rmdir "$SUPPORT_DIR" 2>/dev/null || true
+        rmdir "$EA_SUPPORT" 2>/dev/null || true
     fi
-fi
-
-# Installer receipts (org.fnlm.etheraudio.*, and church.thebarn.etheraudio.*
-# from before the rename). Read the whole list first (pipefail).
-receipts="$(pkgutil --pkgs 2>/dev/null || true)"
-receipts="$(printf '%s\n' "$receipts" | grep "$RECEIPT_PATTERN" || true)"
-if [ -n "$receipts" ]; then
-    FOUND=1
-    log "Forgetting installer receipts"
-    while IFS= read -r pkg; do
-        [ -n "$pkg" ] || continue
-        pkgutil --forget "$pkg" >/dev/null || warn "pkgutil --forget $pkg failed"
-        echo "    forgot $pkg"
-    done <<EOF
-$receipts
-EOF
 fi
 
 # Core Audio drops the device once it reloads without the plug-in. When

@@ -13,13 +13,13 @@ fix common problems. The engine, the app and the installer are built by
 calls the same CMake commands shown here.
 
 Versions in this guide: EtherAudio 0.0.2 (development builds say
-`0.0.2-alpha.5`), macOS 15 (Sequoia) or later, Apple silicon or Intel.
+`0.0.2-alpha.6`), macOS 15 (Sequoia) or later, Apple silicon or Intel.
 
 What changed for builders in 0.0.2:
 
 - **One version string.** The version comes from `Cargo.toml`
   (`[workspace.package] version`). CMake reads it for the driver, `build.sh`
-  reads it for the pkg name (`EtherAudio-0.0.2-alpha.5.pkg`) and checks that
+  reads it for the pkg name (`EtherAudio-0.0.2-alpha.6.pkg`) and checks that
   the app's `Info.plist` carries the same value
   (`macos/packaging/tests/test-versions.sh` checks it on any machine).
 - **Icons** come from the icon package, `EtherAudio-Icon-Package/` (as
@@ -318,7 +318,7 @@ Typical driver messages:
 
 | Message | Meaning |
 | --- | --- |
-| `driver: EtherAudio 0.0.2-alpha.5 initialised: 64 outputs x 64 inputs, input latency 240, output latency 240 frames, icon file://…` | The HAL loaded and initialised the plug-in with the stored size and latencies. `icon` is empty when the bundle has no `DeviceIcon.icns`. |
+| `driver: EtherAudio 0.0.2-alpha.6 initialised: 64 outputs x 64 inputs, input latency 240, output latency 240 frames, icon file://…` | The HAL loaded and initialised the plug-in with the stored size and latencies. `icon` is empty when the bundle has no `DeviceIcon.icns`. |
 | `engine link: connected to engine region, instance …, 64 outputs x 64 inputs, … bytes` | Shared memory is mapped. Audio can flow. |
 | `device: requesting 128 outputs x 32 inputs, … (now 64 x 64)` | The engine's settings differ from the device; the driver asked Core Audio for a configuration change. |
 | `device: now 128 outputs x 32 inputs, input latency …` | Core Audio applied the change. Apps see a new stream format. |

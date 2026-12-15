@@ -15,7 +15,10 @@
 #   Uninstall EtherAudio.command   from dmg/; double-click to remove EtherAudio
 #   LICENSE.txt                    the repository LICENSE (MPL 2.0)
 #   .bundled/uninstall.sh          copy of uninstall.sh, used by the .command when
-#                                  the installed one is missing
+#                                  the installed one is missing or older (does not
+#                                  use ea-cleanup)
+#   .bundled/ea-cleanup            copy of scripts/ea-cleanup, the list of what an
+#                                  install leaves, which uninstall.sh uses
 #   .VolumeIcon.icns               with --icon: the volume icon (custom icon flag
 #                                  set on the volume root, no Finder scripting)
 #
@@ -28,7 +31,7 @@
 #
 # Usage: macos/packaging/make-dmg.sh --pkg PKG --version VERSION --output DMG [options]
 #   --pkg PATH        the installer pkg to put on the image
-#   --version V       full version, e.g. 0.0.2-alpha.5 (volume name and Read Me)
+#   --version V       full version, e.g. 0.0.2-alpha.6 (volume name and Read Me)
 #   --output PATH     the disk image to write (replaced if it exists)
 #   --icon PATH       optional .icns for the volume icon (build.sh passes the app's AppIcon.icns)
 #   --notarized       the pkg is notarized (build.sh passes it when NOTARY_PROFILE is set):
@@ -86,7 +89,8 @@ esac
 if [ -n "$ICON" ] && [ ! -f "$ICON" ]; then
     die "icon not found: $ICON"
 fi
-for f in "$DMG_SRC/$COMMAND_NAME" "$DMG_SRC/$README_NAME" "$PACKAGING_DIR/uninstall.sh" "$REPO_ROOT/LICENSE"; do
+for f in "$DMG_SRC/$COMMAND_NAME" "$DMG_SRC/$README_NAME" "$PACKAGING_DIR/uninstall.sh" \
+    "$PACKAGING_DIR/scripts/ea-cleanup" "$REPO_ROOT/LICENSE"; do
     [ -f "$f" ] || die "missing $f"
 done
 
@@ -147,6 +151,7 @@ ditto --norsrc --noextattr "$PKG" "$STAGE/$PKG_NAME"
 cp "$DMG_SRC/$COMMAND_NAME" "$STAGE/$COMMAND_NAME"
 cp "$REPO_ROOT/LICENSE" "$STAGE/LICENSE.txt"
 cp "$PACKAGING_DIR/uninstall.sh" "$STAGE/.bundled/uninstall.sh"
+cp "$PACKAGING_DIR/scripts/ea-cleanup" "$STAGE/.bundled/ea-cleanup"
 # The template's comment lines (license header, section markers) start with '#'.
 [ "$(grep -c -x -e "$NN_BEGIN" -e "$NN_END" "$DMG_SRC/$README_NAME")" -eq 2 ] \
     || die "$README_NAME needs one '$NN_BEGIN' and one '$NN_END' line"
@@ -166,7 +171,7 @@ if [ -n "$ICON" ]; then
 fi
 
 chmod 644 "$STAGE/$PKG_NAME" "$STAGE/LICENSE.txt" "$STAGE/$README_NAME"
-chmod 755 "$STAGE/$COMMAND_NAME" "$STAGE/.bundled/uninstall.sh"
+chmod 755 "$STAGE/$COMMAND_NAME" "$STAGE/.bundled/uninstall.sh" "$STAGE/.bundled/ea-cleanup"
 chmod 755 "$STAGE/.bundled"
 if [ -n "$ICON" ]; then
     chmod 644 "$STAGE/.VolumeIcon.icns"

@@ -69,7 +69,8 @@ commands:
                                              refresh, priority markings, firewall, clock
                                              timing, receive stops, findings with fixes
   network qos aes67|dante|dante_cs7          priority markings (applies at once); keep
-                                             aes67 unless the switch is set up for Dante
+                                             aes67 unless the switch is set up for Dante;
+                                             dante gives clock and audio one class
   network querier auto|on|off                backup IGMP querier
   network refresh on|off                     keep EtherAudio's multicast subscriptions alive
   shm tone [--channel 1] [--freq 1000] [--level -12] [--duration S]
@@ -1424,11 +1425,19 @@ fn format_status(v: &Value) -> String {
             s(&v["node_id_conflict"]["other_ip"])
         );
     }
+    // 0.0.2-alpha.6 engines tell "locked without a delay measurement" apart.
+    let locked = if c["locked"].as_bool() == Some(true)
+        && c["lock_state"].as_str() == Some("locked_without_delay")
+    {
+        "yes (no delay measurement)"
+    } else {
+        yes_no(&c["locked"])
+    };
     out += &format!(
         "Clock:   role {}, mode {}, locked {}, GM {}, offset {} ns, path delay {} ns, epoch {}\n",
         s(&c["role"]),
         s(&c["mode"]),
-        yes_no(&c["locked"]),
+        locked,
         s(&c["gm_identity"]),
         s(&c["offset_ns"]),
         s(&c["mean_path_delay_ns"]),
@@ -2186,6 +2195,7 @@ mod tests {
             "version": "0.0.2", "device_name": "foh", "interface": "en0", "ip": "10.0.0.2",
             "engine_state": 2, "uptime_s": 5,
             "clock": {"role": "follower", "mode": "auto", "locked": true, "ptp_enabled": true,
+                "lock_state": "locked_without_delay",
                 "gm_identity": "00-1D-C1", "offset_ns": 12, "mean_path_delay_ns": 0, "epoch": 1,
                 "master_ip": "10.0.0.9", "freq_ppm": 8.125, "media_steps": 1,
                 "ptp": {"rx_sync": 800, "rx_follow_up": 800, "tx_delay_req": 100,
@@ -2199,6 +2209,10 @@ mod tests {
                     "warning": "Some audio from this source arrives too late or too early to play (3% of packets)."}]
         });
         let t = format_status(&v);
+        assert!(
+            t.contains("locked yes (no delay measurement), GM 00-1D-C1"),
+            "{t}"
+        );
         assert!(
             t.contains("leader address 10.0.0.9, rate 8.125 ppm, clock steps 1"),
             "{t}"

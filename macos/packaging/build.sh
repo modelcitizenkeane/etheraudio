@@ -7,7 +7,7 @@
 # and the download dist/EtherAudio-<version>.dmg, a disk image that holds the
 # pkg, "Read Me.txt", "Uninstall EtherAudio.command" and LICENSE.txt
 # (docs/SPEC.md section 11). The version is the workspace version in
-# Cargo.toml ([workspace.package] version, e.g. 0.0.2-alpha.5); the app and
+# Cargo.toml ([workspace.package] version, e.g. 0.0.2-alpha.6); the app and
 # the driver must carry the same CFBundleShortVersionString.
 #
 #   1. engine   cargo build --release (aarch64 + x86_64 apple-darwin), lipo;
@@ -20,8 +20,10 @@
 #   4. stage    dist/root.noindex/{Applications,Library/...,usr/local/bin} = the
 #               installed layout
 #   5. sign     SIGN_ID (Developer ID Application) or ad-hoc "-"
-#   6. package  pkgbuild (scripts, non-relocatable bundles) + productbuild
-#               (welcome, license and conclusion pages, app icon background)
+#   6. package  pkgbuild (scripts with ea-cleanup; every bundle installed
+#               exactly at its path: not relocatable, no strict bundle id,
+#               checked in the built PackageInfo) + productbuild (welcome,
+#               license and conclusion pages, app icon background)
 #   7. notarize optional: xcrun notarytool submit --wait, xcrun stapler staple,
 #               then spctl must accept the pkg as notarized Developer ID
 #   8. dmg      make-dmg.sh puts the (stapled) pkg on the disk image; codesign
@@ -80,7 +82,9 @@ DIST_DIR="${DIST_DIR:-$REPO_ROOT/dist}"
 # or Spotlight next to the installed /Applications/EtherAudio.app.
 BUILD_DIR="$DIST_DIR/build.noindex"
 ROOT_DIR="$DIST_DIR/root.noindex"
-LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+# Launch Services' tool (EA_LSREGISTER replaces it in
+# tests/test-launch-services.sh); see ls_forget.
+LSREGISTER="${EA_LSREGISTER:-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister}"
 DRIVER_SRC="$REPO_ROOT/macos/driver"
 DRIVER_BUILD="${DRIVER_BUILD_DIR:-$DRIVER_SRC/build}"
 CARGO_TARGET="${CARGO_TARGET_DIR:-$REPO_ROOT/target}"
@@ -105,6 +109,9 @@ REL_APP="Applications/EtherAudio.app"
 REL_SUPPORT="Library/Application Support/EtherAudio"
 REL_ENGINE="$REL_SUPPORT/etheraudiod"
 REL_UNINSTALL="$REL_SUPPORT/uninstall.sh"
+# The list of what EtherAudio installs, used by uninstall.sh (and by the
+# pkg scripts, which carry their own copy).
+REL_CLEANUP="$REL_SUPPORT/ea-cleanup"
 REL_PLIST="Library/LaunchDaemons/$LABEL.plist"
 # The command-line tool. /usr/local/bin is on the default PATH (/etc/paths);
 # the payload creates it when a fresh Mac does not have it yet.
@@ -113,7 +120,7 @@ REL_CLI="usr/local/bin/etheraudio"
 # --- Helpers -----------------------------------------------------------------
 
 # workspace_version CARGO_TOML: prints the [workspace.package] version of the
-# workspace manifest (e.g. 0.0.2-alpha.5), the single source of the version
+# workspace manifest (e.g. 0.0.2-alpha.6), the single source of the version
 # string (SPEC 1.1). Fails when the section or the key is missing or the
 # value does not start with N.N.N. Tested by tests/test-versions.sh.
 workspace_version() {
@@ -130,7 +137,7 @@ workspace_version() {
 }
 
 # bundle_version VERSION: the numeric part used as CFBundleVersion
-# ("0.0.2-alpha.5" -> "0.0.2"), as the driver's CMakeLists.txt does.
+# ("0.0.2-alpha.6" -> "0.0.2"), as the driver's CMakeLists.txt does.
 bundle_version() {
     printf '%s\n' "${1%%[!0-9.]*}"
 }
@@ -179,6 +186,94 @@ plist_set_bool() {
         || "$PLISTBUDDY" -c "Add :$2 bool $3" "$1"
 }
 
+# plist_set_string PLIST KEYPATH VALUE: sets or adds a string.
+plist_set_string() {
+    "$PLISTBUDDY" -c "Set :$2 $3" "$1" 2>/dev/null \
+        || "$PLISTBUDDY" -c "Add :$2 string $3" "$1"
+}
+
+# component_plist ROOT OUT: the component property list for pkgbuild
+# --component-plist. Starts from pkgbuild --analyze of ROOT and sets, for
+# every bundle (and nested bundle) in it:
+#   BundleIsRelocatable false     the installer must not look for a copy the
+#                                 user moved and update it there;
+#   BundleHasStrictIdentifier false   the installer must not refuse a bundle
+#                                 with another bundle id at the install path.
+#                                 With true (what --analyze gives the app),
+#                                 PackageKit decides before preinstall runs
+#                                 that it may not replace an EtherAudio.app
+#                                 with another id and installs the new app
+#                                 beside it, in
+#                                 /Applications/EtherAudio.localized (seen
+#                                 when 0.0.2-alpha.5 was installed over a
+#                                 build with the old bundle id);
+#   BundleOverwriteAction upgrade the bundle replaces whatever is there, as
+#                                 a whole;
+#   BundleIsVersionChecked false  a newer version on disk is replaced too.
+# Tested by tests/test-pkg-info.sh.
+component_plist() {
+    local root="$1" out="$2" n=0
+    rm -f "$out"
+    pkgbuild --analyze --root "$root" "$out" >/dev/null
+    _component_plist_edit "$out" ""
+    while "$PLISTBUDDY" -c "Print :$n" "$out" >/dev/null 2>&1; do
+        n=$((n + 1))
+    done
+    [ "$n" -gt 0 ] || die "pkgbuild --analyze found no bundles in $root"
+}
+
+# _component_plist_edit PLIST PREFIX: edits the bundle dictionaries of the
+# array at PREFIX (":" path, "" for the top level) and their ChildBundles.
+_component_plist_edit() {
+    local plist="$1" prefix="$2" n=0 entry
+    while "$PLISTBUDDY" -c "Print :$prefix$n" "$plist" >/dev/null 2>&1; do
+        entry="$prefix$n"
+        plist_set_bool "$plist" "$entry:BundleIsRelocatable" false
+        plist_set_bool "$plist" "$entry:BundleHasStrictIdentifier" false
+        plist_set_bool "$plist" "$entry:BundleIsVersionChecked" false
+        plist_set_string "$plist" "$entry:BundleOverwriteAction" upgrade
+        echo "    $("$PLISTBUDDY" -c "Print :$entry:RootRelativeBundlePath" "$plist" 2>/dev/null): relocatable=false strict-identifier=false overwrite=upgrade"
+        if "$PLISTBUDDY" -c "Print :$entry:ChildBundles:0" "$plist" >/dev/null 2>&1; then
+            _component_plist_edit "$plist" "$entry:ChildBundles:"
+        fi
+        n=$((n + 1))
+    done
+}
+
+# check_package_info PACKAGEINFO BUNDLE_PATH...: the PackageInfo of a built
+# component package must list each bundle, relocate none, hold none to a
+# strict identifier, and upgrade each. Prints what is wrong and fails.
+# Tested by tests/test-pkg-info.sh.
+check_package_info() {
+    local info="$1" path flat bad=0 section inner
+    shift
+    flat="$(tr -d '\n' < "$info")"
+    for section in relocate strict-identifier; do
+        case "$flat" in
+            *"<$section/>"*) ;;
+            *"<$section>"*"</$section>"*)
+                inner="${flat#*<"$section">}"
+                inner="${inner%%</"$section">*}"
+                case "$inner" in
+                    *"<bundle"*)
+                        echo "    PackageInfo: <$section> lists bundles" >&2
+                        bad=1 ;;
+                esac ;;
+        esac
+    done
+    for path in "$@"; do
+        case "$flat" in
+            *"<bundle path=\"./$path\""*) ;;
+            *) echo "    PackageInfo: no bundle ./$path" >&2; bad=1 ;;
+        esac
+    done
+    case "$flat" in
+        *"<upgrade-bundle>"*) ;;
+        *) echo "    PackageInfo: no <upgrade-bundle> section" >&2; bad=1 ;;
+    esac
+    [ "$bad" -eq 0 ]
+}
+
 # sign PATH [codesign options...]: codesign with SIGN_ID. Hardened runtime and
 # a secure timestamp only with a real identity (ad-hoc signatures cannot be
 # timestamped and are not notarized anyway).
@@ -225,6 +320,16 @@ copy_clean() {
     rm -rf "$2"
     mkdir -p "$(dirname "$2")"
     ditto --norsrc --noextattr "$1" "$2"
+}
+
+# ls_forget BUNDLE: Launch Services (the list macOS uses to open an app by
+# name) forgets BUNDLE, so that a build or staging copy is never opened
+# instead of the installed /Applications/EtherAudio.app (which it never
+# forgets). Called right after each copy is made. Never fails.
+ls_forget() {
+    [ "$1" != "/Applications/EtherAudio.app" ] || return 0
+    [ -x "$LSREGISTER" ] || return 0
+    "$LSREGISTER" -u "$1" >/dev/null 2>&1 || true
 }
 
 # notarize FILE: submits a pkg or dmg with notarytool (waits for the result),
@@ -485,13 +590,16 @@ mkdir -p "$ROOT_DIR"
 
 copy_clean "$DRIVER_OUT" "$ROOT_DIR/$REL_DRIVER"
 copy_clean "$APP_OUT" "$ROOT_DIR/$REL_APP"
+ls_forget "$APP_OUT"
+ls_forget "$ROOT_DIR/$REL_APP"
 copy_clean "$ENGINE_OUT" "$ROOT_DIR/$REL_ENGINE"
 copy_clean "$CLI_OUT" "$ROOT_DIR/$REL_CLI"
 copy_clean "$PACKAGING_DIR/uninstall.sh" "$ROOT_DIR/$REL_UNINSTALL"
+copy_clean "$PACKAGING_DIR/scripts/ea-cleanup" "$ROOT_DIR/$REL_CLEANUP"
 copy_clean "$PACKAGING_DIR/$LABEL.plist" "$ROOT_DIR/$REL_PLIST"
 
 plutil -lint "$ROOT_DIR/$REL_PLIST" >/dev/null || die "$REL_PLIST is not a valid property list"
-chmod 755 "$ROOT_DIR/$REL_ENGINE" "$ROOT_DIR/$REL_UNINSTALL" "$ROOT_DIR/$REL_CLI"
+chmod 755 "$ROOT_DIR/$REL_ENGINE" "$ROOT_DIR/$REL_UNINSTALL" "$ROOT_DIR/$REL_CLEANUP" "$ROOT_DIR/$REL_CLI"
 chmod 644 "$ROOT_DIR/$REL_PLIST"
 # Directories as on a stock system (/Applications is root:admin 0775;
 # usr, usr/local and usr/local/bin are root:wheel 0755). pkgbuild
@@ -511,11 +619,11 @@ sign "$ROOT_DIR/$REL_CLI" --identifier "$CLI_ID"
 sign "$ROOT_DIR/$REL_DRIVER"
 sign "$ROOT_DIR/$REL_APP"
 
-# Keep Launch Services from treating the build and staging copies as apps
-# (the installed copy in /Applications is the only one users should see).
-for copy in "$APP_OUT" "$ROOT_DIR/$REL_APP"; do
-    [ -x "$LSREGISTER" ] && "$LSREGISTER" -u "$copy" 2>/dev/null || true
-done
+# Again after signing: Launch Services must not treat the build and
+# staging copies as apps (the installed copy in /Applications is the only
+# one users should see).
+ls_forget "$APP_OUT"
+ls_forget "$ROOT_DIR/$REL_APP"
 
 if [ "$MAKE_PKG" -eq 0 ]; then
     step "Done (no pkg). Staged and signed tree: $ROOT_DIR"
@@ -529,23 +637,18 @@ step "Building component package"
 SCRIPTS_STAGE="$BUILD_DIR/scripts"
 rm -rf "$SCRIPTS_STAGE"
 mkdir -p "$SCRIPTS_STAGE"
-cp "$PACKAGING_DIR/scripts/preinstall" "$PACKAGING_DIR/scripts/postinstall" "$SCRIPTS_STAGE/"
-chmod 755 "$SCRIPTS_STAGE/preinstall" "$SCRIPTS_STAGE/postinstall"
+# preinstall and postinstall source ea-cleanup next to them; postinstall
+# checks the installed app against ea-version.
+cp "$PACKAGING_DIR/scripts/preinstall" "$PACKAGING_DIR/scripts/postinstall" \
+    "$PACKAGING_DIR/scripts/ea-cleanup" "$SCRIPTS_STAGE/"
+printf '%s\n' "$VERSION" > "$SCRIPTS_STAGE/ea-version"
+chmod 755 "$SCRIPTS_STAGE/preinstall" "$SCRIPTS_STAGE/postinstall" "$SCRIPTS_STAGE/ea-cleanup"
+chmod 644 "$SCRIPTS_STAGE/ea-version"
 
-# Component plist: start from pkgbuild's analysis of the staged bundles, then
-# make every bundle non-relocatable (Installer must not "follow" a copy of the
-# app or driver found elsewhere on disk) and always overwrite.
+# Component plist: every bundle is installed exactly at its path, replacing
+# whatever is there (see component_plist).
 COMPONENT_PLIST="$BUILD_DIR/components.plist"
-rm -f "$COMPONENT_PLIST"
-pkgbuild --analyze --root "$ROOT_DIR" "$COMPONENT_PLIST"
-n=0
-while "$PLISTBUDDY" -c "Print :$n" "$COMPONENT_PLIST" >/dev/null 2>&1; do
-    plist_set_bool "$COMPONENT_PLIST" "$n:BundleIsRelocatable" false
-    plist_set_bool "$COMPONENT_PLIST" "$n:BundleIsVersionChecked" false
-    echo "    $(plist_value "$COMPONENT_PLIST" "$n:RootRelativeBundlePath"): relocatable=false"
-    n=$((n + 1))
-done
-[ "$n" -gt 0 ] || die "pkgbuild --analyze found no bundles in $ROOT_DIR"
+component_plist "$ROOT_DIR" "$COMPONENT_PLIST"
 
 rm -f "$BUILD_DIR/$COMPONENT_PKG"
 pkgbuild \
@@ -557,6 +660,18 @@ pkgbuild \
     --install-location / \
     --ownership recommended \
     "$BUILD_DIR/$COMPONENT_PKG"
+
+# What the installer will do with the bundles, as the built package says.
+EXPANDED="$BUILD_DIR/component.expanded"
+rm -rf "$EXPANDED"
+pkgutil --expand "$BUILD_DIR/$COMPONENT_PKG" "$EXPANDED"
+check_package_info "$EXPANDED/PackageInfo" "$REL_APP" "$REL_DRIVER" \
+    || die "the component package would not install every bundle exactly at its path (see above)"
+for f in preinstall postinstall ea-cleanup ea-version; do
+    [ -f "$EXPANDED/Scripts/$f" ] || die "the component package lacks Scripts/$f"
+done
+echo "    PackageInfo: no bundle relocatable, none with a strict identifier; scripts with ea-cleanup"
+rm -rf "$EXPANDED"
 
 step "Building product archive"
 RESOURCES_STAGE="$BUILD_DIR/resources"

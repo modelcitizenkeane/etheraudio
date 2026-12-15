@@ -45,7 +45,7 @@ use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use ea_core::hostclock;
-use ea_core::ptp::{ClockIdentity, PtpConfig};
+use ea_core::ptp::PtpConfig;
 use ea_core::shm::{ENGINE_STATE_FREERUN, ENGINE_STATE_STOPPED};
 
 use crate::clock::{ClockShared, ClockStatus, MediaClock, PtpPorts, PtpSockets, PtpThreadCtx};
@@ -141,7 +141,7 @@ fn run(args: args::Args) -> Result<(), String> {
         .config
         .clone()
         .unwrap_or_else(config::default_config_path);
-    let (cfg, outcome) = config::load_or_create(&config_path, &hostname)
+    let (mut cfg, outcome) = config::load_or_create(&config_path, &hostname)
         .map_err(|e| format!("config {}: {e}", config_path.display()))?;
     match &outcome {
         config::LoadOutcome::Loaded { warnings } => {
@@ -186,10 +186,35 @@ fn run(args: args::Args) -> Result<(), String> {
     if let Some(w) = &selected.warning {
         log::warn!("{w}");
     }
-    let clock_identity = match iface.usable_mac() {
-        Some(mac) => ClockIdentity::from_mac(mac),
-        None => ClockIdentity::random().map_err(|e| format!("random clock identity: {e}"))?,
-    };
+    let all_ifaces = netif::list_quick().unwrap_or_default();
+    let (clock_identity, id_source) =
+        clock::choose_clock_identity(&iface, &all_ifaces, cfg.ptp.fallback_identity())?;
+    match id_source {
+        clock::IdentitySource::InterfaceMac => {}
+        clock::IdentitySource::OtherMac(name) => log::info!(
+            "ptp: {} has no MAC address; clock identity {clock_identity} is from {name}'s",
+            iface.name
+        ),
+        clock::IdentitySource::Persisted => log::warn!(
+            "ptp: no usable MAC address; using the saved clock identity {clock_identity} \
+             (non-standard: not from a MAC address, IEEE 1588-2008 7.5.2.2)"
+        ),
+        clock::IdentitySource::NewRandom => {
+            cfg.ptp.fallback_clock_identity = clock_identity.to_dashed_hex();
+            match config::save_atomic(&config_path, &cfg) {
+                Ok(()) => log::warn!(
+                    "ptp: no usable MAC address; made the clock identity {clock_identity} and \
+                     saved it in the config so it stays the same (non-standard: not from a \
+                     MAC address, IEEE 1588-2008 7.5.2.2)"
+                ),
+                Err(e) => log::warn!(
+                    "ptp: no usable MAC address; using the random clock identity \
+                     {clock_identity} (non-standard), but could not save it, so it changes \
+                     on the next start: {e}"
+                ),
+            }
+        }
+    }
 
     let api_addr = args
         .api_bind
@@ -231,6 +256,12 @@ fn run(args: args::Args) -> Result<(), String> {
     ptp_cfg.domain = cfg.ptp.domain;
     ptp_cfg.priority1 = cfg.ptp.priority1;
     ptp_cfg.priority2 = cfg.ptp.priority2;
+    ptp_cfg.log_announce_interval = cfg.ptp.log_announce_interval;
+    ptp_cfg.log_min_delay_req_interval = cfg.ptp.log_min_delay_req_interval;
+    ptp_cfg.announce_receipt_timeout = cfg.ptp.announce_receipt_timeout;
+    // For the management CLOCK_DESCRIPTION (answered read-only, SPEC 6.1).
+    ptp_cfg.protocol_address = Some(ip);
+    ptp_cfg.user_description = cfg.device_name.clone();
     let cfg_unicast_replies = cfg.ptp.unicast_replies;
     let cfg_qos = cfg.qos_profile();
     let ptp_ports = match args.test_ptp_ports {

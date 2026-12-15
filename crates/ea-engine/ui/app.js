@@ -432,6 +432,7 @@ function clockWords(c) {
   // A clock warning turns the pill amber (banner b-clock).
   const warn = clockWarnings(c).length > 0;
   if (c.role === 'leader') return { tone: warn ? 'warn' : 'lead', text: 'this Mac leads' };
+  if (c.role === 'follower' && c.locked && c.lock_state === 'locked_without_delay') return { tone: 'warn', text: 'locked to network leader, no delay measurement' };
   if (c.role === 'follower' && c.locked) return { tone: warn ? 'warn' : 'ok', text: 'locked to network leader' };
   if (c.role === 'follower') return { tone: 'warn', text: 'locking to network leader' };
   return { tone: 'warn', text: 'no leader found, own clock' };

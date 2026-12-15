@@ -208,7 +208,15 @@ seconds.
   leader's identity. The only clock warning that is expected is
   "Following the network clock leader, but no delay measurement yet":
   some Dante leaders never answer this Mac's delay requests, and audio
-  still stays in step.
+  still stays in step. The clock then says "locked to network leader, no
+  delay measurement" (menu bar: "PTP locked, no delay measurement").
+- **Checking the clock with PTP tools.** EtherAudio answers PTP
+  management queries read-only, so `pmc` from linuxptp on another
+  computer can read its clock: for example
+  `pmc -4 -b 0 'GET DEFAULT_DATA_SET' 'GET PORT_DATA_SET'` (current,
+  parent and time properties data sets and the clock description too).
+  Settings cannot be changed that way; use the routing page or the
+  config.
 - **Dante Virtual Soundcard on the same Mac.** Both programs use the clock
   ports (UDP 319 and 320). EtherAudio shares them when Dante Virtual
   Soundcard allows it; whether it does has not been checked yet (see
@@ -239,6 +247,17 @@ seconds.
   which is what EtherAudio follows.
 - **Without Dante gear**, one EtherAudio Mac becomes the leader by
   itself. Nothing to set.
+- **When an EtherAudio Mac leads a mixed AES67 network** (other AES67
+  devices follow it), its clock settings are inside the AES67 ranges but
+  faster than the AES67 defaults: an announcement every second (AES67: 2 s)
+  and up to 8 delay requests per second from each follower (AES67: 1).
+  That gives faster failover and a better delay measurement. To use the
+  AES67 defaults instead, set `ptp.log_announce_interval` to 1 and
+  `ptp.log_min_delay_req_interval` to 0 in the config (ranges 0..4 and
+  -3..2; `ptp.announce_receipt_timeout`, 2..10, default 3, is how many
+  announcement intervals a silent leader is waited for). They apply at
+  once, no restart. With many followers, 0 for the delay requests eases the
+  load on the Mac.
 
 ### Clock warnings and what to do
 

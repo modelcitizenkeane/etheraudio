@@ -5,7 +5,7 @@
   file, You can obtain one at https://mozilla.org/MPL/2.0/.
 
   productbuild distribution for EtherAudio (docs/SPEC.md section 11).
-  build.sh substitutes @VERSION@ (full version, e.g. 0.0.2-alpha.5),
+  build.sh substitutes @VERSION@ (full version, e.g. 0.0.2-alpha.6),
   @PKG_VERSION@ (numeric part, e.g. 0.0.2), @PKG_ID@ and @COMPONENT_PKG@
   before use.
 

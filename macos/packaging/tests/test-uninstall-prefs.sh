@@ -9,9 +9,10 @@
 # (church.thebarn.etheraudio.app), and their routing window data folders, as
 # the user logged in at the console (not as root, which $USER/$UID name
 # under sudo), do nothing when nobody is logged in, and never fail under
-# set -e. Runs anywhere with bash (no macOS tools): the function and the
-# APP_IDS line are extracted from uninstall.sh and evaluated with stand-ins
-# for stat, id and launchctl.
+# set -e. Runs anywhere with bash (no macOS tools): the function is
+# extracted from uninstall.sh and the EA_APP_IDS line (the list of bundle
+# ids) from scripts/ea-cleanup, and evaluated with stand-ins for stat, id
+# and launchctl.
 #
 # Usage: macos/packaging/tests/test-uninstall-prefs.sh
 
@@ -25,8 +26,8 @@ UNINSTALL_SH="$HERE/../uninstall.sh"
 func="$(sed -n '/^forget_app_prefs() {$/,/^}$/p' "$UNINSTALL_SH")"
 [ -n "$func" ] || { echo "FAIL: forget_app_prefs not found in uninstall.sh" >&2; exit 1; }
 eval "$func"
-ids_line="$(grep '^APP_IDS=' "$UNINSTALL_SH")"
-[ -n "$ids_line" ] || { echo "FAIL: APP_IDS not found in uninstall.sh" >&2; exit 1; }
+ids_line="$(grep '^EA_APP_IDS=' "$HERE/../scripts/ea-cleanup")"
+[ -n "$ids_line" ] || { echo "FAIL: EA_APP_IDS not found in scripts/ea-cleanup" >&2; exit 1; }
 eval "$ids_line"
 
 # --purge must call it.

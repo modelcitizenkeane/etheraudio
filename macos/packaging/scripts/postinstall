@@ -10,85 +10,106 @@
 #
 # Fixes ownership and permissions (and puts back the owner and mode of an
 # existing /usr/local or /usr/local/bin, as preinstall recorded them),
-# creates the log directory, (re)loads the engine launchd daemon, restarts
-# coreaudiod so it loads the new driver, and relaunches the menu bar app for
-# the logged-in user. The engine creates its
-# default config file itself on first start.
+# creates the log directory, then:
+#   - repairs a misplaced app: if an installer put the new EtherAudio.app
+#     beside an older one (/Applications/EtherAudio.localized/EtherAudio.app,
+#     or another copy an EtherAudio receipt lists), moves it to
+#     /Applications/EtherAudio.app, or removes the copy when /Applications
+#     already has the new app;
+#   - removes any EtherAudio launchd plist but the current one and forgets
+#     any EtherAudio receipt but org.fnlm.etheraudio.pkg (preinstall
+#     normally did both);
+#   - stops every EtherAudio launchd job and any etheraudiod still running,
+#     then loads the engine daemon, restarts coreaudiod so it loads the new
+#     driver;
+#   - checks and logs the result: exactly one engine process, from the
+#     installed path, under the current label; no other EtherAudio launchd
+#     job or plist; /Applications/EtherAudio.app with the current bundle id
+#     and this version, and no other copy where installers put one; no
+#     other EtherAudio receipt. Other copies of EtherAudio.app that
+#     Spotlight knows (outside the Trash and build folders), or that Launch
+#     Services knows for the user at the console (lsregister -dump, read
+#     only), are named, not removed;
+#   - quits any EtherAudio menu bar app still running and launches the
+#     installed one for the user at the console.
+# The engine creates its default config file itself on first start, and
+# the menu bar app moves its preferences from before the identifier rename
+# on its first launch.
 #
-# Upgrade from builds before the identifier rename (prefix
-# church.thebarn.etheraudio, docs/SPEC.md section 11): makes sure the old
-# launch daemon is unloaded and its plist gone before the new one loads
-# (preinstall normally did both), and forgets the old installer receipt.
-# The menu bar app moves its own preferences on its first launch.
+# This version is read from ea-version next to this script (build.sh writes
+# it into the pkg) or from EA_EXPECTED_VERSION (install-dev.sh sets it).
 #
-# Best-effort and idempotent: safe to run repeatedly; problems are reported
-# but the script exits 0 so the installer does not roll back a correct file
-# installation over a service hiccup. Details land in /var/log/install.log.
+# Best-effort and idempotent: safe to run repeatedly; problems are logged as
+# warnings but the script exits 0 so the installer does not roll back a
+# correct file installation over a service hiccup. Every step is logged
+# with a timestamp to stdout (/var/log/install.log) and to
+# /Library/Logs/EtherAudio/install.log.
 
 set -euo pipefail
 
-LABEL="org.fnlm.etheraudio.engine"
-# Before the rename. Used only to clean up an older install.
-OLD_LABEL="church.thebarn.etheraudio.engine"
-OLD_RECEIPT_PATTERN='^church\.thebarn\.etheraudio\.'
-TARGET_VOLUME="${3:-/}"
-TARGET_VOLUME="${TARGET_VOLUME%/}"   # "/" -> "", "/Volumes/X/" -> "/Volumes/X"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ ! -f "$SCRIPT_DIR/ea-cleanup" ]; then
+    echo "EtherAudio postinstall: error: $SCRIPT_DIR/ea-cleanup is missing; this package is incomplete" >&2
+    exit 1
+fi
+# shellcheck source=SCRIPTDIR/ea-cleanup
+. "$SCRIPT_DIR/ea-cleanup"
+EA_NAME="postinstall"
+ea_set_target "${3:-/}"
+EA_LOG_CREATE=1
 
-PLIST="$TARGET_VOLUME/Library/LaunchDaemons/$LABEL.plist"
-OLD_PLIST="$TARGET_VOLUME/Library/LaunchDaemons/$OLD_LABEL.plist"
-SUPPORT_DIR="$TARGET_VOLUME/Library/Application Support/EtherAudio"
-ENGINE="$SUPPORT_DIR/etheraudiod"
-DRIVER="$TARGET_VOLUME/Library/Audio/Plug-Ins/HAL/EtherAudio.driver"
-APP="$TARGET_VOLUME/Applications/EtherAudio.app"
-LOG_DIR="$TARGET_VOLUME/Library/Logs/EtherAudio"
-CLI="$TARGET_VOLUME/usr/local/bin/etheraudio"
+EXPECTED_VERSION=""
+if [ -f "$SCRIPT_DIR/ea-version" ]; then
+    EXPECTED_VERSION="$(sed -n '1p' "$SCRIPT_DIR/ea-version" 2>/dev/null || true)"
+fi
+EXPECTED_VERSION="${EXPECTED_VERSION:-${EA_EXPECTED_VERSION:-}}"
 
-log() {
-    echo "EtherAudio postinstall: $*"
-}
-
-warn() {
-    echo "EtherAudio postinstall: warning: $*" >&2
-}
+ea_log "setting up EtherAudio ${EXPECTED_VERSION:-(version not given)} on volume ${EA_VOL:-/}"
 
 # --- Files and permissions -------------------------------------------------
 
-mkdir -p "$LOG_DIR" || warn "could not create $LOG_DIR"
-chown root:wheel "$LOG_DIR" 2>/dev/null || warn "chown $LOG_DIR failed"
-chmod 755 "$LOG_DIR" 2>/dev/null || warn "chmod $LOG_DIR failed"
+mkdir -p "$EA_LOG_DIR" || ea_warn "could not create $EA_LOG_DIR"
+chown root:wheel "$EA_LOG_DIR" 2>/dev/null || ea_warn "chown $EA_LOG_DIR failed"
+chmod 755 "$EA_LOG_DIR" 2>/dev/null || ea_warn "chmod $EA_LOG_DIR failed"
 
-if [ -f "$PLIST" ]; then
+if [ -f "$EA_PLIST" ]; then
     # launchd refuses daemon plists that are group/world writable or not
     # owned by root.
-    chown root:wheel "$PLIST" || warn "chown $PLIST failed"
-    chmod 644 "$PLIST" || warn "chmod $PLIST failed"
+    chown root:wheel "$EA_PLIST" || ea_warn "chown $EA_PLIST failed"
+    chmod 644 "$EA_PLIST" || ea_warn "chmod $EA_PLIST failed"
 else
-    warn "$PLIST is missing"
+    ea_warn "$EA_PLIST is missing"
 fi
 
-if [ -d "$SUPPORT_DIR" ]; then
-    chown root:wheel "$SUPPORT_DIR" || warn "chown $SUPPORT_DIR failed"
-    chmod 755 "$SUPPORT_DIR" || warn "chmod $SUPPORT_DIR failed"
+if [ -d "$EA_SUPPORT" ]; then
+    chown root:wheel "$EA_SUPPORT" || ea_warn "chown $EA_SUPPORT failed"
+    chmod 755 "$EA_SUPPORT" || ea_warn "chmod $EA_SUPPORT failed"
 fi
-if [ -f "$ENGINE" ]; then
-    chown root:wheel "$ENGINE" || warn "chown $ENGINE failed"
-    chmod 755 "$ENGINE" || warn "chmod $ENGINE failed"
+if [ -f "$EA_ENGINE" ]; then
+    chown root:wheel "$EA_ENGINE" || ea_warn "chown $EA_ENGINE failed"
+    chmod 755 "$EA_ENGINE" || ea_warn "chmod $EA_ENGINE failed"
 else
-    warn "$ENGINE is missing"
+    ea_warn "$EA_ENGINE is missing"
+fi
+for f in "$EA_UNINSTALLER" "$EA_CLEANUP"; do
+    if [ -f "$f" ]; then
+        chown root:wheel "$f" || ea_warn "chown $f failed"
+        chmod 755 "$f" || ea_warn "chmod $f failed"
+    fi
+done
+
+if [ -d "$EA_DRIVER" ]; then
+    chown -R root:wheel "$EA_DRIVER" || ea_warn "chown $EA_DRIVER failed"
+    chmod -R go-w "$EA_DRIVER" || ea_warn "chmod $EA_DRIVER failed"
+else
+    ea_warn "$EA_DRIVER is missing"
 fi
 
-if [ -d "$DRIVER" ]; then
-    chown -R root:wheel "$DRIVER" || warn "chown $DRIVER failed"
-    chmod -R go-w "$DRIVER" || warn "chmod $DRIVER failed"
+if [ -f "$EA_CLI" ]; then
+    chown root:wheel "$EA_CLI" || ea_warn "chown $EA_CLI failed"
+    chmod 755 "$EA_CLI" || ea_warn "chmod $EA_CLI failed"
 else
-    warn "$DRIVER is missing"
-fi
-
-if [ -f "$CLI" ]; then
-    chown root:wheel "$CLI" || warn "chown $CLI failed"
-    chmod 755 "$CLI" || warn "chmod $CLI failed"
-else
-    warn "$CLI is missing"
+    ea_warn "$EA_CLI is missing"
 fi
 
 # The installer may have given an existing /usr/local or /usr/local/bin the
@@ -99,68 +120,142 @@ if [ -n "${INSTALLER_TEMP:-}" ] && [ -f "$INSTALLER_TEMP/etheraudio-dir-modes" ]
         [ -n "$dir" ] && [ -d "$dir" ] && [ ! -L "$dir" ] || continue
         now="$(stat -f '%u:%g %Lp' "$dir" 2>/dev/null || true)"
         if [ "$now" != "$owner $mode" ]; then
-            log "putting back owner $owner and mode $mode of $dir"
-            chown "$owner" "$dir" || warn "chown $dir failed"
-            chmod "$mode" "$dir" || warn "chmod $dir failed"
+            ea_log "putting back owner $owner and mode $mode of $dir"
+            chown "$owner" "$dir" || ea_warn "chown $dir failed"
+            chmod "$mode" "$dir" || ea_warn "chmod $dir failed"
         fi
     done < "$INSTALLER_TEMP/etheraudio-dir-modes"
     rm -f "$INSTALLER_TEMP/etheraudio-dir-modes" || true
 fi
 
-# --- Before the rename ------------------------------------------------------
+# --- The app where it belongs ------------------------------------------------
 
-if [ -e "$OLD_PLIST" ] || [ -L "$OLD_PLIST" ]; then
-    log "removing old $OLD_PLIST"
-    rm -f "$OLD_PLIST" || warn "could not remove $OLD_PLIST"
-fi
+# app_is_new PATH: the current bundle id and (when known) this version.
+app_is_new() {
+    [ -d "$1" ] && [ ! -L "$1" ] || return 1
+    [ "$(ea_bundle_value "$1" CFBundleIdentifier)" = "$EA_APP_ID" ] || return 1
+    [ -z "$EXPECTED_VERSION" ] && return 0
+    [ "$(ea_bundle_value "$1" CFBundleShortVersionString)" = "$EXPECTED_VERSION" ]
+}
 
-# The old receipt lists the same files under the old package id; forget it
-# so pkgutil and uninstall.sh see one EtherAudio. Read the whole list first
-# (grep stopping early would make pkgutil fail under pipefail).
-old_pkgs="$(pkgutil --volume "${TARGET_VOLUME:-/}" --pkgs 2>/dev/null || true)"
-old_pkgs="$(printf '%s\n' "$old_pkgs" | grep "$OLD_RECEIPT_PATTERN" || true)"
-if [ -n "$old_pkgs" ]; then
-    while IFS= read -r pkg; do
-        [ -n "$pkg" ] || continue
-        log "forgetting old installer receipt $pkg"
-        pkgutil --volume "${TARGET_VOLUME:-/}" --forget "$pkg" >/dev/null 2>&1 \
-            || warn "pkgutil --forget $pkg failed"
-    done <<RECEIPTS
-$old_pkgs
-RECEIPTS
-fi
+# An installer that met an app with another bundle id at
+# /Applications/EtherAudio.app put the new one beside it, in
+# /Applications/EtherAudio.localized (build.sh now turns that off, see
+# BundleHasStrictIdentifier). Move it into place, or remove such a copy
+# when /Applications already has the new app. A copy in a folder reached
+# through a symbolic link is neither moved nor removed (ea_real_dir).
+repair_app() {
+    local copy copies have_new=0
+    if app_is_new "$EA_APP"; then
+        have_new=1
+    fi
+    copies="$(ea_app_copies)"
+    while read -r copy; do
+        [ -n "$copy" ] && [ "$copy" != "$EA_APP" ] || continue
+        [ -d "$copy" ] && [ ! -L "$copy" ] || continue
+        if [ "$have_new" -eq 0 ] && app_is_new "$copy"; then
+            # Only from a real folder: a folder on the way that is a
+            # symbolic link would make root move an app from elsewhere.
+            if ! ea_real_dir "${copy%/*}"; then
+                ea_warn "not moving $copy to $EA_APP (a folder on its path is a symbolic link)"
+                continue
+            fi
+            ea_log "the new app was put at $copy; moving it to $EA_APP"
+            ea_remove_app "$EA_APP"
+            if ea_exists "$EA_APP"; then
+                ea_warn "could not make room at $EA_APP; the new app stays at $copy"
+                continue
+            fi
+            # mv from inside the folder (cd -P, checked again there), as
+            # ea_remove does.
+            if ea_real_dir "${copy%/*}" \
+                && (cd -P -- "${copy%/*}" 2>/dev/null && [ "$(pwd -P)" = "$EA_REAL_DIR" ] \
+                    && mv -- ./EtherAudio.app "$EA_APP" 2>/dev/null); then
+                have_new=1
+            else
+                ea_warn "could not move $copy to $EA_APP"
+            fi
+        else
+            ea_remove_app "$copy"
+        fi
+    done <<EOF
+$copies
+EOF
+    ea_remove_localized_dir
+    return 0
+}
+repair_app
 
-if [ -n "$TARGET_VOLUME" ]; then
-    log "installed onto $TARGET_VOLUME; services start when that system boots"
+# --- Leftovers ------------------------------------------------------------------
+
+# preinstall normally removed these; an older preinstall (install-dev.sh
+# from an old checkout) may not have.
+ea_remove_plists "$EA_LABEL"
+ea_forget_receipts "$EA_PKG_ID"
+
+# --- Check what is on disk ---------------------------------------------------------
+
+check_files() {
+    local id version copy copies f base others=""
+    id="$(ea_bundle_value "$EA_APP" CFBundleIdentifier)"
+    version="$(ea_bundle_value "$EA_APP" CFBundleShortVersionString)"
+    if app_is_new "$EA_APP"; then
+        ea_log "check: $EA_APP is $id $version"
+    else
+        ea_warn "check: $EA_APP is '${id:-missing}' '${version:-?}', expected $EA_APP_ID ${EXPECTED_VERSION:-}"
+    fi
+    copies="$(ea_app_copies)"
+    while read -r copy; do
+        [ -n "$copy" ] && [ "$copy" != "$EA_APP" ] || continue
+        if ea_exists "$copy"; then
+            ea_warn "check: another copy of the app is still at $copy"
+        fi
+    done <<EOF
+$copies
+EOF
+    for f in "$EA_DAEMONS"/*.plist "$EA_AGENTS"/*.plist "$EA_USERS"/*/Library/LaunchAgents/*.plist; do
+        ea_exists "$f" || continue
+        base="${f##*/}"
+        base="${base%.plist}"
+        if ea_is_ours_label "$base" && [ "$f" != "$EA_PLIST" ]; then
+            ea_warn "check: an old launchd plist is still there: $f"
+        fi
+    done
+    for id in $(ea_receipts); do
+        [ "$id" = "$EA_PKG_ID" ] || others="$others $id"
+    done
+    if [ -n "$others" ]; then
+        ea_warn "check: old installer receipts are still recorded:$others"
+    else
+        ea_log "check: no installer receipt but $EA_PKG_ID (written when the install ends)"
+    fi
+    return 0
+}
+
+if [ -n "$EA_VOL" ]; then
+    check_files
+    ea_log "installed onto $EA_VOL; services start when that system boots"
     exit 0
 fi
 
 # --- Engine daemon -----------------------------------------------------------
 
-# Idempotent: unload whatever is loaded (preinstall normally did this; the
-# old label too, which holds the network ports and must be gone before the
-# new engine starts), make sure the label is not disabled, then load the
-# installed plist.
-for label in "$OLD_LABEL" "$LABEL"; do
-    if launchctl print "system/$label" >/dev/null 2>&1; then
-        log "unloading running engine daemon $label"
-        launchctl bootout "system/$label" 2>/dev/null || warn "launchctl bootout $label failed"
-        i=0
-        while [ "$i" -lt 20 ] && launchctl print "system/$label" >/dev/null 2>&1; do
-            sleep 0.5
-            i=$((i + 1))
-        done
-    fi
-done
-launchctl enable "system/$LABEL" 2>/dev/null || warn "launchctl enable failed"
+# Idempotent: stop every EtherAudio job that is loaded (the old label holds
+# the network ports and must be gone before the new engine starts) and any
+# etheraudiod still running, make sure the label is not disabled, then load
+# the installed plist.
+ea_stop_jobs
+ea_stop_engines
+launchctl enable "system/$EA_LABEL" 2>/dev/null || ea_warn "launchctl enable failed"
 
-if [ -f "$PLIST" ]; then
-    log "loading engine daemon $LABEL"
-    if ! launchctl bootstrap system "$PLIST"; then
+if [ -f "$EA_PLIST" ]; then
+    ea_log "loading engine daemon $EA_LABEL"
+    if ! launchctl bootstrap system "$EA_PLIST" 2>/dev/null; then
         # "Bootstrap failed: 5: Input/output error" can occur right after a
         # bootout; retry once after a short pause.
         sleep 2
-        launchctl bootstrap system "$PLIST" || warn "launchctl bootstrap failed; see 'sudo launchctl print system/$LABEL'"
+        launchctl bootstrap system "$EA_PLIST" 2>/dev/null \
+            || ea_warn "launchctl bootstrap failed; see 'sudo launchctl print system/$EA_LABEL'"
     fi
 fi
 
@@ -169,21 +264,180 @@ fi
 # Restart coreaudiod so it loads the new HAL plug-in. launchd restarts it
 # immediately. (`launchctl kickstart` of coreaudiod is blocked since macOS
 # 14.4.)
-log "restarting coreaudiod"
-killall coreaudiod 2>/dev/null || warn "coreaudiod was not running"
+ea_log "restarting coreaudiod"
+killall coreaudiod 2>/dev/null || ea_warn "coreaudiod was not running"
+
+# --- Check the running system --------------------------------------------------
+
+# job_pid: the pid launchd reports for the engine daemon, or nothing.
+job_pid() {
+    local out
+    out="$(launchctl print "system/$EA_LABEL" 2>/dev/null || true)"
+    printf '%s\n' "$out" | awk '$1 == "pid" && $2 == "=" { print $3; exit }'
+    return 0
+}
+
+check_services() {
+    local i=0 pid engines count=0 path="" p rest label uid others=""
+    pid="$(job_pid)"
+    while [ -z "$pid" ] && [ "$i" -lt 20 ]; do
+        sleep 0.5
+        i=$((i + 1))
+        pid="$(job_pid)"
+    done
+    engines="$(ea_engine_procs)"
+    while read -r p _ rest; do
+        [ -n "$p" ] || continue
+        count=$((count + 1))
+        if [ "$p" = "$pid" ]; then
+            path="$rest"
+        fi
+    done <<EOF
+$engines
+EOF
+    if [ -z "$pid" ]; then
+        ea_warn "check: the engine daemon $EA_LABEL is not running (is etheraudiod switched off in System Settings > General > Login Items > Allow in the Background?)"
+    elif [ "$count" -ne 1 ]; then
+        ea_warn "check: $count etheraudiod processes are running, expected 1:"$'\n'"$engines"
+    elif [ "$path" != "$EA_ENGINE" ]; then
+        ea_warn "check: the running engine is '$path', expected $EA_ENGINE"
+    else
+        ea_log "check: one engine running (pid $pid, $EA_ENGINE, launchd job system/$EA_LABEL)"
+    fi
+    for label in $(ea_domain_labels system); do
+        [ "$label" = "$EA_LABEL" ] || others="$others system/$label"
+    done
+    if ea_loaded "system/$EA_OLD_LABEL"; then
+        case "$others" in
+            *" system/$EA_OLD_LABEL"*) ;;
+            *) others="$others system/$EA_OLD_LABEL" ;;
+        esac
+    fi
+    for uid in $(ea_gui_uids); do
+        for label in $(ea_domain_labels "gui/$uid"); do
+            others="$others gui/$uid/$label"
+        done
+    done
+    if [ -n "$others" ]; then
+        ea_warn "check: other EtherAudio launchd jobs are loaded:$others"
+    else
+        ea_log "check: no other EtherAudio launchd job is loaded"
+    fi
+    return 0
+}
+
+# The user at the console (not the login window) and their uid; empty when
+# nobody is logged in there.
+CONSOLE_USER="$(stat -f %Su /dev/console 2>/dev/null || true)"
+case "$CONSOLE_USER" in
+    root|loginwindow) CONSOLE_USER="" ;;
+esac
+CONSOLE_UID=""
+if [ -n "$CONSOLE_USER" ]; then
+    CONSOLE_UID="$(id -u "$CONSOLE_USER" 2>/dev/null || true)"
+fi
+
+# registered_copies: "ID<tab>PATH" for each EtherAudio app that Launch
+# Services (the list macOS uses to open an app by name, one per user) knows
+# for the user at the console. Read-only: lsregister -dump, run as that
+# user, since root sees only its own list and cannot change a user's. Only
+# on the running system.
+registered_copies() {
+    [ -z "$EA_VOL" ] && [ -n "$CONSOLE_UID" ] || return 0
+    [ -x "$EA_LSREGISTER" ] || return 0
+    launchctl asuser "$CONSOLE_UID" sudo -u "$CONSOLE_USER" "$EA_LSREGISTER" -dump 2>/dev/null \
+        | awk -v ids=" $EA_APP_IDS " '
+            function flush() {
+                if (path != "" && id != "" && index(ids, " " id " ") > 0) print id "\t" path
+                path = ""; id = ""
+            }
+            /^--------------------/ { flush(); next }
+            /^path:/ { path = $0; sub(/^path:[ \t]*/, "", path); sub(/ \(0x[0-9a-fA-F]+\)$/, "", path); next }
+            /^identifier:/ { id = $0; sub(/^identifier:[ \t]*/, "", id); next }
+            END { flush() }' || true
+    return 0
+}
+
+# report_other_copies: copies of EtherAudio.app that Spotlight knows outside
+# /Applications/EtherAudio.app, the Trash and build folders, then the ones
+# Launch Services knows for the user at the console (outside the Trash),
+# each copy named once. They are not removed (they are not where any
+# installer puts EtherAudio, and root cannot edit a user's Launch Services
+# list), but opening "EtherAudio" by name may start one of them, so they
+# are named here.
+report_other_copies() {
+    local id bid found path version line tab named="
+"
+    tab="$(printf '\t')"
+    for id in $EA_APP_IDS; do
+        found="$(mdfind "kMDItemCFBundleIdentifier == '$id'" 2>/dev/null || true)"
+        while read -r path; do
+            [ -n "$path" ] && [ "$path" != "$EA_APP" ] || continue
+            case "$path" in
+                */.Trash/*|*.noindex/*) continue ;;
+            esac
+            [ -d "$path" ] || continue
+            case "$named" in
+                *"
+$path
+"*) continue ;;
+            esac
+            version="$(ea_bundle_value "$path" CFBundleShortVersionString)"
+            bid="$(ea_bundle_value "$path" CFBundleIdentifier)"
+            ea_log "note: another copy of EtherAudio (${bid:-$id} ${version:-?}) is at $path; it was left alone. Move it to the Trash if it is not needed, so that opening EtherAudio always starts the installed one"
+            named="$named$path
+"
+        done <<EOF
+$found
+EOF
+    done
+    found="$(registered_copies)"
+    while IFS= read -r line; do
+        [ -n "$line" ] || continue
+        id="${line%%"$tab"*}"
+        path="${line#*"$tab"}"
+        [ -n "$path" ] && [ "$path" != "$EA_APP" ] || continue
+        case "$path" in
+            */.Trash/*) continue ;;
+        esac
+        [ -d "$path" ] || continue
+        case "$named" in
+            *"
+$path
+"*) continue ;;
+        esac
+        version="$(ea_bundle_value "$path" CFBundleShortVersionString)"
+        ea_log "note: macOS knows another copy of EtherAudio ($id ${version:-?}) at $path (Launch Services of $CONSOLE_USER) and may open it when EtherAudio is opened by name; it was left alone. Move it to the Trash if it is not needed"
+        named="$named$path
+"
+    done <<EOF
+$found
+EOF
+    return 0
+}
+
+EA_PROBLEMS=0
+check_files
+check_services
+report_other_copies
+if [ "$EA_PROBLEMS" -eq 0 ]; then
+    ea_log "check: everything is in place"
+else
+    ea_log "check: $EA_PROBLEMS problem(s), see the warnings above"
+fi
 
 # --- Menu bar app ------------------------------------------------------------
 
+# A copy started from somewhere else meanwhile would keep the new one from
+# starting (the app runs once per user), so quit every running one first.
+ea_quit_apps
+
 # Launch the app for the user at the console (not at the login window).
-CONSOLE_USER="$(stat -f %Su /dev/console 2>/dev/null || true)"
-if [ -d "$APP" ] && [ -n "$CONSOLE_USER" ] && [ "$CONSOLE_USER" != "root" ] && [ "$CONSOLE_USER" != "loginwindow" ]; then
-    CONSOLE_UID="$(id -u "$CONSOLE_USER" 2>/dev/null || true)"
-    if [ -n "$CONSOLE_UID" ]; then
-        log "launching EtherAudio.app for $CONSOLE_USER"
-        launchctl asuser "$CONSOLE_UID" sudo -u "$CONSOLE_USER" open "$APP" 2>/dev/null \
-            || warn "could not launch $APP for $CONSOLE_USER"
-    fi
+if [ -d "$EA_APP" ] && [ -n "$CONSOLE_USER" ] && [ -n "$CONSOLE_UID" ]; then
+    ea_log "launching EtherAudio.app for $CONSOLE_USER"
+    launchctl asuser "$CONSOLE_UID" sudo -u "$CONSOLE_USER" open "$EA_APP" 2>/dev/null \
+        || ea_warn "could not launch $EA_APP for $CONSOLE_USER"
 fi
 
-log "done"
+ea_log "done"
 exit 0

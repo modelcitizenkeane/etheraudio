@@ -17,7 +17,8 @@
 #   - uninstall.sh: keeping the settings keeps its own copy (so --purge can
 #     delete them later) but never network-state.json (a cache); nothing kept
 #     removes it and the folder, also when network-state.json was there; only
-#     leftovers found means no Core Audio restart; --no-notes;
+#     leftovers found means no Core Audio restart; --no-notes; the .command
+#     prefers an installed uninstaller only when it uses ea-cleanup;
 #   - uninstall.sh and /usr/local/bin/etheraudio: removed when its code
 #     signature identifier is org.fnlm.etheraudio.cli, or it is not
 #     signed and the pkg receipt lists it; kept otherwise (a copy built by
@@ -33,6 +34,7 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PACKAGING_DIR="$(cd "$HERE/.." && pwd)"
 COMMAND_SRC="$PACKAGING_DIR/dmg/Uninstall EtherAudio.command"
 UNINSTALL_SRC="$PACKAGING_DIR/uninstall.sh"
+CLEANUP_SRC="$PACKAGING_DIR/scripts/ea-cleanup"
 
 failures=0
 checks=0
@@ -65,19 +67,29 @@ $2"
 }
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/ea-test-uninstall.XXXXXX")"
-trap 'rm -rf "$TMP"' EXIT
+# App bundles only in here; Launch Services forgets them before it goes.
+# shellcheck source=SCRIPTDIR/bundles.sh
+. "$HERE/bundles.sh"
+trap 'remove_test_dir "$TMP"' EXIT
 TMP="$(cd "$TMP" && pwd)"
 ROOT="$TMP/root"
 STUBS="$TMP/stubs"
 CALLS="$TMP/calls"
 mkdir -p "$STUBS"
 
-# move_paths SRC DST: copies a script with its absolute install paths moved under $ROOT.
+# move_paths SRC DST: copies a script with its absolute install paths moved
+# under $ROOT ("$EA_VOL/... in ea-cleanup) and its process tools replaced by
+# the stand-ins.
 move_paths() {
     sed -e "s|\"/Library/|\"$ROOT/Library/|g" \
         -e "s|\"/Applications/|\"$ROOT/Applications/|g" \
-        -e "s|\"/usr/local/|\"$ROOT/usr/local/|g" "$1" > "$2"
-    if grep -q -e '"/Library/' -e '"/Applications/' -e '"/usr/local/' "$2"; then
+        -e "s|\"/usr/local/|\"$ROOT/usr/local/|g" \
+        -e "s|\"\\\$EA_VOL/|\"$ROOT\$EA_VOL/|g" \
+        -e "s|\"/bin/ps\"|\"$STUBS/ps\"|g" \
+        -e "s|\"/bin/kill\"|\"$STUBS/kill\"|g" "$1" > "$2"
+    # shellcheck disable=SC2016
+    if grep -q -e '"/Library/' -e '"/Applications/' -e '"/usr/local/' -e '"/Users/' \
+        -e '"\$EA_VOL/' -e '/bin/ps' -e '/bin/kill' "$2"; then
         echo "FAIL: a path in $(basename "$1") was not moved; stopping before running it" >&2
         exit 1
     fi
@@ -106,6 +118,9 @@ stub codesign 'if [ "$1" = "--display" ]; then
 fi'
 stub launchctl 'exit 1'
 stub pkill 'exit 1'
+# No processes run here.
+stub ps 'exit 0'
+stub kill 'exit 1'
 stub killall 'exit 0'
 stub stat 'echo volunteer'
 stub id 'if [ $# -eq 1 ] && [ "$1" = "-u" ]; then echo 0; else echo 501; fi'
@@ -118,6 +133,7 @@ reset_root() {
     : > "$CALLS"
     move_paths "$COMMAND_SRC" "$TMP/img/Uninstall EtherAudio.command"
     cp "$UNINSTALL_SRC" "$TMP/img/.bundled/uninstall.sh"
+    cp "$CLEANUP_SRC" "$TMP/img/.bundled/ea-cleanup"
 }
 
 # run_command ANSWERS: runs the moved .command with the given answers (one per line).
@@ -159,12 +175,29 @@ out="$(run_command 'y\n\n')"
 contains "command: leftovers yes" "$out" "The EtherAudio settings and logs have been deleted."
 contains "command: leftovers purge" "$(sudo_calls)" "/bin/bash $TMP/img/.bundled/uninstall.sh --yes --purge --no-notes"
 
-# A kept installed uninstaller is preferred over the bundled copy.
+# A kept installed uninstaller (with its ea-cleanup) is preferred over the
+# bundled copy.
+reset_root
+echo '{}' > "$SUPPORT/config.json"
+cp "$UNINSTALL_SRC" "$SUPPORT/uninstall.sh"
+cp "$CLEANUP_SRC" "$SUPPORT/ea-cleanup"
+out="$(run_command 'y\n\n')"
+contains "command: installed uninstaller used" "$(sudo_calls)" "/bin/bash $SUPPORT/uninstall.sh --yes --purge --no-notes"
+
+# Without ea-cleanup next to it (0.0.2-alpha.5 or earlier), the bundled copy.
 reset_root
 echo '{}' > "$SUPPORT/config.json"
 cp "$UNINSTALL_SRC" "$SUPPORT/uninstall.sh"
 out="$(run_command 'y\n\n')"
-contains "command: installed uninstaller used" "$(sudo_calls)" "/bin/bash $SUPPORT/uninstall.sh --yes --purge --no-notes"
+contains "command: older installed uninstaller not used" "$(sudo_calls)" "/bin/bash $TMP/img/.bundled/uninstall.sh --yes --purge --no-notes"
+
+# Only an older installed uninstaller and none on the image: that one.
+reset_root
+echo '{}' > "$SUPPORT/config.json"
+printf '#!/bin/bash\n# uninstall.sh of an older EtherAudio\n' > "$SUPPORT/uninstall.sh"
+rm -f "$TMP/img/.bundled/uninstall.sh"
+out="$(run_command 'y\n\n')"
+contains "command: older uninstaller as the last resort" "$(sudo_calls)" "/bin/bash $SUPPORT/uninstall.sh --yes --purge"
 
 # Installed: "no" runs nothing.
 reset_root
@@ -200,6 +233,7 @@ lacks "command: older uninstaller, no --no-notes" "$(sudo_calls)" "--no-notes"
 # --- uninstall.sh --------------------------------------------------------------------
 
 move_paths "$UNINSTALL_SRC" "$TMP/uninstall.sh"
+move_paths "$CLEANUP_SRC" "$TMP/ea-cleanup"
 
 # run_uninstall ARGS...: runs the moved uninstall.sh as "root" with the stand-ins.
 run_uninstall() {
@@ -213,6 +247,7 @@ echo engine > "$SUPPORT/etheraudiod"
 echo '{}' > "$SUPPORT/config.json"
 echo '{}' > "$SUPPORT/network-state.json"
 cp "$UNINSTALL_SRC" "$SUPPORT/uninstall.sh"
+cp "$CLEANUP_SRC" "$SUPPORT/ea-cleanup"
 out="$(run_uninstall --yes)"
 expect "uninstall: app removed" "$(is [ ! -e "$ROOT/Applications/EtherAudio.app" ])" "app still there"
 expect "uninstall: engine removed" "$(is [ ! -e "$SUPPORT/etheraudiod" ])" "engine still there"
@@ -220,6 +255,7 @@ expect "uninstall: config kept" "$(is [ -f "$SUPPORT/config.json" ])" "config.js
 expect "uninstall: network state removed" "$(is [ ! -e "$SUPPORT/network-state.json" ])" "network-state.json kept"
 lacks "uninstall: network state not listed as kept" "$out" "keeping $SUPPORT/network-state.json"
 expect "uninstall: own copy kept" "$(is [ -f "$SUPPORT/uninstall.sh" ])" "uninstall.sh gone although settings were kept"
+expect "uninstall: ea-cleanup kept" "$(is [ -f "$SUPPORT/ea-cleanup" ])" "ea-cleanup gone although settings were kept"
 contains "uninstall: coreaudiod restarted" "$(cat "$CALLS")" "killall coreaudiod"
 contains "uninstall: notes" "$out" "Login Items"
 
@@ -236,6 +272,7 @@ lacks "uninstall purge: --no-notes" "$out" "Login Items"
 reset_root
 mkdir -p "$ROOT/Applications/EtherAudio.app"
 cp "$UNINSTALL_SRC" "$SUPPORT/uninstall.sh"
+cp "$CLEANUP_SRC" "$SUPPORT/ea-cleanup"
 echo '{}' > "$SUPPORT/network-state.json"
 out="$(run_uninstall --yes --no-notes)"
 expect "uninstall nothing kept: folder removed" "$(is [ ! -e "$SUPPORT" ])" "support folder still there: $(ls -A "$SUPPORT" 2>/dev/null)"

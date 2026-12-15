@@ -10,7 +10,8 @@
 #     "EtherAudio <version>", exactly the four visible items, the hidden
 #     uninstaller copy and volume icon (custom icon flag set), the Read Me
 #     filled in (with the Gatekeeper steps), LICENSE.txt and the bundled
-#     uninstall.sh identical to the repository's, the .command executable
+#     uninstall.sh and ea-cleanup identical to the repository's, the
+#     .command executable
 #     and its "no" answer removing nothing;
 #   - a second test image made with --notarized: its Read Me has no
 #     Gatekeeper workarounds;
@@ -128,6 +129,8 @@ $expected"
     expect "$label: command content" "$rc" "differs from macos/packaging/dmg"
     rc=0; cmp -s "$mnt/.bundled/uninstall.sh" "$PACKAGING_DIR/uninstall.sh" || rc=1
     expect "$label: bundled uninstall.sh" "$rc" "missing or differs from macos/packaging/uninstall.sh"
+    rc=0; cmp -s "$mnt/.bundled/ea-cleanup" "$PACKAGING_DIR/scripts/ea-cleanup" || rc=1
+    expect "$label: bundled ea-cleanup" "$rc" "missing or differs from macos/packaging/scripts/ea-cleanup"
     rc=0; cmp -s "$mnt/LICENSE.txt" "$REPO_ROOT/LICENSE" || rc=1
     expect "$label: LICENSE.txt" "$rc" "missing or differs from LICENSE"
 
@@ -276,7 +279,7 @@ DIST_DMG="${DIST_DIR:-$REPO_ROOT/dist}/EtherAudio-$VERSION.dmg"
 DIST_PKG="${DIST_DIR:-$REPO_ROOT/dist}/EtherAudio-$VERSION.pkg"
 # newer_sources: the files the dist image is made from that changed after it.
 newer_sources() {
-    find "$PACKAGING_DIR/make-dmg.sh" "$PACKAGING_DIR/uninstall.sh" "$PACKAGING_DIR/dmg" \
+    find "$PACKAGING_DIR/make-dmg.sh" "$PACKAGING_DIR/uninstall.sh" "$PACKAGING_DIR/scripts" "$PACKAGING_DIR/dmg" \
         "$REPO_ROOT/LICENSE" -type f -newer "$DIST_DMG" 2>/dev/null || true
 }
 if [ ! -f "$DIST_DMG" ]; then

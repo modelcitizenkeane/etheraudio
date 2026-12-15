@@ -27,9 +27,9 @@ use std::sync::{Arc, Mutex};
 use ea_core::clock::{ClockAnchor, NOMINAL_NS_PER_SAMPLE, SAMPLE_RATE, STEP_THRESHOLD_NS};
 use ea_core::hostclock;
 use ea_core::ptp::{
-    ClockIdentity, Destination, ForeignMaster, PtpConfig, PtpMode, PtpPort, PtpRole, PtpStats,
-    TimeMap, UdpPort, PTP_EVENT_PORT, PTP_GENERAL_PORT, PTP_MULTICAST_TTL, PTP_PRIMARY_MULTICAST,
-    TAI_UTC_OFFSET_S,
+    ClockIdentity, Destination, ForeignMaster, MessageType, PtpConfig, PtpLockState, PtpMode,
+    PtpPort, PtpRole, PtpStats, TimeMap, UdpPort, PTP_EVENT_PORT, PTP_GENERAL_PORT,
+    PTP_MULTICAST_TTL, PTP_PRIMARY_MULTICAST, TAI_UTC_OFFSET_S,
 };
 use ea_core::shm::{ShmHeader, ENGINE_STATE_FREERUN, ENGINE_STATE_PTP_LOCKED};
 use socket2::{SockAddr, Socket};
@@ -153,6 +153,56 @@ impl MediaClock {
     }
 }
 
+/// Where the PTP clock identity came from (SPEC 6, IEEE 1588-2008 7.5.2.2).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum IdentitySource {
+    /// EUI-64 from the selected interface's MAC (the normal case).
+    InterfaceMac,
+    /// EUI-64 from the MAC of another interface of this host (the selected
+    /// one has none, as a VPN tunnel). Still a 7.5.2.2 identity, and unique
+    /// to this host.
+    OtherMac(String),
+    /// The random identity saved in the config (`ptp.fallback_clock_identity`).
+    Persisted,
+    /// A new random identity; the caller saves it in the config.
+    NewRandom,
+}
+
+/// The clock identity for the selected interface: its MAC; else (not on
+/// loopback) another interface's MAC, first one that is up; else the
+/// identity persisted in the config; else a new random one. On loopback
+/// (test engines and the no-network fallback) no other MAC is borrowed:
+/// PTP never leaves the host there, and several engines on one host
+/// would share the identity and drop each other's messages as their own.
+pub fn choose_clock_identity(
+    selected: &crate::netif::NetInterface,
+    all: &[crate::netif::NetInterface],
+    persisted: Option<ClockIdentity>,
+) -> Result<(ClockIdentity, IdentitySource), String> {
+    if let Some(mac) = selected.usable_mac() {
+        return Ok((ClockIdentity::from_mac(mac), IdentitySource::InterfaceMac));
+    }
+    if !selected.loopback {
+        let other = all
+            .iter()
+            .filter(|i| !i.loopback && i.name != selected.name)
+            .filter_map(|i| i.usable_mac().map(|m| (i, m)))
+            .min_by_key(|(i, _)| !i.up);
+        if let Some((i, mac)) = other {
+            return Ok((
+                ClockIdentity::from_mac(mac),
+                IdentitySource::OtherMac(i.name.clone()),
+            ));
+        }
+    }
+    if let Some(id) = persisted {
+        return Ok((id, IdentitySource::Persisted));
+    }
+    ClockIdentity::random()
+        .map(|id| (id, IdentitySource::NewRandom))
+        .map_err(|e| format!("random clock identity: {e}"))
+}
+
 /// How often the PTP thread retries opening the PTP sockets.
 pub const PTP_RETRY_NS: u64 = 5_000_000_000;
 
@@ -195,6 +245,13 @@ pub struct ClockStatus {
     pub ptp_error: Option<String>,
     pub role: PtpRole,
     pub locked: bool,
+    /// Role and lock in more detail ([`PtpPort::lock_state`]): tells a
+    /// follower locked without a path delay apart from a fully locked one.
+    pub lock_state: PtpLockState,
+    /// Where the latest PTP receive timestamp came from: `monotonic`
+    /// (kernel, host clock), `realtime` (kernel, CLOCK_REALTIME converted)
+    /// or `user` (read after `recvmsg`); `none` before the first packet.
+    pub rx_timestamps: &'static str,
     pub gm_identity: ClockIdentity,
     pub offset_ns: i64,
     pub mean_path_delay_ns: i64,
@@ -232,6 +289,8 @@ impl ClockStatus {
             ptp_error,
             role: PtpRole::Listening,
             locked: false,
+            lock_state: PtpLockState::FreeRun,
+            rx_timestamps: "none",
             gm_identity: identity,
             offset_ns: 0,
             mean_path_delay_ns: 0,
@@ -296,6 +355,11 @@ pub struct PtpSettings {
     pub domain: u8,
     pub priority1: u8,
     pub priority2: u8,
+    /// Leader logAnnounceInterval, leader logMinDelayReqInterval and
+    /// announceReceiptTimeout (config, range-checked there; SPEC 6).
+    pub log_announce_interval: i8,
+    pub log_min_delay_req_interval: i8,
+    pub announce_receipt_timeout: u8,
     /// Open the interface-address socket pair ([`PtpSockets`]).
     pub unicast_replies: bool,
     /// Priority markings of the PTP sockets (config `network.qos`).
@@ -402,8 +466,14 @@ impl PtpSockets {
                 Some(tos),
             )
             .map_err(|error| PtpOpenError { port, error })?;
-            if let Err(e) = net::enable_rx_timestamps(&s) {
-                log::warn!("ptp: kernel receive timestamps unavailable on port {port}: {e}");
+            match net::enable_rx_timestamps(&s) {
+                Ok(kind) => log::info!(
+                    "ptp: port {port}: kernel receive timestamps ({})",
+                    kind.as_str()
+                ),
+                Err(e) => {
+                    log::warn!("ptp: kernel receive timestamps unavailable on port {port}: {e}")
+                }
             }
             Ok::<_, PtpOpenError>(s)
         };
@@ -590,6 +660,9 @@ fn apply_settings(cfg: &mut PtpConfig, s: &PtpSettings) {
     cfg.domain = s.domain;
     cfg.priority1 = s.priority1;
     cfg.priority2 = s.priority2;
+    cfg.log_announce_interval = s.log_announce_interval;
+    cfg.log_min_delay_req_interval = s.log_min_delay_req_interval;
+    cfg.announce_receipt_timeout = s.announce_receipt_timeout;
 }
 
 /// Publishes the anchor and engine state; stores the status.
@@ -613,6 +686,7 @@ fn port_status(
     upd: &ClockUpdate,
     media_steps: u64,
     now: u64,
+    rx_timestamps: &'static str,
 ) -> ClockStatus {
     ClockStatus {
         mode: cfg.mode,
@@ -620,6 +694,8 @@ fn port_status(
         ptp_error: None,
         role: map.role,
         locked: map.locked,
+        lock_state: port.lock_state(),
+        rx_timestamps,
         gm_identity: map.gm_identity,
         offset_ns: map.offset_ns,
         mean_path_delay_ns: map.mean_path_delay_ns,
@@ -774,6 +850,7 @@ fn run_port(
     let mut next_publish = 0u64;
     let mut last_role = port.role();
     let mut last_locked = false;
+    let mut rx_ts: &'static str = "none";
     let mcast =
         |p: UdpPort| SockAddr::from(SocketAddrV4::new(PTP_PRIMARY_MULTICAST, ports.number(p)));
     let ev_dest = mcast(UdpPort::Event);
@@ -783,21 +860,25 @@ fn run_port(
     while !shutdown.load(Ordering::Relaxed) {
         let now = hostclock::host_ns();
         if let Some(s) = take_pending(&ctx.shared) {
-            let before = (cfg.mode, cfg.domain, cfg.priority1, cfg.priority2);
+            let before = cfg.clone();
             apply_settings(&mut cfg, &s);
             log::info!(
-                "ptp: settings changed: mode {} domain {} priority {}/{} unicast_replies {} \
-                 markings {}",
+                "ptp: settings changed: mode {} domain {} priority {}/{} announce interval \
+                 2^{} s, delay request interval 2^{} s, announce receipt timeout {} \
+                 unicast_replies {} markings {}",
                 cfg.mode.as_str(),
                 cfg.domain,
                 cfg.priority1,
                 cfg.priority2,
+                cfg.log_announce_interval,
+                cfg.log_min_delay_req_interval,
+                cfg.announce_receipt_timeout,
                 s.unicast_replies,
                 s.qos.as_str()
             );
             // A change of markings or unicast_replies alone leaves the
             // port (and its leader selection) alone.
-            if before != (cfg.mode, cfg.domain, cfg.priority1, cfg.priority2) {
+            if before != cfg {
                 port.set_config(cfg.clone(), now);
             }
             if s.qos != ctx.qos {
@@ -831,13 +912,32 @@ fn run_port(
                     SockAddr::from(SocketAddrV4::new(ip, ports.number(o.port)))
                 }
             };
+            // Software transmit timestamp, bracketed: a send that took
+            // unusually long gives an uncertain time; a Delay_Req's is not
+            // used, a Sync's Follow_Up carries the middle (SPEC 6).
+            let before = hostclock::host_ns();
             let res = sock.send_to(&o.bytes, &dest);
-            let tx_host = hostclock::host_ns();
+            let after = hostclock::host_ns();
             if let Err(e) = res {
                 log::debug!("ptp: send {:?} failed: {e}", o.msg_type);
             }
             if o.want_tx_timestamp {
-                port.on_tx_timestamp(o.seq_id, o.msg_type, tx_host);
+                let slow = |s: PtpStats| s.tx_timestamp_rejected + s.tx_sync_slow;
+                let before_count = slow(port.stats());
+                port.on_tx_timestamp_window(o.seq_id, o.msg_type, before, after);
+                if slow(port.stats()) > before_count {
+                    log::debug!(
+                        "ptp: {:?} {} send took {} us; {}",
+                        o.msg_type,
+                        o.seq_id,
+                        after.saturating_sub(before) / 1_000,
+                        if o.msg_type == MessageType::Sync {
+                            "its Follow_Up carries the middle of the send"
+                        } else {
+                            "its timestamp is not used"
+                        }
+                    );
+                }
             }
         }
 
@@ -862,7 +962,7 @@ fn run_port(
                     map.gm_identity
                 );
             }
-            let st = port_status(&port, &map, &cfg, &upd, media_steps, now);
+            let st = port_status(&port, &map, &cfg, &upd, media_steps, now, rx_ts);
             publish(header, &upd, &ctx.shared, st);
             last_role = map.role;
             last_locked = map.locked;
@@ -890,9 +990,21 @@ fn run_port(
                     Ok(info) => info,
                     Err(_) => break,
                 };
-                let rx_host = match info.realtime_ns {
-                    Some(rt) => net::realtime_to_host_ns(rt, offset),
-                    None => hostclock::host_ns(),
+                // Prefer the kernel's host-clock timestamp (macOS
+                // SO_TIMESTAMP_MONOTONIC), then its CLOCK_REALTIME one.
+                let rx_host = match (info.host_ns, info.realtime_ns) {
+                    (Some(h), _) => {
+                        rx_ts = "monotonic";
+                        h
+                    }
+                    (None, Some(rt)) => {
+                        rx_ts = "realtime";
+                        net::realtime_to_host_ns(rt, offset)
+                    }
+                    (None, None) => {
+                        rx_ts = "user";
+                        hostclock::host_ns()
+                    }
                 };
                 let data = &buf[..info.len];
                 match kind {
@@ -906,6 +1018,67 @@ fn run_port(
 
 #[cfg(test)]
 mod tests {
+
+    fn iface(
+        name: &str,
+        mac: Option<[u8; 6]>,
+        loopback: bool,
+        up: bool,
+    ) -> crate::netif::NetInterface {
+        crate::netif::NetInterface {
+            name: name.into(),
+            ipv4: Some(Ipv4Addr::new(10, 0, 0, 1)),
+            mac,
+            up,
+            running: up,
+            loopback,
+            multicast: true,
+            wireless: false,
+        }
+    }
+
+    /// 1588 audit F9: the identity falls back to another interface's MAC,
+    /// then to the persisted random identity, so it stays the same across
+    /// restarts.
+    #[test]
+    fn clock_identity_fallbacks() {
+        let en0 = iface("en0", Some([0x00, 0x1D, 0xC1, 1, 2, 3]), false, true);
+        let en5 = iface("en5", Some([0x00, 0x1D, 0xC1, 4, 5, 6]), false, false);
+        let utun = iface("utun3", None, false, true);
+        let lo = iface("lo0", None, true, true);
+        let all = vec![en5.clone(), lo.clone(), en0.clone(), utun.clone()];
+        let saved = ClockIdentity([0x02, 1, 2, 3, 4, 5, 6, 7]);
+        assert_eq!(
+            choose_clock_identity(&en0, &all, Some(saved)).unwrap(),
+            (
+                ClockIdentity([0x00, 0x1D, 0xC1, 0xFF, 0xFE, 1, 2, 3]),
+                IdentitySource::InterfaceMac
+            )
+        );
+        // A tunnel without a MAC borrows an up interface's MAC.
+        assert_eq!(
+            choose_clock_identity(&utun, &all, Some(saved)).unwrap(),
+            (
+                ClockIdentity([0x00, 0x1D, 0xC1, 0xFF, 0xFE, 1, 2, 3]),
+                IdentitySource::OtherMac("en0".into())
+            )
+        );
+        // Loopback never borrows: the persisted identity, every start.
+        assert_eq!(
+            choose_clock_identity(&lo, &all, Some(saved)).unwrap(),
+            (saved, IdentitySource::Persisted)
+        );
+        // No MAC anywhere: a new random one the first time, which the
+        // engine saves; the next start gets it back.
+        let (id, src) = choose_clock_identity(&utun, &[utun.clone(), lo.clone()], None).unwrap();
+        assert_eq!(src, IdentitySource::NewRandom);
+        assert!(id.is_local_random());
+        assert_eq!(
+            choose_clock_identity(&utun, &[utun.clone(), lo.clone()], Some(id)).unwrap(),
+            (id, IdentitySource::Persisted)
+        );
+    }
+
     use super::*;
 
     fn map(ref_host: u64, ref_ptp: u64, ratio: f64) -> TimeMap {
@@ -1015,7 +1188,24 @@ mod tests {
         for _ in 0..n {
             tx.send_to(b"unicast", ("127.0.0.1", port)).unwrap();
         }
-        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+
+    /// Waits until `n` datagrams have arrived on `s` or 5 s have passed,
+    /// and returns how many arrived (more than `n` if extra ones were
+    /// already there). A fixed short wait was not always enough while the
+    /// whole workspace's tests ran in parallel. Once the expected socket
+    /// has all `n`, the others' counts are final: each datagram goes to
+    /// one socket.
+    fn wait_count(s: &Socket, n: usize) -> usize {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let mut got = 0;
+        loop {
+            got += count(s);
+            if got >= n || std::time::Instant::now() >= deadline {
+                return got;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
     }
 
     fn count(s: &Socket) -> usize {
@@ -1036,7 +1226,7 @@ mod tests {
         let ptp = PtpSockets::open(Ipv4Addr::LOCALHOST, ports, QosProfile::Aes67).unwrap();
         assert!(!ptp.has_interface_pair());
         send_unicast(ports.event, 5);
-        assert_eq!(count(&older), 5);
+        assert_eq!(wait_count(&older, 5), 5);
         assert_eq!(count(&ptp.event), 0);
     }
 
@@ -1053,13 +1243,13 @@ mod tests {
         assert!(ptp.has_interface_pair());
         send_unicast(ports.event, 5);
         let uc = ptp.event_unicast.as_ref().expect("interface socket");
-        assert_eq!(count(uc), 5);
+        assert_eq!(wait_count(uc, 5), 5);
         assert_eq!(count(&older), 0);
         assert_eq!(count(&ptp.event), 0);
         ptp.set_interface_pair(false, Ipv4Addr::LOCALHOST, ports, QosProfile::Aes67);
         assert!(!ptp.has_interface_pair());
         send_unicast(ports.event, 3);
-        assert_eq!(count(&older), 3);
+        assert_eq!(wait_count(&older, 3), 3);
     }
 
     /// SPEC 6, 7.9: the PTP sockets are opened with the markings of the

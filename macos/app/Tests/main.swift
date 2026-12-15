@@ -375,6 +375,24 @@ test("present follower acquiring lock") {
     checkEqual(p.lines[1], "Clock: PTP acquiring lock…")
 }
 
+test("present follower locked without a delay measurement") {
+    var s = try decode(fullStatusJSON)
+    s.clock.lockState = "locked_without_delay"
+    let p = StatusPresenter.present(.online(s, at: Date()))
+    check(p.lines[1].hasPrefix("Clock: PTP locked, no delay measurement · GM "), "\(p.lines)")
+    s.clock.lockState = "locked"
+    let q = StatusPresenter.present(.online(s, at: Date()))
+    check(q.lines[1].hasPrefix("Clock: PTP locked · GM "), "\(q.lines)")
+}
+
+test("clock lock_state decodes, empty from older engines") {
+    let json = #"{"mode":"auto","role":"follower","locked":true,"lock_state":"locked_without_delay"}"#
+    let c = try JSONDecoder().decode(ClockStatus.self, from: Data(json.utf8))
+    checkEqual(c.lockState, "locked_without_delay")
+    let old = try JSONDecoder().decode(ClockStatus.self, from: Data(#"{"role":"follower","locked":true}"#.utf8))
+    checkEqual(old.lockState, "")
+}
+
 test("present stopped engine is degraded and omits uptime") {
     var s = try decode(fullStatusJSON)
     s.engineState = .stopped
@@ -860,7 +878,7 @@ test("legacy migration: routing window data (WebKit folder)") {
 /// every line of the menu has something to show.
 let v2StatusJSON = """
 {
-  "version": "0.0.2-alpha.5", "hostname": "foh-mac", "device_name": "foh-mac", "node_id": "3f9c2a1b7d4e6f80",
+  "version": "0.0.2-alpha.6", "hostname": "foh-mac", "device_name": "foh-mac", "node_id": "3f9c2a1b7d4e6f80",
   "node_id_conflict": null,
   "interface": "en0", "ip": "192.168.1.20", "interface_error": null, "interface_wireless": false,
   "engine_state": 2, "sample_rate": 48000,
@@ -892,7 +910,7 @@ let v2StatusJSON = """
 
 test("decodes the 0.0.2 status") {
     let s = try decode(v2StatusJSON)
-    checkEqual(s.version, "0.0.2-alpha.5")
+    checkEqual(s.version, "0.0.2-alpha.6")
     checkEqual(s.deviceName, "foh-mac")
     checkEqual(s.nodeId, "3f9c2a1b7d4e6f80")
     checkEqual(s.nodeIdConflict, nil)
@@ -990,7 +1008,7 @@ test("present the 0.0.2 status") {
     checkEqual(p.health, .ok)
     checkEqual(p.symbolName, StatusPresenter.okSymbol)
     checkEqual(p.lines, [
-        "Engine: running · v0.0.2-alpha.5 · up 12s",
+        "Engine: running · v0.0.2-alpha.6 · up 12s",
         "Clock: PTP locked · GM 00-1D-C1-FF-FE-12-34-56 · offset 120 ns",
         "Driver: running",
         "Network: en0 · 192.168.1.20",
@@ -1011,7 +1029,7 @@ test("present restart pending, lock, identity conflict, Wi-Fi and not in sync") 
     let p = StatusPresenter.present(.online(s, at: Date()), deviceNotInSync: true)
     checkEqual(p.health, .ok, "these are shown as text, not as a warning icon")
     checkEqual(p.lines, [
-        "Engine: running · v0.0.2-alpha.5 · up 12s",
+        "Engine: running · v0.0.2-alpha.6 · up 12s",
         "Clock: PTP locked · GM 00-1D-C1-FF-FE-12-34-56 · offset 120 ns",
         "Driver: running",
         "Network: en0 · 192.168.1.20 (Wi-Fi)",
@@ -1074,8 +1092,8 @@ test("network check warnings (SPEC 7.8 network_check, 0.0.2-alpha.5)") {
     let half = "The network link runs at half duplex. Set the switch port and this Mac to automatic speed and duplex, or replace the cable."
     let snoop = #"Audio from \"Band 1-8\" stopped about 4 minutes after it started."#  // JSON-escaped quotes
     let json = v2StatusJSON.replacingOccurrences(
-        of: "\"version\": \"0.0.2-alpha.5\",",
-        with: "\"version\": \"0.0.2-alpha.5\", \"network_check\": { \"state\": \"checked\", \"warnings\": [\"\(snoop)\", 7, \"\(half)\"], \"worst\": \"bad\", \"qos\": \"dante\", \"querier\": \"querier\", \"refresh\": \"active\", \"checked_s_ago\": 1 },")
+        of: "\"version\": \"0.0.2-alpha.6\",",
+        with: "\"version\": \"0.0.2-alpha.6\", \"network_check\": { \"state\": \"checked\", \"warnings\": [\"\(snoop)\", 7, \"\(half)\"], \"worst\": \"bad\", \"qos\": \"dante\", \"querier\": \"querier\", \"refresh\": \"active\", \"checked_s_ago\": 1 },")
     check(json != v2StatusJSON, "fixture replacement must apply")
     let s = try decode(json)
     let n = s.networkCheck
@@ -1100,8 +1118,8 @@ test("network check warnings (SPEC 7.8 network_check, 0.0.2-alpha.5)") {
     checkEqual(StatusPresenter.networkWarningLines(many),
                ["Network warning: One.", "Network warning: Two."], "at most 3 entries, blank ones dropped")
     let starting = try decode(v2StatusJSON.replacingOccurrences(
-        of: "\"version\": \"0.0.2-alpha.5\",",
-        with: "\"version\": \"0.0.2-alpha.5\", \"network_check\": { \"state\": \"starting\", \"warnings\": [], \"worst\": null },"))
+        of: "\"version\": \"0.0.2-alpha.6\",",
+        with: "\"version\": \"0.0.2-alpha.6\", \"network_check\": { \"state\": \"starting\", \"warnings\": [], \"worst\": null },"))
     checkEqual(starting.networkCheck?.state, "starting")
     checkEqual(StatusPresenter.networkWarningLines(starting.networkCheck), [])
 }

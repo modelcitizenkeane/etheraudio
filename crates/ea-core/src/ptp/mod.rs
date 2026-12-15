@@ -23,6 +23,7 @@
 //! * [`time`]: [`PtpTime`] wire timestamps, [`Correction`] (scaled ns) and the
 //!   host-to-PTP [`TimeMap`].
 //! * [`msg`]: message parsing and serialization.
+//! * [`mgmt`]: management messages (clause 15), answered read-only.
 //! * [`bmca`]: dataset comparison and the foreign master table.
 //! * [`servo`]: path delay filter and PI servo.
 //! * [`port`]: the per-interface state machine.
@@ -36,14 +37,16 @@ use std::fmt;
 use std::net::Ipv4Addr;
 
 pub mod bmca;
+pub mod mgmt;
 pub mod msg;
 pub mod port;
 pub mod servo;
 pub mod time;
 
 pub use bmca::{compare_datasets, BmcaDataset, Comparison, ForeignMaster, ForeignMasterTable};
+pub use mgmt::{Action, ManagementMessage, ManagementTlv};
 pub use msg::{Body, Flags, Header, Message, MessageType, ParseError};
-pub use port::{Destination, Outgoing, PtpConfig, PtpPort, PtpStats, UdpPort};
+pub use port::{Destination, Outgoing, PtpConfig, PtpPort, PtpStats, TimeProperties, UdpPort};
 pub use servo::{DelayFilter, PiServo, ServoConfig, ServoOutput};
 pub use time::{Correction, PtpTime, TimeMap};
 
@@ -131,6 +134,42 @@ impl fmt::Display for PtpRole {
     }
 }
 
+/// What the clock is doing, in more detail than [`PtpRole`] and
+/// [`TimeMap::locked`] (status `clock.lock_state`, SPEC 7.8).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
+pub enum PtpLockState {
+    /// No master and not leading: the clock free-runs.
+    #[default]
+    FreeRun,
+    /// This port leads the domain.
+    Leader,
+    /// Following, not locked yet.
+    Acquiring,
+    /// Following, locked, with a measured path delay.
+    Locked,
+    /// Following and locked on the master's rate, but no Delay_Resp has
+    /// been accepted, so the servo runs with path delay 0 and the clock is
+    /// behind the master by the one-way delay (SPEC 6).
+    LockedWithoutDelay,
+    /// Following, but Syncs are missing: the clock runs at the held rate.
+    Holdover,
+}
+
+impl PtpLockState {
+    /// API string: `freerun`, `leader`, `acquiring`, `locked`,
+    /// `locked_without_delay` or `holdover`.
+    pub fn api_str(self) -> &'static str {
+        match self {
+            PtpLockState::FreeRun => "freerun",
+            PtpLockState::Leader => "leader",
+            PtpLockState::Acquiring => "acquiring",
+            PtpLockState::Locked => "locked",
+            PtpLockState::LockedWithoutDelay => "locked_without_delay",
+            PtpLockState::Holdover => "holdover",
+        }
+    }
+}
+
 /// 8-byte PTP clock identity (EUI-64).
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub struct ClockIdentity(pub [u8; 8]);
@@ -141,14 +180,38 @@ impl ClockIdentity {
         ClockIdentity([mac[0], mac[1], mac[2], 0xFF, 0xFE, mac[3], mac[4], mac[5]])
     }
 
-    /// Random identity from the OS RNG (used when no MAC is available).
-    /// The locally-administered bit is set and the multicast bit cleared so
-    /// it can never collide with a vendor-assigned EUI-64.
+    /// Random identity from the OS RNG, the last fallback when the host has
+    /// no usable MAC (the engine persists it in the config so it stays the
+    /// same across restarts). The locally-administered bit is set and the
+    /// multicast bit cleared so it can never collide with a vendor-assigned
+    /// EUI-64. Not an IEEE 1588-2008 7.5.2.2 identity (no OUI); 1588-2019
+    /// 7.5.2.2.2 allows it.
     pub fn random() -> Result<Self, getrandom::Error> {
         let mut b = [0u8; 8];
         getrandom::getrandom(&mut b)?;
         b[0] = (b[0] | 0x02) & !0x01;
         Ok(ClockIdentity(b))
+    }
+
+    /// Parses the dashed hex form written by [`ClockIdentity::to_dashed_hex`]
+    /// (either case).
+    pub fn parse_dashed_hex(s: &str) -> Option<Self> {
+        let mut b = [0u8; 8];
+        let mut parts = s.split('-');
+        for x in &mut b {
+            let p = parts.next()?;
+            if p.len() != 2 {
+                return None;
+            }
+            *x = u8::from_str_radix(p, 16).ok()?;
+        }
+        parts.next().is_none().then_some(ClockIdentity(b))
+    }
+
+    /// True for an identity made by [`ClockIdentity::random`]: the
+    /// locally-administered bit set, the multicast bit clear.
+    pub fn is_local_random(&self) -> bool {
+        self.0[0] & 0x03 == 0x02
     }
 
     /// Raw bytes.
@@ -255,6 +318,35 @@ mod tests {
     fn random_identity_is_local_unicast() {
         let id = ClockIdentity::random().unwrap();
         assert_eq!(id.0[0] & 0x03, 0x02);
+        assert!(id.is_local_random());
+        assert_eq!(
+            ClockIdentity::parse_dashed_hex(&id.to_dashed_hex()),
+            Some(id)
+        );
+        assert!(!ClockIdentity::from_mac([0x00, 0x1D, 0xC1, 1, 2, 3]).is_local_random());
+    }
+
+    #[test]
+    fn dashed_hex_parse() {
+        let id = ClockIdentity([0x00, 0x1D, 0xC1, 0xFF, 0xFE, 0x12, 0x34, 0x56]);
+        assert_eq!(
+            ClockIdentity::parse_dashed_hex("00-1D-C1-FF-FE-12-34-56"),
+            Some(id)
+        );
+        assert_eq!(
+            ClockIdentity::parse_dashed_hex("00-1d-c1-ff-fe-12-34-56"),
+            Some(id)
+        );
+        for bad in [
+            "",
+            "00-1D-C1-FF-FE-12-34",
+            "00-1D-C1-FF-FE-12-34-56-78",
+            "0-1D-C1-FF-FE-12-34-56",
+            "zz-1D-C1-FF-FE-12-34-56",
+            "001DC1FFFE123456",
+        ] {
+            assert_eq!(ClockIdentity::parse_dashed_hex(bad), None, "{bad:?}");
+        }
     }
 
     #[test]

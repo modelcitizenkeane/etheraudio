@@ -78,6 +78,21 @@ note() {
     echo "build-app: note: $*" >&2
 }
 
+# Launch Services keeps the list macOS uses to open an app by name. A built
+# copy it knows can be opened instead of the installed
+# /Applications/EtherAudio.app (it happened during an upgrade), so every
+# copy this script makes is taken off that list as soon as it exists.
+# EA_LSREGISTER replaces the tool in tests/test-launch-services.sh.
+LSREGISTER="${EA_LSREGISTER:-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister}"
+
+# ls_forget BUNDLE: Launch Services forgets BUNDLE (not the installed
+# /Applications/EtherAudio.app). Never fails.
+ls_forget() {
+    [ "$1" != "/Applications/EtherAudio.app" ] || return 0
+    [ -x "$LSREGISTER" ] || return 0
+    "$LSREGISTER" -u "$1" >/dev/null 2>&1 || true
+}
+
 # stage_iconset SRC DST: copies the PNGs of the asset catalog icon set SRC
 # (AppIcon.appiconset) into a fresh iconutil input directory DST
 # (AppIcon.iconset), leaving out Contents.json and anything else. Prints the
@@ -260,6 +275,7 @@ chmod 755 "$APP_BUNDLE/Contents/MacOS/$APP_NAME"
 cp "$APP_DIR/Info.plist" "$APP_BUNDLE/Contents/Info.plist"
 plutil -lint "$APP_BUNDLE/Contents/Info.plist" >/dev/null || die "Info.plist is not a valid property list"
 printf 'APPL????' > "$APP_BUNDLE/Contents/PkgInfo"
+ls_forget "$APP_BUNDLE"
 if [ -f "$REPO_ROOT/LICENSE" ]; then
     cp "$REPO_ROOT/LICENSE" "$APP_BUNDLE/Contents/Resources/LICENSE.txt"
 fi
@@ -326,5 +342,8 @@ if [ "$DO_SIGN" -eq 1 ]; then
     fi
     codesign --verify --strict --verbose=1 "$APP_BUNDLE"
 fi
+
+# Again now that it is complete (and signed, unless --no-sign).
+ls_forget "$APP_BUNDLE"
 
 echo "==> Done: $APP_BUNDLE"

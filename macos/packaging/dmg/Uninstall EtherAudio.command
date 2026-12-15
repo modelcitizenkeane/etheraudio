@@ -12,9 +12,11 @@
 # missing. Nothing is removed unless the answer to the first question is y.
 # When EtherAudio itself is gone but settings or logs from an earlier
 # uninstall are left, it asks only whether to delete those.
-# An installed uninstaller from a build before the identifier rename
-# (prefix church.thebarn.etheraudio) does not know the current names, so
-# the copy on the disk image, which removes both, is used instead of it.
+# An installed uninstaller that does not use ea-cleanup (from 0.0.2-alpha.5
+# or earlier, or from a build before the identifier rename, prefix
+# church.thebarn.etheraudio) does not know everything an install may leave,
+# so the copy on the disk image, which uses the same list as every install,
+# is used instead of it.
 # Tested by tests/test-uninstall-flows.sh (a copy with its paths moved
 # into a temporary folder).
 
@@ -23,6 +25,7 @@ set -u
 SUPPORT_DIR="/Library/Application Support/EtherAudio"
 LOG_DIR="/Library/Logs/EtherAudio"
 INSTALLED_UNINSTALLER="/Library/Application Support/EtherAudio/uninstall.sh"
+INSTALLED_CLEANUP="/Library/Application Support/EtherAudio/ea-cleanup"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BUNDLED_UNINSTALLER="$HERE/.bundled/uninstall.sh"
 
@@ -58,6 +61,7 @@ fi
 installed=0
 for path in \
     "/Applications/EtherAudio.app" \
+    "/Applications/EtherAudio.localized/EtherAudio.app" \
     "/Library/Audio/Plug-Ins/HAL/EtherAudio.driver" \
     "/Library/LaunchDaemons/org.fnlm.etheraudio.engine.plist" \
     "/Library/LaunchDaemons/church.thebarn.etheraudio.engine.plist" \
@@ -75,7 +79,7 @@ fi
 # Settings and logs that an earlier uninstall kept.
 leftovers=()
 for path in "$SUPPORT_DIR"/config.json "$SUPPORT_DIR"/config.json.* \
-    "$INSTALLED_UNINSTALLER" "$LOG_DIR"; do
+    "$INSTALLED_UNINSTALLER" "$INSTALLED_CLEANUP" "$LOG_DIR"; do
     if [ -e "$path" ]; then
         leftovers+=("$path")
     fi
@@ -86,15 +90,17 @@ if [ "$installed" -eq 0 ] && [ "${#leftovers[@]}" -eq 0 ]; then
     finish 0
 fi
 
-# The installed uninstaller matches what is installed, unless it is from a
-# build before the rename (it does not know org.fnlm.etheraudio) and this
-# disk image has its own copy.
-if [ -f "$INSTALLED_UNINSTALLER" ] \
-    && { grep -q 'org\.fnlm\.etheraudio' "$INSTALLED_UNINSTALLER" 2>/dev/null \
-         || [ ! -f "$BUNDLED_UNINSTALLER" ]; }; then
+# The installed uninstaller matches what is installed when it uses
+# ea-cleanup (and has its copy next to it). An older one does not know
+# everything an install may leave: then this disk image's own copy is used,
+# and the older one only when the disk image has none.
+if [ -f "$INSTALLED_UNINSTALLER" ] && [ -f "$INSTALLED_CLEANUP" ] \
+    && grep -q 'ea-cleanup' "$INSTALLED_UNINSTALLER" 2>/dev/null; then
     UNINSTALLER="$INSTALLED_UNINSTALLER"
 elif [ -f "$BUNDLED_UNINSTALLER" ]; then
     UNINSTALLER="$BUNDLED_UNINSTALLER"
+elif [ -f "$INSTALLED_UNINSTALLER" ]; then
+    UNINSTALLER="$INSTALLED_UNINSTALLER"
 else
     echo "The uninstaller was not found, neither on this Mac nor next to this file."
     echo "Open the EtherAudio disk image again and double-click"

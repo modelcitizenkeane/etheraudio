@@ -26,8 +26,11 @@
 #   - a real build (arm64, debug, unsigned, a few seconds) gives an app
 #     with Assets.car, AppIcon.icns, CFBundleIconFile and CFBundleIconName
 #     = AppIcon when actool is available, and with ACTOOL=none an app with
-#     only the iconutil AppIcon.icns, no CFBundleIconName, and a note.
-#     EA_TEST_SKIP_APP_BUILD=1 skips the two builds.
+#     only the iconutil AppIcon.icns, no CFBundleIconName, and a note;
+#     build-app.sh has Launch Services forget the built app right after it
+#     is made and again when it is done (lsregister -u, a stand-in here).
+#     EA_TEST_SKIP_APP_BUILD=1 skips the two builds. Every app is built in
+#     a temporary folder, which is deleted at the end (bundles.sh).
 #
 # Usage: macos/packaging/tests/test-app-build.sh
 
@@ -63,7 +66,10 @@ ok() {
 }
 
 TMP="$(mktemp -d)"
-trap 'rm -rf "$TMP"' EXIT
+# App bundles only in here; Launch Services forgets them before it goes.
+# shellcheck source=SCRIPTDIR/bundles.sh
+. "$HERE/bundles.sh"
+trap 'remove_test_dir "$TMP"' EXIT
 
 # --- stage_iconset on a fixture ----------------------------------------------------
 
@@ -170,14 +176,25 @@ fi
 # --- A real build (macOS) --------------------------------------------------------
 
 if [ "$(uname -s)" = "Darwin" ] && [ "${EA_TEST_SKIP_APP_BUILD:-0}" != "1" ]; then
+    # A stand-in for lsregister records what build-app.sh asks of Launch
+    # Services (the test folder's trap has the real one forget the bundles).
+    printf '#!/bin/bash\necho "$*" >> "%s"\n' "$TMP/lsregister.calls" > "$TMP/lsregister"
+    chmod 755 "$TMP/lsregister"
+    : > "$TMP/lsregister.calls"
     if [ -n "$REAL_ACTOOL" ]; then
-        if /bin/bash "$BUILD_APP" --arch arm64 --debug --no-sign --output "$TMP/build" >"$TMP/build.log" 2>&1; then
+        if EA_LSREGISTER="$TMP/lsregister" /bin/bash "$BUILD_APP" --arch arm64 --debug --no-sign --output "$TMP/build" \
+            >"$TMP/build.log" 2>&1; then
             rc=0
         else
             rc=1
             cat "$TMP/build.log"
         fi
         check "build with actool" "$rc" "build-app.sh failed"
+        check "Launch Services forgets the built app, when made and when done" \
+            "$(ok [ "$(grep -cxF -- "-u $TMP/build/EtherAudio.app" "$TMP/lsregister.calls")" -eq 2 ])" \
+            "lsregister calls: $(cat "$TMP/lsregister.calls")"
+        check "Launch Services: nothing but -u" "$(ok [ -z "$(grep -v '^-u ' "$TMP/lsregister.calls" || true)" ])" \
+            "lsregister calls: $(cat "$TMP/lsregister.calls")"
         res="$TMP/build/EtherAudio.app/Contents/Resources"
         plist="$TMP/build/EtherAudio.app/Contents/Info.plist"
         check "built app Assets.car" "$(ok [ -s "$res/Assets.car" ])" "no Assets.car in the built app"

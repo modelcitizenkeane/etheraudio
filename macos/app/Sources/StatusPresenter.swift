@@ -198,7 +198,10 @@ enum StatusPresenter {
             return "PTP leader (this Mac)"
         case "follower":
             if c.locked {
-                var text = "PTP locked"
+                // Locked on the leader's rate, but the leader has not answered
+                // a delay request: behind it by the network delay (SPEC 6).
+                var text = c.lockState == "locked_without_delay"
+                    ? "PTP locked, no delay measurement" : "PTP locked"
                 if let gm = c.gmIdentity, !gm.isEmpty { text += " · GM \(gm)" }
                 if let off = c.offsetNs { text += " · offset \(formatNanoseconds(off))" }
                 return text

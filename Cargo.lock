@@ -104,7 +104,7 @@ dependencies = [
 
 [[package]]
 name = "ea-cli"
-version = "0.0.2-alpha.5"
+version = "0.0.2-alpha.6"
 dependencies = [
  "ea-core",
  "libc",
@@ -115,7 +115,7 @@ dependencies = [
 
 [[package]]
 name = "ea-core"
-version = "0.0.2-alpha.5"
+version = "0.0.2-alpha.6"
 dependencies = [
  "getrandom",
  "libc",
@@ -126,7 +126,7 @@ dependencies = [
 
 [[package]]
 name = "ea-engine"
-version = "0.0.2-alpha.5"
+version = "0.0.2-alpha.6"
 dependencies = [
  "ea-core",
  "env_logger",
@@ -429,7 +429,7 @@ dependencies = [
 
 [[package]]
 name = "ptp-leader-sim"
-version = "0.0.2-alpha.5"
+version = "0.0.2-alpha.6"
 dependencies = [
  "ea-core",
  "libc",

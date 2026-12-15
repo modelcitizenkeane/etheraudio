@@ -51,6 +51,10 @@ struct FakeGm {
     delay_reqs: u64,
     /// Delay_Resps waiting for their send time (host ns).
     delayed: Vec<(u64, Message)>,
+    /// Announce flagField and currentUtcOffset (default: PTP timescale,
+    /// UTC offset 37 valid).
+    announce_flags: Flags,
+    utc_offset: i16,
 }
 
 /// Delay_Resp behaviour of a [`FakeGm`].
@@ -78,6 +82,8 @@ impl FakeGm {
             resp_delay_ns: 0,
             resp_log_interval: -3,
             delay_reqs: 0,
+            announce_flags: Flags(Flags::CURRENT_UTC_OFFSET_VALID | Flags::PTP_TIMESCALE),
+            utc_offset: 37,
             delayed: Vec::new(),
         }
     }
@@ -101,13 +107,11 @@ impl FakeGm {
         if now >= self.next_announce {
             self.next_announce += S;
             let mut h = Header::new(MessageType::Announce, 0, self.id, self.seq_announce, 0);
-            h.flags = Flags::default()
-                .with(Flags::CURRENT_UTC_OFFSET_VALID)
-                .with(Flags::PTP_TIMESCALE);
+            h.flags = self.announce_flags;
             self.seq_announce = self.seq_announce.wrapping_add(1);
             let a = Announce {
                 origin_timestamp: PtpTime::from_ns_saturating(self.time(now)),
-                current_utc_offset: 37,
+                current_utc_offset: self.utc_offset,
                 gm_priority1: self.priority1,
                 gm_clock_quality: ClockQuality {
                     clock_class: 248,
@@ -510,6 +514,63 @@ fn follower_locks_and_tracks_leader_seed(seed: u64) {
     assert_eq!(lm.freq_ratio, 1.0);
 }
 
+/// Path delay noise with random Delay_Req timing: a request can follow its
+/// Sync by up to 2.5 sync intervals, and the host interval between them is
+/// turned into master time with the master's rate. With the servo's
+/// output instead (its phase correction, tens of ppm), every sample was off
+/// by (servo rate − master rate) × (h3 − h2) / 2: the path delay was about
+/// 40 % noisier than with one request per Sync (alpha.5), and the clock
+/// tracked the leader about 5 % worse. Same setup as
+/// `ptp_follower_locks_and_tracks_leader`, its 4 seeds, 120 s after 40 s
+/// of settling, sampled every 10 ms.
+#[test]
+fn ptp_path_delay_noise_with_random_delay_req() {
+    let (mut del, mut err) = (Vec::new(), Vec::new());
+    for seed in SEEDS {
+        let mut sim = Sim::new(250 * US, 20 * US);
+        sim.rng = seed;
+        let leader_host0 = 1_000 * S;
+        let follower_host0 = 77 * S;
+        let leader = PtpPort::new(
+            config(cid(1), PtpMode::Leader, REALTIME_BASE - leader_host0 as i64),
+            leader_host0,
+        );
+        let follower = PtpPort::new(
+            config(cid(2), PtpMode::Auto, REALTIME_BASE - follower_host0 as i64),
+            follower_host0,
+        );
+        let l = sim.add(Node::Port(Box::new(leader)), 0.0, leader_host0);
+        let f = sim.add(Node::Port(Box::new(follower)), 100.0, follower_host0);
+        sim.run_for(40 * S, |_| {});
+        let mut k = 0u64;
+        sim.run_for(120 * S, |sim| {
+            k += 1;
+            if k % 10 == 0 {
+                del.push(sim.port(f).time_map().mean_path_delay_ns as f64);
+                err.push((sim.ptp_now(f) - sim.ptp_now(l)) as f64);
+            }
+        });
+    }
+    let mean = |v: &[f64]| v.iter().sum::<f64>() / v.len() as f64;
+    let sd = |v: &[f64]| {
+        let m = mean(v);
+        (v.iter().map(|x| (x - m) * (x - m)).sum::<f64>() / v.len() as f64).sqrt()
+    };
+    let rms = |v: &[f64]| (v.iter().map(|x| x * x).sum::<f64>() / v.len() as f64).sqrt();
+    let (dm, dsd, erms) = (mean(&del), sd(&del), rms(&err));
+    eprintln!("path delay mean {dm:.0} ns, sd {dsd:.0} ns; clock error rms {erms:.0} ns");
+    // The true one-way delay is 250 us; the jitter (±20 us uniform, sd
+    // 11.5 us per packet) is averaged by the median of 5.
+    assert!(
+        (dm - 250_000.0).abs() < 2_000.0,
+        "path delay mean {dm:.0} ns"
+    );
+    // alpha.5 (a request right after each Sync): about 4.6 us. Scaled by
+    // the servo's output: about 6.4 us.
+    assert!(dsd < 5_500.0, "path delay sd {dsd:.0} ns");
+    assert!(erms < 12_300.0, "clock error rms {erms:.0} ns");
+}
+
 /// Leader time is CLOCK_REALTIME + 37 s, and the follower adopts it.
 #[test]
 fn ptp_follower_adopts_leader_tai_time() {
@@ -682,8 +743,10 @@ fn ptp_master_time_step_increments_epoch() {
     assert!((sim.ptp_now(f) - sim.ptp_now(g)).abs() < 50_000);
 }
 
-/// The follower never sends more than 8 Delay_Req per second, even if the
-/// master syncs at 16/s.
+/// A master that syncs at 16/s and asks for 8 Delay_Req per second (L −3)
+/// gets 8 per second on average, drawn at random (1588-2008 9.5.11.2), not
+/// one per Sync, and never more than 16 in any second. The count in 10 s is
+/// random: 80 expected, standard deviation about 5.
 #[test]
 fn ptp_delay_req_rate_limited() {
     let mut sim = Sim::new(100 * US, 0);
@@ -701,11 +764,25 @@ fn ptp_delay_req_rate_limited() {
     sim.run_for(5 * S, |_| {});
     let before = sim.port(f).stats().tx_delay_req;
     let syncs_before = sim.port(f).stats().sync_samples;
-    sim.run_for(10 * S, |_| {});
+    let mut sent_at: Vec<u64> = Vec::new();
+    let mut last = before;
+    sim.run_for(10 * S, |sim| {
+        let n = sim.port(f).stats().tx_delay_req;
+        if n > last {
+            for _ in last..n {
+                sent_at.push(sim.t);
+            }
+            last = n;
+        }
+    });
     let n = sim.port(f).stats().tx_delay_req - before;
     let syncs = sim.port(f).stats().sync_samples - syncs_before;
     assert!(syncs >= 155, "syncs {syncs}");
-    assert!((70..=80).contains(&n), "{n} delay requests in 10 s");
+    assert!((62..=98).contains(&n), "{n} delay requests in 10 s");
+    for (i, &t) in sent_at.iter().enumerate() {
+        let in_last_second = sent_at[..=i].iter().filter(|&&u| t - u < S).count();
+        assert!(in_last_second <= 16, "{in_last_second} Delay_Req in 1 s");
+    }
     assert!(sim.port(l).stats().tx_delay_resp >= n);
     assert!(sim.port(f).time_map().locked);
 }
@@ -813,9 +890,11 @@ fn ptp_follows_leader_without_delay_resp() {
     assert_eq!(p.stats().delay_samples, 0);
     assert!(p.delay_missing(), "missing delay measurement is reported");
     assert_eq!(p.time_map().mean_path_delay_ns, 0);
-    // About one Delay_Req per second: the master's interval is never learned.
+    // About one Delay_Req per second: the master's interval is never
+    // learned, so the interval is drawn from 0..2 s (mean 1 s; the count
+    // in 615 s has a standard deviation of about 14).
     let n = p.stats().tx_delay_req;
-    assert!((600..=630).contains(&n), "{n} Delay_Req in 615 s");
+    assert!((570..=660).contains(&n), "{n} Delay_Req in 615 s");
     // Phase is off by the one-way delay (250 us), not more.
     let err = sim.ptp_now(f) - sim.ptp_now(g);
     assert!((err + 250_000).abs() < 50_000, "phase error {err} ns");
@@ -884,18 +963,95 @@ fn ptp_very_late_delay_resp_counted_unmatched() {
 }
 
 /// Before the master's logMinDelayReqInterval is known (it sends 0x7F),
-/// at most one Delay_Req per second goes out.
+/// Delay_Reqs go out one per second on average (intervals drawn from
+/// 0..2 s; in 600 s, 600 expected with a standard deviation of about 14).
 #[test]
 fn ptp_delay_req_one_per_second_until_interval_learned() {
     let (mut sim, _g, f) = dante_like(0.0, 0, 1, |gm| gm.resp_log_interval = 0x7F);
     sim.run_for(5 * S, |_| {});
     let before = sim.port(f).stats().tx_delay_req;
-    sim.run_for(20 * S, |_| {});
+    sim.run_for(600 * S, |_| {});
     let p = sim.port(f);
     let n = p.stats().tx_delay_req - before;
-    assert!((19..=21).contains(&n), "{n} Delay_Req in 20 s");
-    assert!(p.stats().delay_samples >= 19);
+    assert!((550..=650).contains(&n), "{n} Delay_Req in 600 s");
+    assert!(p.stats().delay_samples >= n - 2);
     assert!(p.time_map().locked);
+}
+
+/// Audit F1 (1588-2008 9.5.11.2): two followers of one leader do not send
+/// their Delay_Reqs together right after every Sync. Before, each sent one
+/// in the millisecond it processed a Sync, so both hit the leader in the
+/// same millisecond, 8 times a second.
+#[test]
+fn ptp_two_followers_do_not_send_delay_req_together() {
+    let mut sim = Sim::new(100 * US, 0);
+    let l = sim.add(
+        Node::Port(Box::new(PtpPort::new(
+            config(cid(1), PtpMode::Leader, REALTIME_BASE),
+            0,
+        ))),
+        0.0,
+        0,
+    );
+    let f: Vec<usize> = [cid(2), cid(3)]
+        .into_iter()
+        .map(|id| {
+            sim.add(
+                Node::Port(Box::new(PtpPort::new(config(id, PtpMode::Follower, 0), 0))),
+                0.0,
+                0,
+            )
+        })
+        .collect();
+    sim.run_for(5 * S, |_| {});
+    // Per follower: the ms of each Delay_Req, and its ms after the
+    // leader's latest Sync.
+    let mut sent: [Vec<u64>; 2] = [Vec::new(), Vec::new()];
+    let mut after_sync: Vec<u64> = Vec::new();
+    let mut last_sync_ms = 0;
+    let mut counts = [0u64; 2];
+    let mut syncs = sim.port(l).stats().tx_sync;
+    for (k, &i) in f.iter().enumerate() {
+        counts[k] = sim.port(i).stats().tx_delay_req;
+    }
+    sim.run_for(60 * S, |sim| {
+        let n = sim.port(l).stats().tx_sync;
+        if n > syncs {
+            syncs = n;
+            last_sync_ms = sim.t / MS;
+        }
+        for (k, &i) in f.iter().enumerate() {
+            let n = sim.port(i).stats().tx_delay_req;
+            if n > counts[k] {
+                counts[k] = n;
+                sent[k].push(sim.t / MS);
+                after_sync.push(sim.t / MS - last_sync_ms);
+            }
+        }
+    });
+    let total = sent[0].len() + sent[1].len();
+    assert!(
+        sent.iter().all(|v| (380..=580).contains(&v.len())),
+        "{} and {}",
+        sent[0].len(),
+        sent[1].len()
+    );
+    let together = sent[0].iter().filter(|ms| sent[1].contains(ms)).count();
+    assert!(
+        together * 20 < sent[0].len(),
+        "{together} of {} in the same millisecond",
+        sent[0].len()
+    );
+    // Spread over the 125 ms sync interval, not bunched right after Syncs.
+    let right_after = after_sync.iter().filter(|&&d| d <= 2).count();
+    assert!(
+        right_after * 10 < total,
+        "{right_after} of {total} within 2 ms of a Sync"
+    );
+    for i in f {
+        assert!(sim.port(i).time_map().locked);
+        assert!(sim.port(i).stats().delay_samples > 300);
+    }
 }
 
 /// Fix 4: lock to a +40 ppm leader with ±50 us jitter, then lose it. The
@@ -1004,4 +1160,91 @@ fn ptp_outliers_are_counted() {
     let p = sim.port(f).stats();
     assert_eq!(p.outliers_ignored, 1, "{p:?}");
     assert!(p.steps > steps, "{p:?}");
+}
+
+/// The newest Announce node `i` has put on the wire, if any.
+fn last_announce_from(sim: &Sim, i: usize) -> Option<Message> {
+    let ip = sim.hosts[i].ip;
+    sim.in_flight
+        .iter()
+        .filter(|p| p.src == ip && p.to == i)
+        .filter_map(|p| Message::parse(&p.bytes).ok().flatten())
+        .rfind(|m| m.message_type() == MessageType::Announce)
+}
+
+/// 1588 audit F2 (timescale continuity). A node that free-runs from the
+/// start leads on TAI: PTP timescale, currentUtcOffset 37 valid. A node
+/// that followed a grandmaster on the ARB timescale (time about 1000 s,
+/// no UTC offset) and then lost it keeps that master's time without a
+/// step, so as leader it must not claim the PTP timescale, a valid UTC
+/// offset or traceability.
+#[test]
+fn ptp_timescale_continuity_after_arb_master() {
+    // Free-run from the start.
+    let mut sim = Sim::new(250 * US, 0);
+    let f = sim.add(
+        Node::Port(Box::new(PtpPort::new(
+            config(cid(1), PtpMode::Auto, REALTIME_BASE),
+            0,
+        ))),
+        0.0,
+        0,
+    );
+    let mut seen = None;
+    sim.run_for(10 * S, |sim| {
+        seen = seen.take().or(last_announce_from(sim, f))
+    });
+    let m = seen.expect("a lone auto node leads after 8 s");
+    assert_eq!(m.header.flags, Flags(0x000C));
+    let Body::Announce(a) = m.body else { panic!() };
+    assert_eq!(a.current_utc_offset, 37);
+
+    // Follow an ARB grandmaster, lose it, lead.
+    let mut sim = Sim::new(250 * US, 5 * US);
+    let mut gm = FakeGm::new(cid(100), 100, 1_000 * S as i128, 0);
+    gm.announce_flags = Flags(Flags::TIME_TRACEABLE | Flags::FREQUENCY_TRACEABLE);
+    gm.utc_offset = 0;
+    let g = sim.add(Node::Fake(gm), 0.0, 0);
+    let f = sim.add(
+        Node::Port(Box::new(PtpPort::new(
+            config(cid(1), PtpMode::Auto, REALTIME_BASE),
+            0,
+        ))),
+        0.0,
+        0,
+    );
+    sim.run_for(20 * S, |_| {});
+    assert_eq!(sim.port(f).role(), PtpRole::Follower);
+    assert!(sim.port(f).time_map().locked);
+    let before = sim.ptp_now(f) - sim.ptp_now(g);
+    sim.hosts[g].online = false;
+    let mut seen = None;
+    sim.run_for(20 * S, |sim| {
+        if let Some(m) = last_announce_from(sim, f) {
+            seen = Some(m);
+        }
+    });
+    assert_eq!(sim.port(f).role(), PtpRole::Leader);
+    let m = seen.expect("the follower took over");
+    assert_eq!(
+        m.header.flags,
+        Flags(0),
+        "no ptpTimescale, currentUtcOffsetValid, timeTraceable or frequencyTraceable"
+    );
+    let Body::Announce(a) = m.body else { panic!() };
+    assert_eq!(a.current_utc_offset, 0);
+    let tp = sim.port(f).time_properties();
+    assert!(!tp.ptp_timescale && !tp.current_utc_offset_valid && !tp.time_traceable);
+    // Its time is still the ARB master's (within holdover drift), not TAI.
+    let after = sim.ptp_now(f) - sim.ptp_now(g);
+    assert!(
+        (after - before).abs() < 1_000_000,
+        "drifted {} ns from the master's time",
+        after - before
+    );
+    assert_eq!(
+        sim.port(f).epoch(),
+        1,
+        "one step onto the master, none back"
+    );
 }

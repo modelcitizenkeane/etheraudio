@@ -388,6 +388,7 @@ mod tests {
             src: SocketAddrV4::new(Ipv4Addr::from(src), 5004),
             dst: Some(dst),
             realtime_ns: None,
+            host_ns: None,
         }
     }
 

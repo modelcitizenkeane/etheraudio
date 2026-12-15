@@ -32,14 +32,19 @@
 
 use std::collections::VecDeque;
 use std::net::Ipv4Addr;
+use std::ops::RangeInclusive;
 
-use super::bmca::{compare_datasets, BmcaDataset, ForeignMaster, ForeignMasterTable};
+use super::bmca::{
+    compare_datasets, BmcaDataset, ForeignMaster, ForeignMasterTable, RecordOutcome,
+    ANNOUNCE_RECEIPT_TIMEOUT,
+};
+use super::mgmt::{self, Action, ManagementMessage, ManagementTlv};
 use super::msg::{Announce, Body, Flags, Header, Message, MessageType, LOG_INTERVAL_UNSPECIFIED};
 use super::servo::{DelayFilter, PiServo, ServoConfig, ServoOutput};
 use super::time::{Correction, PtpTime, TimeMap};
 use super::{
-    log_interval_ns, ClockIdentity, ClockQuality, PortIdentity, PtpMode, PtpRole, NS_PER_S,
-    TAI_UTC_OFFSET_S,
+    log_interval_ns, ClockIdentity, ClockQuality, PortIdentity, PtpLockState, PtpMode, PtpRole,
+    NS_PER_S, TAI_UTC_OFFSET_S,
 };
 
 /// Which UDP port a message must be sent from/to.
@@ -83,6 +88,91 @@ pub struct Outgoing {
     pub want_tx_timestamp: bool,
 }
 
+/// AES67-2018 Annex A default logAnnounceInterval (2 s). EtherAudio's own
+/// default is 0 (1 s, [`PtpConfig::new`]): inside the profile range and
+/// faster failover; this value is selectable in config.
+pub const AES67_LOG_ANNOUNCE_INTERVAL: i8 = 1;
+/// logAnnounceInterval range (AES67-2018 Annex A: 0..4).
+pub const LOG_ANNOUNCE_INTERVAL_RANGE: RangeInclusive<i8> = 0..=4;
+/// AES67-2018 Annex A default logMinDelayReqInterval (1 Delay_Req per
+/// second per follower). EtherAudio's own default is −3 (8 per second,
+/// [`PtpConfig::new`]): inside the profile range and a path delay that
+/// settles 8 times faster; this value is selectable in config.
+pub const AES67_LOG_MIN_DELAY_REQ_INTERVAL: i8 = 0;
+/// AES67-2018 Annex A logMinDelayReqInterval range (−3..5). 1588-2008
+/// 7.7.2.4 also bounds it by logSyncInterval: see
+/// [`log_min_delay_req_interval_range`].
+pub const LOG_MIN_DELAY_REQ_INTERVAL_RANGE: RangeInclusive<i8> = -3..=5;
+/// announceReceiptTimeout range (AES67-2018 Annex A: 2..10, default 3).
+pub const ANNOUNCE_RECEIPT_TIMEOUT_RANGE: RangeInclusive<u8> = 2..=10;
+/// EtherAudio's (and AES67's) logSyncInterval: −3, 8 Syncs per second.
+pub const DEFAULT_LOG_SYNC_INTERVAL: i8 = -3;
+/// clockClass of a slave-only clock (1588-2008 7.6.2.4 Table 5): what a
+/// port in `follower` mode reports in its defaultDS.
+pub const CLOCK_CLASS_SLAVE_ONLY: u8 = 255;
+
+/// The logMinDelayReqInterval values allowed with `log_sync_interval`: the
+/// AES67 range (−3..5) and, per 1588-2008 7.7.2.4, no less than
+/// logSyncInterval and no more than logSyncInterval + 5. With EtherAudio's
+/// logSyncInterval −3 that is −3..2.
+pub fn log_min_delay_req_interval_range(log_sync_interval: i8) -> RangeInclusive<i8> {
+    let lo = (*LOG_MIN_DELAY_REQ_INTERVAL_RANGE.start()).max(log_sync_interval);
+    let hi = (*LOG_MIN_DELAY_REQ_INTERVAL_RANGE.end()).min(log_sync_interval.saturating_add(5));
+    lo..=hi
+}
+
+/// timePropertiesDS (1588-2008 8.2.4): what a leader announces about its
+/// time in the Announce flags, currentUtcOffset and timeSource.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TimeProperties {
+    pub current_utc_offset: i16,
+    pub current_utc_offset_valid: bool,
+    pub leap59: bool,
+    pub leap61: bool,
+    pub time_traceable: bool,
+    pub frequency_traceable: bool,
+    pub ptp_timescale: bool,
+    pub time_source: u8,
+}
+
+impl TimeProperties {
+    /// The time properties a master announced.
+    pub fn from_announce(header: &Header, announce: &Announce) -> Self {
+        let f = header.flags;
+        TimeProperties {
+            current_utc_offset: announce.current_utc_offset,
+            current_utc_offset_valid: f.contains(Flags::CURRENT_UTC_OFFSET_VALID),
+            leap59: f.contains(Flags::LEAP59),
+            leap61: f.contains(Flags::LEAP61),
+            time_traceable: f.contains(Flags::TIME_TRACEABLE),
+            frequency_traceable: f.contains(Flags::FREQUENCY_TRACEABLE),
+            ptp_timescale: f.contains(Flags::PTP_TIMESCALE),
+            time_source: announce.time_source,
+        }
+    }
+
+    /// The Announce flagField bits for these properties.
+    pub fn flags(&self) -> Flags {
+        let mut f = Flags::default();
+        for (on, bit) in [
+            (
+                self.current_utc_offset_valid,
+                Flags::CURRENT_UTC_OFFSET_VALID,
+            ),
+            (self.leap59, Flags::LEAP59),
+            (self.leap61, Flags::LEAP61),
+            (self.time_traceable, Flags::TIME_TRACEABLE),
+            (self.frequency_traceable, Flags::FREQUENCY_TRACEABLE),
+            (self.ptp_timescale, Flags::PTP_TIMESCALE),
+        ] {
+            if on {
+                f = f.with(bit);
+            }
+        }
+        f
+    }
+}
+
 /// Port configuration. Build with [`PtpConfig::new`] and override fields.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PtpConfig {
@@ -100,16 +190,27 @@ pub struct PtpConfig {
     pub port_number: u16,
     /// Our clock quality (default class 248, accuracy 0xFE, variance 0xFFFF).
     pub clock_quality: ClockQuality,
-    /// Leader: log2 announce interval (default 0 = 1 s).
+    /// Leader: log2 announce interval (default 0 = 1 s; AES67 default 1,
+    /// range 0..4, [`LOG_ANNOUNCE_INTERVAL_RANGE`]).
     pub log_announce_interval: i8,
     /// Leader: log2 sync interval (default −3 = 125 ms).
     pub log_sync_interval: i8,
-    /// Leader: logMinDelayReqInterval advertised in Delay_Resp (default −3).
+    /// Leader: logMinDelayReqInterval advertised in Delay_Resp (default −3;
+    /// AES67 default 0, [`log_min_delay_req_interval_range`]).
     pub log_min_delay_req_interval: i8,
+    /// announceReceiptTimeout, in announce intervals (default 3, range 2..10,
+    /// [`ANNOUNCE_RECEIPT_TIMEOUT_RANGE`]).
+    pub announce_receipt_timeout: u8,
     /// Leader: currentUtcOffset announced (default 37 s, flagged valid).
     pub current_utc_offset: i16,
     /// Leader: timeSource announced (default 0xA0, internal oscillator).
     pub time_source: u8,
+    /// This port's IPv4 address, for the management CLOCK_DESCRIPTION
+    /// protocolAddress (None: 0.0.0.0).
+    pub protocol_address: Option<Ipv4Addr>,
+    /// userDescription in the management CLOCK_DESCRIPTION (the device
+    /// name; at most 128 bytes are sent).
+    pub user_description: String,
     /// `CLOCK_REALTIME − host_ns`, sampled once at engine start. The free-run
     /// clock is `host_ns + realtime_offset_ns + current_utc_offset × 1e9` (TAI).
     pub realtime_offset_ns: i64,
@@ -129,13 +230,57 @@ impl PtpConfig {
             port_number: 1,
             clock_quality: ClockQuality::ETHERAUDIO_DEFAULT,
             log_announce_interval: 0,
-            log_sync_interval: -3,
+            log_sync_interval: DEFAULT_LOG_SYNC_INTERVAL,
             log_min_delay_req_interval: -3,
+            announce_receipt_timeout: ANNOUNCE_RECEIPT_TIMEOUT as u8,
             current_utc_offset: TAI_UTC_OFFSET_S,
             time_source: 0xA0,
+            protocol_address: None,
+            user_description: String::new(),
             realtime_offset_ns,
             servo: ServoConfig::default(),
         }
+    }
+
+    /// The AES67-2018 Annex A defaults where EtherAudio's differ:
+    /// logAnnounceInterval 1 and logMinDelayReqInterval 0 (everything else
+    /// is already the profile default).
+    pub fn with_aes67_defaults(mut self) -> Self {
+        self.log_announce_interval = AES67_LOG_ANNOUNCE_INTERVAL;
+        self.log_min_delay_req_interval = AES67_LOG_MIN_DELAY_REQ_INTERVAL;
+        self.announce_receipt_timeout = ANNOUNCE_RECEIPT_TIMEOUT as u8;
+        self
+    }
+
+    /// Range checks for the profile values (AES67-2018 Annex A and
+    /// 1588-2008 7.7.2): a description of the first value out of range.
+    pub fn check(&self) -> Result<(), String> {
+        if !LOG_ANNOUNCE_INTERVAL_RANGE.contains(&self.log_announce_interval) {
+            return Err(format!(
+                "logAnnounceInterval {} is outside {}..{}",
+                self.log_announce_interval,
+                LOG_ANNOUNCE_INTERVAL_RANGE.start(),
+                LOG_ANNOUNCE_INTERVAL_RANGE.end()
+            ));
+        }
+        let r = log_min_delay_req_interval_range(self.log_sync_interval);
+        if !r.contains(&self.log_min_delay_req_interval) {
+            return Err(format!(
+                "logMinDelayReqInterval {} is outside {}..{}",
+                self.log_min_delay_req_interval,
+                r.start(),
+                r.end()
+            ));
+        }
+        if !ANNOUNCE_RECEIPT_TIMEOUT_RANGE.contains(&self.announce_receipt_timeout) {
+            return Err(format!(
+                "announceReceiptTimeout {} is outside {}..{}",
+                self.announce_receipt_timeout,
+                ANNOUNCE_RECEIPT_TIMEOUT_RANGE.start(),
+                ANNOUNCE_RECEIPT_TIMEOUT_RANGE.end()
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -145,7 +290,11 @@ pub struct PtpStats {
     pub rx_packets: u64,
     /// Datagrams that failed to parse (bad version, truncated, ...).
     pub rx_errors: u64,
-    /// Valid but ignored (other domain, unsupported type, not for us).
+    /// Valid but ignored: other domain, unsupported type, not for us, an
+    /// event message on the general port or a general message on the event
+    /// port, an Announce with alternateMasterFlag, a duplicate or older
+    /// Announce sequenceId, or a correctionField of "too big" (1588-2008
+    /// 13.3.2.7).
     pub rx_ignored: u64,
     /// Our own messages looped back.
     pub rx_own: u64,
@@ -177,6 +326,19 @@ pub struct PtpStats {
     pub outliers_ignored: u64,
     /// Times a new master was selected.
     pub master_changes: u64,
+    /// Delay_Req transmit timestamps not used because `send_to` took too
+    /// long (bracketed timestamps, [`PtpPort::on_tx_timestamp_window`]): no
+    /// path delay from that Delay_Req.
+    pub tx_timestamp_rejected: u64,
+    /// Leader Syncs whose `send_to` took too long: the Follow_Up still goes
+    /// (1588-2008 9.5.10), carrying the middle of the bracket.
+    pub tx_sync_slow: u64,
+    /// Management requests (GET, SET, COMMAND) addressed to this port.
+    pub rx_management: u64,
+    /// Management replies sent (RESPONSE, ACKNOWLEDGE or an error status).
+    pub tx_management: u64,
+    /// Management requests not answered because of the rate limit.
+    pub management_rate_limited: u64,
 }
 
 /// Path delay samples larger than this are rejected.
@@ -190,11 +352,18 @@ const LISTEN_INTERVALS: u64 = 4;
 /// default (logAnnounceInterval 1 = 2 s), so a single lost or late Announce
 /// from such a master does not make us lead for a moment.
 pub const AUTO_MIN_LISTEN_NS: u64 = 8_000_000_000;
-/// Maximum Delay_Req rate.
-const MAX_DELAY_REQ_PER_S: usize = 8;
-/// Delay_Req interval until the master's logMinDelayReqInterval is learned
-/// from an accepted Delay_Resp (SPEC 6): at most one per second.
-const INITIAL_DELAY_REQ_INTERVAL_NS: u64 = 1_000_000_000;
+/// Safety cap on the Delay_Req rate, as an average: the interval is drawn
+/// with a logMinDelayReqInterval of at least −3 (8 per second on average)
+/// whatever the master asks for (SPEC 6).
+pub const MIN_LOG_DELAY_REQ_INTERVAL: i8 = -3;
+/// logMinDelayReqInterval used until a Delay_Resp from the master carries
+/// one (1588-2008 9.5.11.2 draws from it; 0 = one per second on average).
+pub const INITIAL_LOG_DELAY_REQ_INTERVAL: i8 = 0;
+/// Hard bound on bursts: never more than this many Delay_Reqs in any 1 s.
+/// Twice the average cap, so the random draw itself is never held back by
+/// it at 8 per second (16 draws from 0..250 ms add up to less than 1 s
+/// with a probability of about 1 in 5000).
+pub const MAX_DELAY_REQ_BURST_PER_S: usize = 16;
 /// Outstanding Delay_Reqs kept for matching Delay_Resps.
 const DREQ_TABLE_LEN: usize = 8;
 /// A follower that has had Sync samples for this long without a path delay
@@ -214,6 +383,54 @@ const RATE_FIT_MIN_NS: u64 = 2_000_000_000;
 const RATE_FIT_JUMP_NS: f64 = 10.0e6;
 /// Upper bound on the value returned by `next_deadline` relative to now.
 const MAX_TICK_NS: u64 = 250_000_000;
+/// A bracketed transmit timestamp (time before and after `send_to`) is
+/// rejected when the gap is over this floor and over
+/// [`TX_GAP_FACTOR`] times the typical gap (SPEC 6).
+pub const TX_GAP_FLOOR_NS: u64 = 50_000;
+/// See [`TX_GAP_FLOOR_NS`].
+pub const TX_GAP_FACTOR: f64 = 4.0;
+/// The first sends only teach the typical gap and are never rejected (the
+/// first `send_to` on a socket is slow: route and ARP lookups).
+pub const TX_GAP_WARMUP: u32 = 8;
+/// During the warm-up a gap counts at most this much toward the typical gap.
+const TX_GAP_WARMUP_CLIP_NS: f64 = 1_000_000.0;
+/// Management replies: burst size and replies per second (token bucket).
+pub const MANAGEMENT_BURST: f64 = 16.0;
+/// See [`MANAGEMENT_BURST`].
+pub const MANAGEMENT_PER_S: f64 = 16.0;
+/// profileIdentity of the AES67-2018 Annex A media profile, sent in the
+/// management CLOCK_DESCRIPTION.
+pub const AES67_PROFILE_ID: [u8; 6] = [0x00, 0x0B, 0x5E, 0x00, 0x01, 0x00];
+
+/// A small PRNG (SplitMix64) for the Delay_Req timer, seeded from the clock
+/// identity and port number (as ptp4l seeds its delay timer), so two
+/// followers draw different, reproducible sequences. Not for anything that
+/// needs unpredictability.
+#[derive(Clone, Copy, Debug)]
+struct Prng(u64);
+
+impl Prng {
+    fn seeded(id: PortIdentity) -> Self {
+        let seed = u64::from_be_bytes(id.clock_identity.0) ^ (u64::from(id.port_number) << 48);
+        let mut p = Prng(seed);
+        // Mix once so identities differing in one byte diverge at once.
+        p.next_u64();
+        p
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform in 0..=max.
+    fn upto(&mut self, max: u64) -> u64 {
+        ((u128::from(self.next_u64()) * (u128::from(max) + 1)) >> 64) as u64
+    }
+}
 
 /// Piecewise-linear virtual PTP clock driven by the host clock.
 #[derive(Clone, Copy, Debug)]
@@ -250,6 +467,8 @@ struct Parent {
     port_identity: PortIdentity,
     gm_identity: ClockIdentity,
     src_ip: Option<Ipv4Addr>,
+    /// The parent's timePropertiesDS, from its latest Announce.
+    time: TimeProperties,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -345,8 +564,15 @@ struct PendingDelayReq {
     /// Host time the Delay_Req was queued (for expiry of the table entry).
     queued: u64,
     sync: SyncSample,
+    /// The master's rate against the host clock when the request was sent
+    /// (`PtpPort::master_ratio`), to turn the host interval h3 − h2 into
+    /// master time.
+    ratio: f64,
     h3: Option<u64>,
     t4: Option<i128>,
+    /// Its transmit timestamp was rejected (slow `send_to`): the reply is
+    /// matched and dropped without a path delay sample.
+    tx_rejected: bool,
 }
 
 /// PTP ordinary clock with one port. See the module docs for how to drive it.
@@ -360,6 +586,11 @@ pub struct PtpPort {
     epoch: u32,
     foreign: ForeignMasterTable,
     parent: Option<Parent>,
+    /// Where the clock's time came from: None while it still runs on the
+    /// free-run origin (CLOCK_REALTIME + currentUtcOffset, TAI), else the
+    /// time properties of the last master it took time from (kept after
+    /// that master is gone: the clock continues its time without a step).
+    inherited_time: Option<TimeProperties>,
     // Follower state.
     servo: PiServo,
     delay_filter: DelayFilter,
@@ -394,12 +625,24 @@ pub struct PtpPort {
     rate_fit: RateFit,
     dreq_table: [Option<PendingDelayReq>; DREQ_TABLE_LEN],
     dreq_table_next: usize,
-    dreq_history: [u64; MAX_DELAY_REQ_PER_S],
+    dreq_history: [u64; MAX_DELAY_REQ_BURST_PER_S],
     dreq_history_len: usize,
     dreq_history_next: usize,
     dreq_seq: u16,
     /// The master's logMinDelayReqInterval, once a Delay_Resp carried one.
     master_log_min_dreq: Option<i8>,
+    /// When the next Delay_Req is due (1588-2008 9.5.11.2): None until the
+    /// first Sync sample from the parent.
+    next_dreq: Option<u64>,
+    /// Draws the Delay_Req intervals.
+    rng: Prng,
+    /// Typical `send_to` duration (EWMA of bracketed gaps, clipped), and
+    /// how many gaps it has seen.
+    tx_gap_avg_ns: f64,
+    tx_gap_n: u32,
+    /// Management token bucket and when it was last filled.
+    mgmt_tokens: f64,
+    mgmt_filled_at: u64,
     // Leader state.
     next_announce: u64,
     next_sync: u64,
@@ -422,6 +665,8 @@ impl PtpPort {
         let origin = now_host_ns as i128
             + cfg.realtime_offset_ns as i128
             + cfg.current_utc_offset as i128 * NS_PER_S as i128;
+        let mut foreign = ForeignMasterTable::new();
+        foreign.set_receipt_timeout(cfg.announce_receipt_timeout);
         let mut p = PtpPort {
             port_identity: PortIdentity::new(cfg.clock_identity, cfg.port_number),
             role: PtpRole::Listening,
@@ -432,8 +677,9 @@ impl PtpPort {
                 ratio: 1.0,
             },
             epoch: 0,
-            foreign: ForeignMasterTable::new(),
+            foreign,
             parent: None,
+            inherited_time: None,
             servo: PiServo::new(cfg.servo),
             delay_filter: DelayFilter::new(),
             mean_path_delay: None,
@@ -454,11 +700,17 @@ impl PtpPort {
             rate_fit: RateFit::default(),
             dreq_table: [None; DREQ_TABLE_LEN],
             dreq_table_next: 0,
-            dreq_history: [0; MAX_DELAY_REQ_PER_S],
+            dreq_history: [0; MAX_DELAY_REQ_BURST_PER_S],
             dreq_history_len: 0,
             dreq_history_next: 0,
             dreq_seq: 0,
             master_log_min_dreq: None,
+            next_dreq: None,
+            rng: Prng::seeded(PortIdentity::new(cfg.clock_identity, cfg.port_number)),
+            tx_gap_avg_ns: 0.0,
+            tx_gap_n: 0,
+            mgmt_tokens: MANAGEMENT_BURST,
+            mgmt_filled_at: now_host_ns,
             next_announce: now_host_ns,
             next_sync: now_host_ns,
             announce_seq: 0,
@@ -479,13 +731,16 @@ impl PtpPort {
     // ----------------------------------------------------------------- inputs
 
     /// A datagram received on the event port (319) at host time `rx_host_ns`.
+    /// General messages (Announce, Follow_Up, Delay_Resp, ...) arriving
+    /// here are ignored.
     pub fn on_event_message(&mut self, bytes: &[u8], rx_host_ns: u64) {
-        self.handle_datagram(bytes, rx_host_ns, None);
+        self.handle_datagram(bytes, rx_host_ns, None, UdpPort::Event);
     }
 
-    /// A datagram received on the general port (320) from `src_ip`.
+    /// A datagram received on the general port (320) from `src_ip`. Event
+    /// messages (Sync, Delay_Req) arriving here are ignored.
     pub fn on_general_message(&mut self, bytes: &[u8], rx_host_ns: u64, src_ip: Ipv4Addr) {
-        self.handle_datagram(bytes, rx_host_ns, Some(src_ip));
+        self.handle_datagram(bytes, rx_host_ns, Some(src_ip), UdpPort::General);
     }
 
     /// Timer processing: BMCA/state decisions, timeouts, and (as leader)
@@ -503,10 +758,42 @@ impl PtpPort {
     /// Transmit time (host ns) of a message we queued with
     /// `want_tx_timestamp`. For a leader Sync this queues the Follow_Up.
     pub fn on_tx_timestamp(&mut self, seq_id: u16, msg_type: MessageType, tx_host_ns: u64) {
+        self.on_tx_timestamp_window(seq_id, msg_type, tx_host_ns, tx_host_ns);
+    }
+
+    /// Transmit time of a message we queued with `want_tx_timestamp`,
+    /// bracketed: host ns read just before and just after `send_to`. The
+    /// timestamp is `after_host_ns` (as with [`PtpPort::on_tx_timestamp`]),
+    /// but when the call took over [`TX_GAP_FLOOR_NS`] and over
+    /// [`TX_GAP_FACTOR`] times its typical duration the departure time is
+    /// uncertain by that much. A follower then takes no path delay from that
+    /// Delay_Req (nothing changes on the wire; counted in
+    /// [`PtpStats::tx_timestamp_rejected`]). A leader still sends the
+    /// Follow_Up for that Sync, as 1588-2008 9.5.10 requires for every
+    /// two-step Sync, with the middle of the bracket as
+    /// preciseOriginTimestamp, which is off by at most half the call's
+    /// duration rather than all of it (counted in [`PtpStats::tx_sync_slow`]).
+    pub fn on_tx_timestamp_window(
+        &mut self,
+        seq_id: u16,
+        msg_type: MessageType,
+        before_host_ns: u64,
+        after_host_ns: u64,
+    ) {
+        let before_host_ns = before_host_ns.min(after_host_ns);
+        let usable = self.tx_gap_usable(after_host_ns - before_host_ns);
         match msg_type {
             MessageType::Sync => {
+                if !usable {
+                    self.stats.tx_sync_slow += 1;
+                }
                 if self.role == PtpRole::Leader && self.pending_sync_tx == Some(seq_id) {
                     self.pending_sync_tx = None;
+                    let tx_host_ns = if usable {
+                        after_host_ns
+                    } else {
+                        before_host_ns + (after_host_ns - before_host_ns) / 2
+                    };
                     let t = PtpTime::from_ns_saturating(self.clock.ptp_at(tx_host_ns));
                     let h = Header::new(
                         MessageType::FollowUp,
@@ -530,11 +817,18 @@ impl PtpPort {
                 }
             }
             MessageType::DelayReq => {
+                if !usable {
+                    self.stats.tx_timestamp_rejected += 1;
+                }
                 if let Some(i) = self.find_dreq(seq_id) {
                     if let Some(p) = self.dreq_table[i].as_mut() {
-                        if p.h3.is_none() {
-                            p.h3 = Some(tx_host_ns);
-                            self.try_complete_delay(i);
+                        if p.h3.is_none() && !p.tx_rejected {
+                            if usable {
+                                p.h3 = Some(after_host_ns);
+                                self.try_complete_delay(i);
+                            } else {
+                                p.tx_rejected = true;
+                            }
                         }
                     }
                 }
@@ -543,9 +837,28 @@ impl PtpPort {
         }
     }
 
+    /// Whether a `send_to` that took `gap_ns` gives a usable timestamp, and
+    /// learns the typical duration (an EWMA of the gaps clipped to the
+    /// limit, so one slow call does not raise it, while a host where every
+    /// call is slow raises the limit within a few dozen sends).
+    fn tx_gap_usable(&mut self, gap_ns: u64) -> bool {
+        let g = gap_ns as f64;
+        if self.tx_gap_n < TX_GAP_WARMUP {
+            // Warm-up: a running mean, every timestamp used.
+            self.tx_gap_n += 1;
+            self.tx_gap_avg_ns +=
+                (g.min(TX_GAP_WARMUP_CLIP_NS) - self.tx_gap_avg_ns) / f64::from(self.tx_gap_n);
+            return true;
+        }
+        let limit = (TX_GAP_FACTOR * self.tx_gap_avg_ns).max(TX_GAP_FLOOR_NS as f64);
+        self.tx_gap_avg_ns += (g.min(limit) - self.tx_gap_avg_ns) / 16.0;
+        g <= limit
+    }
+
     /// Change the configuration at runtime. Changing mode, domain or
     /// identity restarts the state machine (the clock stays continuous);
-    /// other changes (priorities, intervals) take effect immediately.
+    /// other changes (priorities, intervals, announceReceiptTimeout) take
+    /// effect immediately.
     pub fn set_config(&mut self, cfg: PtpConfig, now_host_ns: u64) {
         self.note_time(now_host_ns);
         let restart = cfg.mode != self.cfg.mode
@@ -558,8 +871,11 @@ impl PtpPort {
             self.servo.set_freq(f);
         }
         self.cfg = cfg;
+        self.foreign
+            .set_receipt_timeout(self.cfg.announce_receipt_timeout);
         self.port_identity = PortIdentity::new(self.cfg.clock_identity, self.cfg.port_number);
         if restart {
+            self.rng = Prng::seeded(self.port_identity);
             self.foreign.clear();
             self.enter_listening(now_host_ns);
             if self.cfg.mode == PtpMode::Leader {
@@ -593,10 +909,10 @@ impl PtpPort {
             _ => {}
         }
         if let Some(p) = self.parent.and_then(|p| self.foreign.get(&p.port_identity)) {
-            d = d.min(
-                p.last_rx_host_ns
-                    .saturating_add(3 * p.announce_interval_ns() + 1),
-            );
+            d = d.min(p.last_rx_host_ns.saturating_add(p.receipt_timeout_ns() + 1));
+        }
+        if let (PtpRole::Follower, Some(t)) = (self.role, self.next_dreq) {
+            d = d.min(t);
         }
         d
     }
@@ -622,6 +938,20 @@ impl PtpPort {
             } else {
                 0
             },
+        }
+    }
+
+    /// What the clock is doing (status `clock.lock_state`): free-running,
+    /// leading, or following and then acquiring, locked, locked without a
+    /// path delay, or in holdover.
+    pub fn lock_state(&self) -> PtpLockState {
+        match self.role {
+            PtpRole::Listening => PtpLockState::FreeRun,
+            PtpRole::Leader => PtpLockState::Leader,
+            PtpRole::Follower if self.holdover || self.sync_lost => PtpLockState::Holdover,
+            PtpRole::Follower if !self.servo.locked() => PtpLockState::Acquiring,
+            PtpRole::Follower if self.mean_path_delay.is_none() => PtpLockState::LockedWithoutDelay,
+            PtpRole::Follower => PtpLockState::Locked,
         }
     }
 
@@ -666,6 +996,23 @@ impl PtpPort {
     /// IP address of the master being followed (from its Announces).
     pub fn master_ip(&self) -> Option<Ipv4Addr> {
         self.parent.and_then(|p| p.src_ip)
+    }
+
+    /// The timePropertiesDS this port announces as leader: the free-run
+    /// values (PTP timescale, TAI, currentUtcOffset valid) while the clock
+    /// still runs on its CLOCK_REALTIME origin, else those inherited from
+    /// the last master it followed (see [`PtpPort::new`] and SPEC 6).
+    pub fn time_properties(&self) -> TimeProperties {
+        self.inherited_time.unwrap_or(TimeProperties {
+            current_utc_offset: self.cfg.current_utc_offset,
+            current_utc_offset_valid: true,
+            leap59: false,
+            leap61: false,
+            time_traceable: false,
+            frequency_traceable: false,
+            ptp_timescale: true,
+            time_source: self.cfg.time_source,
+        })
     }
 
     /// Foreign masters currently tracked.
@@ -732,17 +1079,34 @@ impl PtpPort {
         }
     }
 
+    /// Our defaultDS clockQuality. In `follower` mode the port is
+    /// slave-only, and 1588-2008 7.6.2.4 (Table 5, see 9.2.2) gives a
+    /// slave-only clock clockClass 255 instead of the configured quality's
+    /// class (248 by default); it shows only in management answers (a slave-only port sends no
+    /// Announce, and its state decision never compares our dataset).
+    fn local_clock_quality(&self) -> ClockQuality {
+        let mut q = self.cfg.clock_quality;
+        if self.cfg.mode == PtpMode::Follower {
+            q.clock_class = CLOCK_CLASS_SLAVE_ONLY;
+        }
+        q
+    }
+
     fn local_dataset(&self) -> BmcaDataset {
         BmcaDataset::local(
             self.cfg.priority1,
-            self.cfg.clock_quality,
+            self.local_clock_quality(),
             self.cfg.priority2,
             self.port_identity,
         )
     }
 
-    /// Follower timers: holdover after missing Syncs, Sync timeout.
+    /// Follower timers: the Delay_Req timer, holdover after missing Syncs,
+    /// Sync timeout.
     fn follower_tick(&mut self, now: u64) {
+        if self.next_dreq.is_some_and(|t| now >= t) {
+            self.delay_req_timer(now);
+        }
         let timeout = (16 * self.sync_interval_ns).max(2 * NS_PER_S as u64);
         // Since the last Sync sample, or since we started following.
         let since = now.saturating_sub(self.last_sync_sample_host.unwrap_or(self.listening_since));
@@ -789,6 +1153,16 @@ impl PtpPort {
         self.rate_fit.ratio()
     }
 
+    /// The master's rate against the host clock, for turning a host
+    /// interval into master time: the holdover rate once there is one (a
+    /// long-window average or a fit of the raw Sync samples), else the
+    /// clock's current rate. Not the servo's output alone: that carries its
+    /// phase correction (kp × offset per sync interval, tens of ppm for an
+    /// offset of 10 µs), which is not the master's rate.
+    fn master_ratio(&self) -> f64 {
+        self.holdover_ratio().unwrap_or(self.clock.ratio)
+    }
+
     /// Adds one locked servo output, held for `dt_ns`, to the average: a
     /// running mean until it covers [`HOLDOVER_TAU_NS`], then an EWMA.
     fn update_freq_avg(&mut self, freq: f64, dt_ns: u64) {
@@ -815,6 +1189,228 @@ impl PtpPort {
             .any(|fm| !fm.is_timed_out(now) && compare_datasets(&fm.dataset(me), ours).a_wins())
     }
 
+    /// A management request (1588-2008 clause 15), answered read-only:
+    /// GET of NULL_MANAGEMENT, CLOCK_DESCRIPTION and the DEFAULT, CURRENT,
+    /// PARENT, TIME_PROPERTIES and PORT data sets gets a RESPONSE with the
+    /// data; any other GET, and every SET and COMMAND, gets a
+    /// MANAGEMENT_ERROR_STATUS (NOT_SUPPORTED for a managementId of Table
+    /// 40, NO_SUCH_ID for any other, WRONG_LENGTH for a GET that carries
+    /// data). Nothing here changes the port's state. Replies are
+    /// multicast on the general port (Annex D) and rate limited
+    /// ([`MANAGEMENT_BURST`], [`MANAGEMENT_PER_S`]). RESPONSE and
+    /// ACKNOWLEDGE messages (other clocks' replies) are never answered.
+    fn handle_management(&mut self, m: &ManagementMessage, port: UdpPort) {
+        if m.header.domain != self.cfg.domain || port != UdpPort::General {
+            self.stats.rx_ignored += 1;
+            return;
+        }
+        if m.header.source_port_identity.clock_identity == self.port_identity.clock_identity {
+            self.stats.rx_own += 1;
+            return;
+        }
+        let action = match m.action() {
+            Some(a @ (Action::Get | Action::Set | Action::Command)) => a,
+            _ => {
+                self.stats.rx_ignored += 1;
+                return;
+            }
+        };
+        let Some(ManagementTlv::Management { id, data }) = &m.tlv else {
+            self.stats.rx_ignored += 1;
+            return;
+        };
+        if !m.targets(self.port_identity) {
+            self.stats.rx_ignored += 1;
+            return;
+        }
+        self.stats.rx_management += 1;
+        if !self.take_management_token() {
+            self.stats.management_rate_limited += 1;
+            return;
+        }
+        let id = *id;
+        let refuse = |error_id| ManagementTlv::Error {
+            error_id,
+            id,
+            display: Vec::new(),
+        };
+        let not_ours = if mgmt::id::is_standard(id) {
+            mgmt::error::NOT_SUPPORTED
+        } else {
+            mgmt::error::NO_SUCH_ID
+        };
+        let (reply_action, tlv) = match action {
+            Action::Get if !data.is_empty() => {
+                (Action::Response, refuse(mgmt::error::WRONG_LENGTH))
+            }
+            Action::Get => match self.management_data(id) {
+                Some(data) => (Action::Response, ManagementTlv::Management { id, data }),
+                None => (Action::Response, refuse(not_ours)),
+            },
+            Action::Set => (Action::Response, refuse(not_ours)),
+            _ => (Action::Acknowledge, refuse(not_ours)),
+        };
+        let reply = m.reply(self.port_identity, reply_action, tlv);
+        self.outgoing.push_back(Outgoing {
+            port: UdpPort::General,
+            dest: Destination::Multicast,
+            bytes: reply.to_vec(),
+            msg_type: MessageType::Management,
+            seq_id: m.header.sequence_id,
+            want_tx_timestamp: false,
+        });
+        self.stats.tx_management += 1;
+    }
+
+    fn take_management_token(&mut self) -> bool {
+        let dt = self.now.saturating_sub(self.mgmt_filled_at) as f64 / NS_PER_S as f64;
+        self.mgmt_filled_at = self.now;
+        self.mgmt_tokens = (self.mgmt_tokens + dt * MANAGEMENT_PER_S).min(MANAGEMENT_BURST);
+        if self.mgmt_tokens >= 1.0 {
+            self.mgmt_tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// portState (1588-2008 Table 8) for the management PORT_DATA_SET:
+    /// LISTENING, MASTER, UNCALIBRATED (following, not locked) or SLAVE.
+    fn port_state_enum(&self) -> u8 {
+        match self.role {
+            PtpRole::Listening => 4,
+            PtpRole::Leader => 6,
+            PtpRole::Follower if self.servo.locked() => 9,
+            PtpRole::Follower => 8,
+        }
+    }
+
+    /// The dataField of a supported GET (15.5.3), None if not supported.
+    fn management_data(&self, id: u16) -> Option<Vec<u8>> {
+        use mgmt::id;
+        let mut d = Vec::with_capacity(64);
+        let parent_fm = match (self.role, self.parent) {
+            (PtpRole::Follower, Some(p)) => self.foreign.get(&p.port_identity),
+            _ => None,
+        };
+        let push_pid = |d: &mut Vec<u8>, p: PortIdentity| {
+            d.extend_from_slice(&p.clock_identity.0);
+            d.extend_from_slice(&p.port_number.to_be_bytes());
+        };
+        let push_quality = |d: &mut Vec<u8>, q: ClockQuality| {
+            d.push(q.clock_class);
+            d.push(q.clock_accuracy);
+            d.extend_from_slice(&q.offset_scaled_log_variance.to_be_bytes());
+        };
+        let interval = |ns: i64| Correction::from_ns(ns).0.to_be_bytes();
+        match id {
+            id::NULL_MANAGEMENT => {}
+            id::CLOCK_DESCRIPTION => {
+                // 15.5.3.1.2: an ordinary clock on UDP/IPv4 over 802.3.
+                d.extend_from_slice(&0x8000u16.to_be_bytes());
+                mgmt::push_ptp_text(&mut d, "IEEE 802.3", 32);
+                let ci = self.port_identity.clock_identity.0;
+                if ci[3] == 0xFF
+                    && ci[4] == 0xFE
+                    && !self.port_identity.clock_identity.is_local_random()
+                {
+                    d.extend_from_slice(&6u16.to_be_bytes());
+                    d.extend_from_slice(&[ci[0], ci[1], ci[2], ci[5], ci[6], ci[7]]);
+                } else {
+                    d.extend_from_slice(&0u16.to_be_bytes());
+                }
+                d.extend_from_slice(&1u16.to_be_bytes()); // networkProtocol UDP_IPv4
+                d.extend_from_slice(&4u16.to_be_bytes());
+                d.extend_from_slice(
+                    &self
+                        .cfg
+                        .protocol_address
+                        .unwrap_or(Ipv4Addr::UNSPECIFIED)
+                        .octets(),
+                );
+                d.extend_from_slice(&[0, 0, 0, 0]); // manufacturerIdentity (none), reserved
+                mgmt::push_ptp_text(&mut d, "EtherAudio;etheraudiod;", 64);
+                mgmt::push_ptp_text(&mut d, &format!(";;{}", crate::VERSION), 32);
+                mgmt::push_ptp_text(&mut d, &self.cfg.user_description, 128);
+                d.extend_from_slice(&AES67_PROFILE_ID);
+                if d.len() % 2 == 1 {
+                    d.push(0); // pad to an even length (15.5.2.2)
+                }
+            }
+            id::DEFAULT_DATA_SET => {
+                let slave_only = self.cfg.mode == PtpMode::Follower;
+                d.push(0x01 | if slave_only { 0x02 } else { 0 }); // TSC (two-step) | SO
+                d.push(0);
+                d.extend_from_slice(&1u16.to_be_bytes()); // numberPorts
+                d.push(self.cfg.priority1);
+                push_quality(&mut d, self.local_clock_quality());
+                d.push(self.cfg.priority2);
+                d.extend_from_slice(&self.port_identity.clock_identity.0);
+                d.push(self.cfg.domain);
+                d.push(0);
+            }
+            id::CURRENT_DATA_SET => {
+                let following = self.role == PtpRole::Follower;
+                let steps = parent_fm.map_or(0, |fm| fm.announce.steps_removed.saturating_add(1));
+                d.extend_from_slice(&steps.to_be_bytes());
+                d.extend_from_slice(&interval(if following { self.last_offset } else { 0 }));
+                d.extend_from_slice(&interval(if following {
+                    self.mean_path_delay.unwrap_or(0)
+                } else {
+                    0
+                }));
+            }
+            id::PARENT_DATA_SET => {
+                match parent_fm {
+                    Some(fm) => {
+                        push_pid(&mut d, fm.port_identity);
+                        d.extend_from_slice(&[0, 0, 0xFF, 0xFF, 0x7F, 0xFF, 0xFF, 0xFF]);
+                        d.push(fm.announce.gm_priority1);
+                        push_quality(&mut d, fm.announce.gm_clock_quality);
+                        d.push(fm.announce.gm_priority2);
+                        d.extend_from_slice(&fm.announce.gm_identity.0);
+                    }
+                    None => {
+                        push_pid(&mut d, self.port_identity);
+                        // parentStats false, observed variance 0xFFFF and
+                        // phase change rate 0x7FFFFFFF: not computed (8.2.3).
+                        d.extend_from_slice(&[0, 0, 0xFF, 0xFF, 0x7F, 0xFF, 0xFF, 0xFF]);
+                        d.push(self.cfg.priority1);
+                        push_quality(&mut d, self.local_clock_quality());
+                        d.push(self.cfg.priority2);
+                        d.extend_from_slice(&self.port_identity.clock_identity.0);
+                    }
+                }
+            }
+            id::TIME_PROPERTIES_DATA_SET => {
+                let tp = match (self.role, self.parent) {
+                    (PtpRole::Follower, Some(p)) => p.time,
+                    _ => self.time_properties(),
+                };
+                d.extend_from_slice(&tp.current_utc_offset.to_be_bytes());
+                d.push(tp.flags().0 as u8); // LI_61 LI_59 UTCV PTP TTRA FTRA
+                d.push(tp.time_source);
+            }
+            id::PORT_DATA_SET => {
+                push_pid(&mut d, self.port_identity);
+                d.push(self.port_state_enum());
+                d.push(match (self.role, self.master_log_min_dreq) {
+                    (PtpRole::Follower, Some(l)) => l,
+                    _ => self.cfg.log_min_delay_req_interval,
+                } as u8);
+                d.extend_from_slice(&[0; 8]); // peerMeanPathDelay (E2E port)
+                d.push(self.cfg.log_announce_interval as u8);
+                d.push(self.cfg.announce_receipt_timeout);
+                d.push(self.cfg.log_sync_interval as u8);
+                d.push(0x01); // delayMechanism E2E
+                d.push(0); // logMinPdelayReqInterval (unused with E2E)
+                d.push(0x02); // versionNumber 2
+            }
+            _ => return None,
+        }
+        Some(d)
+    }
+
     fn queue(&mut self, port: UdpPort, dest: Destination, msg: Message, want_tx_timestamp: bool) {
         self.outgoing.push_back(Outgoing {
             port,
@@ -826,13 +1422,26 @@ impl PtpPort {
         });
     }
 
-    fn handle_datagram(&mut self, bytes: &[u8], rx_host_ns: u64, src_ip: Option<Ipv4Addr>) {
+    fn handle_datagram(
+        &mut self,
+        bytes: &[u8],
+        rx_host_ns: u64,
+        src_ip: Option<Ipv4Addr>,
+        port: UdpPort,
+    ) {
         self.note_time(rx_host_ns);
         self.stats.rx_packets += 1;
         let msg = match Message::parse(bytes) {
             Ok(Some(m)) => m,
             Ok(None) => {
-                self.stats.rx_ignored += 1;
+                match ManagementMessage::parse(bytes) {
+                    Ok(Some(m)) => self.handle_management(&m, port),
+                    Ok(None) => self.stats.rx_ignored += 1,
+                    Err(e) => {
+                        log::debug!("ptp: dropping management message: {e}");
+                        self.stats.rx_errors += 1;
+                    }
+                }
                 return;
             }
             Err(e) => {
@@ -847,6 +1456,14 @@ impl PtpPort {
         }
         if msg.header.source_port_identity.clock_identity == self.port_identity.clock_identity {
             self.stats.rx_own += 1;
+            return;
+        }
+        // Hardening: 1588-2008 Annex D sends event messages to port 319 and
+        // general messages to port 320. One on the other port is not from a
+        // compliant sender (or is misrouted): an event message there has no
+        // meaningful receive timestamp.
+        if msg.message_type().is_event() != (port == UdpPort::Event) {
+            self.stats.rx_ignored += 1;
             return;
         }
         let h = msg.header;
@@ -880,15 +1497,31 @@ impl PtpPort {
     }
 
     fn handle_announce(&mut self, h: &Header, a: &Announce, src_ip: Option<Ipv4Addr>, rx: u64) {
-        // 1588 9.5.3: ignore Announces that would create loops.
+        // 1588-2008 9.3.2.5: an Announce with stepsRemoved 255 or more is
+        // not qualified. One naming our own clock as grandmaster has passed
+        // through a boundary clock that follows us: Figure 28 would make it
+        // lose to our own dataset anyway, so it is dropped here (same
+        // outcome, no table entry).
         if a.steps_removed >= 255 || a.gm_identity == self.port_identity.clock_identity {
             self.stats.rx_ignored += 1;
             return;
         }
-        self.foreign.record(h, a, src_ip, rx);
+        // 1588-2008 Table 20 and 17.4: an alternate master's Announce is not
+        // used by the BMCA of a port that does not run the alternate master
+        // option (EtherAudio never sets the flag itself).
+        if h.flags.contains(Flags::ALTERNATE_MASTER) {
+            self.stats.rx_ignored += 1;
+            return;
+        }
+        if self.foreign.record(h, a, src_ip, rx) != RecordOutcome::Recorded {
+            // Duplicate or older sequenceId: not a distinct Announce.
+            self.stats.rx_ignored += 1;
+            return;
+        }
         if let Some(p) = self.parent.as_mut() {
             if p.port_identity == h.source_port_identity {
                 p.gm_identity = a.gm_identity;
+                p.time = TimeProperties::from_announce(h, a);
                 if src_ip.is_some() {
                     p.src_ip = src_ip;
                 }
@@ -926,6 +1559,10 @@ impl PtpPort {
             }
             self.pending_sync = Some(ps);
         } else {
+            if h.correction == Correction::TOO_BIG {
+                self.stats.rx_ignored += 1;
+                return;
+            }
             let t1 = origin.to_ns() + h.correction.ns() as i128;
             self.process_sync_sample(t1, rx, h.log_message_interval);
         }
@@ -951,6 +1588,14 @@ impl PtpPort {
     }
 
     fn complete_two_step(&mut self, ps: PendingSync, fu: PendingFollowUp) {
+        // 1588-2008 13.3.2.7: a correctionField of 0x7FFF FFFF FFFF FFFF in
+        // the Sync or the Follow_Up means the correction is too big to
+        // represent: the sample is unusable (as a number it would be about
+        // 39 hours).
+        if ps.correction == Correction::TOO_BIG || fu.correction == Correction::TOO_BIG {
+            self.stats.rx_ignored += 1;
+            return;
+        }
         let corr = ps.correction.0 as i128 + fu.correction.0 as i128;
         let t1 = fu.precise.to_ns() + ((corr + (1 << 15)) >> 16);
         self.process_sync_sample(t1, ps.rx_host, ps.log_interval);
@@ -975,6 +1620,10 @@ impl PtpPort {
         let offset = t2 - t1 - self.mean_path_delay.unwrap_or(0) as i128;
         let offset = offset.clamp(i64::MIN as i128, i64::MAX as i128) as i64;
         self.last_offset = offset;
+        if offset.unsigned_abs() <= self.cfg.servo.step_threshold_ns.unsigned_abs() {
+            // Our clock already agrees with the master's time.
+            self.inherit_parent_time();
+        }
         self.stats.sync_samples += 1;
 
         if self.mean_path_delay.is_none()
@@ -1036,7 +1685,36 @@ impl PtpPort {
         self.last_sync_sample_host = Some(now);
         self.holdover = false;
         self.sync_lost = false;
-        self.maybe_send_delay_req(now);
+        if self.next_dreq.is_none() {
+            // 1588-2008 9.5.11.2: Delay_Reqs start after the first Sync.
+            // The first goes at a random moment within one sync interval
+            // (so followers that start together do not send together, and
+            // the path delay comes as fast as before); the intervals after
+            // it are drawn by `delay_req_timer`.
+            self.next_dreq = Some(now + self.rng.upto(self.sync_interval_ns));
+        }
+    }
+
+    /// The clock now carries the parent's time (stepped to it, or already
+    /// within the step threshold of it): from now on it is that master's
+    /// timescale, kept after the master is gone (SPEC 6, timescale after
+    /// following).
+    fn inherit_parent_time(&mut self) {
+        if let Some(p) = self.parent {
+            self.inherited_time = Some(TimeProperties {
+                // We cannot execute a leap second, so a leap is never
+                // passed on, and the time is no longer traceable once it
+                // has gone through our clock.
+                leap59: false,
+                leap61: false,
+                time_traceable: false,
+                frequency_traceable: false,
+                // Leading on it later, the source is our own oscillator
+                // continuing that time.
+                time_source: self.cfg.time_source,
+                ..p.time
+            });
+        }
     }
 
     fn step_clock(&mut self, now: u64, offset_ns: i64) {
@@ -1047,41 +1725,59 @@ impl PtpPort {
         );
         self.clock.step(now, -(offset_ns as i128));
         self.epoch = self.epoch.wrapping_add(1);
+        self.inherit_parent_time();
         self.stats.steps += 1;
         self.servo.unlock();
     }
 
-    fn delay_req_allowed(&self, now: u64) -> bool {
-        // At most MAX_DELAY_REQ_PER_S in any 1 s window.
-        if self.dreq_history_len == MAX_DELAY_REQ_PER_S {
-            let oldest = self.dreq_history[self.dreq_history_next];
-            if now.saturating_sub(oldest) < NS_PER_S as u64 {
-                return false;
-            }
-        }
-        // Honour a slower logMinDelayReqInterval from the master (10 %
-        // slack); until one is learned, at most one per second.
-        let min = match self.master_log_min_dreq {
-            Some(l) => log_interval_ns(l),
-            None => Some(INITIAL_DELAY_REQ_INTERVAL_NS),
-        };
-        if let Some(min) = min {
-            if min > NS_PER_S as u64 / MAX_DELAY_REQ_PER_S as u64 && self.dreq_history_len > 0 {
-                let last = self.dreq_history
-                    [(self.dreq_history_next + MAX_DELAY_REQ_PER_S - 1) % MAX_DELAY_REQ_PER_S];
-                if now.saturating_sub(last) < min / 10 * 9 {
-                    return false;
-                }
-            }
-        }
-        true
+    /// The logMinDelayReqInterval the next interval is drawn with: the
+    /// master's (from its Delay_Resp), 0 until one is known, and never
+    /// below [`MIN_LOG_DELAY_REQ_INTERVAL`] (the 8 per second cap).
+    fn dreq_log_interval(&self) -> i8 {
+        self.master_log_min_dreq
+            .unwrap_or(INITIAL_LOG_DELAY_REQ_INTERVAL)
+            .max(MIN_LOG_DELAY_REQ_INTERVAL)
     }
 
-    fn maybe_send_delay_req(&mut self, now: u64) {
-        let Some(sync) = self.last_sync else { return };
-        if !self.delay_req_allowed(now) {
-            return;
+    /// 1588-2008 9.5.11.2: the time to the next Delay_Req, uniform in
+    /// 0..=2^(L+1) s (mean 2^L s, so the mean is never below the master's
+    /// logMinDelayReqInterval, 7.7.2.4).
+    fn draw_dreq_interval(&mut self) -> u64 {
+        let l = self.dreq_log_interval();
+        let mean = log_interval_ns(l).unwrap_or(NS_PER_S as u64);
+        self.rng.upto(2 * mean)
+    }
+
+    /// When the burst bound allows the next Delay_Req: None now, else the
+    /// time the oldest of the last [`MAX_DELAY_REQ_BURST_PER_S`] is 1 s old.
+    fn dreq_burst_free_at(&self, now: u64) -> Option<u64> {
+        if self.dreq_history_len < MAX_DELAY_REQ_BURST_PER_S {
+            return None;
         }
+        let oldest = self.dreq_history[self.dreq_history_next];
+        let free = oldest.saturating_add(NS_PER_S as u64);
+        (now < free).then_some(free)
+    }
+
+    /// The Delay_Req timer fired: send one (paired with the latest Sync
+    /// sample) and draw the next interval. Not while the Syncs are missing
+    /// (holdover: the latest sample is too old to pair with).
+    fn delay_req_timer(&mut self, now: u64) {
+        let fresh = self.last_sync.is_some_and(|s| {
+            now.saturating_sub(s.h2) <= 2 * self.sync_interval_ns + self.sync_interval_ns / 2
+        });
+        if fresh {
+            if let Some(free) = self.dreq_burst_free_at(now) {
+                self.next_dreq = Some(free);
+                return;
+            }
+            self.send_delay_req(now);
+        }
+        self.next_dreq = Some(now + self.draw_dreq_interval());
+    }
+
+    fn send_delay_req(&mut self, now: u64) {
+        let Some(sync) = self.last_sync else { return };
         let seq = self.dreq_seq;
         self.dreq_seq = self.dreq_seq.wrapping_add(1);
         let h = Header::new(
@@ -1108,17 +1804,25 @@ impl PtpPort {
             seq,
             queued: now,
             sync,
+            ratio: self.master_ratio(),
             h3: None,
             t4: None,
+            tx_rejected: false,
         });
         self.dreq_table_next = (self.dreq_table_next + 1) % DREQ_TABLE_LEN;
         self.dreq_history[self.dreq_history_next] = now;
-        self.dreq_history_next = (self.dreq_history_next + 1) % MAX_DELAY_REQ_PER_S;
-        self.dreq_history_len = (self.dreq_history_len + 1).min(MAX_DELAY_REQ_PER_S);
+        self.dreq_history_next = (self.dreq_history_next + 1) % MAX_DELAY_REQ_BURST_PER_S;
+        self.dreq_history_len = (self.dreq_history_len + 1).min(MAX_DELAY_REQ_BURST_PER_S);
     }
 
     fn handle_delay_resp(&mut self, h: &Header, recv: PtpTime, requesting: PortIdentity) {
         if !self.is_from_parent(h) || requesting != self.port_identity {
+            self.stats.rx_ignored += 1;
+            return;
+        }
+        if h.correction == Correction::TOO_BIG {
+            // 1588-2008 13.3.2.7: t4 cannot be corrected; the request stays
+            // outstanding until it expires.
             self.stats.rx_ignored += 1;
             return;
         }
@@ -1133,9 +1837,20 @@ impl PtpPort {
             self.stats.unmatched_delay_resp += 1;
             return;
         }
-        p.t4 = Some(recv.to_ns() - h.correction.ns() as i128);
+        if p.tx_rejected {
+            // Matched, but our send time is unknown: no sample.
+            self.dreq_table[i] = None;
+        } else {
+            p.t4 = Some(recv.to_ns() - h.correction.ns() as i128);
+        }
         if log_interval_ns(h.log_message_interval).is_some() {
+            let before = self.dreq_log_interval();
             self.master_log_min_dreq = Some(h.log_message_interval);
+            if self.dreq_log_interval() != before {
+                // A new interval: draw the next request from it now rather
+                // than wait out a draw from the old one (up to 2 s).
+                self.next_dreq = Some(self.now + self.draw_dreq_interval());
+            }
         }
         self.try_complete_delay(i);
     }
@@ -1150,16 +1865,20 @@ impl PtpPort {
     }
 
     /// meanPathDelay = ((t4 − t1) − (t3 − t2)) / 2, with the local interval
-    /// t3 − t2 taken from host timestamps scaled by the current rate. This is
+    /// t3 − t2 taken from host timestamps scaled by the master's rate
+    /// ([`PtpPort::master_ratio`], read when the request was sent). This is
     /// independent of the clock's phase, so steps or slews between the Sync
-    /// and the Delay_Req do not corrupt the measurement.
+    /// and the Delay_Req do not corrupt the measurement, and of the servo's
+    /// phase correction, which would otherwise add (servo rate − master
+    /// rate) × (h3 − h2) / 2 to every sample now that a request can follow
+    /// its Sync by up to 2.5 sync intervals.
     fn try_complete_delay(&mut self, i: usize) {
         let Some(p) = self.dreq_table[i] else { return };
         let (Some(h3), Some(t4)) = (p.h3, p.t4) else {
             return;
         };
         self.dreq_table[i] = None;
-        let local = (h3 as i128 - p.sync.h2 as i128) as f64 * self.clock.ratio;
+        let local = (h3 as i128 - p.sync.h2 as i128) as f64 * p.ratio;
         let delay = ((t4 - p.sync.t1) as f64 - local) / 2.0;
         // Also rejects NaN.
         if delay.is_nan() || delay.abs() >= MAX_PLAUSIBLE_DELAY_NS {
@@ -1223,18 +1942,20 @@ impl PtpPort {
             seq,
             self.cfg.log_announce_interval,
         );
-        h.flags = Flags::default()
-            .with(Flags::CURRENT_UTC_OFFSET_VALID)
-            .with(Flags::PTP_TIMESCALE);
+        // 1588-2008 8.2.4 and 9.4: claim the PTP timescale and a valid UTC
+        // offset only for time that is TAI (our CLOCK_REALTIME free-run, or
+        // a master that announced them).
+        let tp = self.time_properties();
+        h.flags = tp.flags();
         let a = Announce {
             origin_timestamp: PtpTime::from_ns_saturating(self.clock.ptp_at(now)),
-            current_utc_offset: self.cfg.current_utc_offset,
+            current_utc_offset: tp.current_utc_offset,
             gm_priority1: self.cfg.priority1,
-            gm_clock_quality: self.cfg.clock_quality,
+            gm_clock_quality: self.local_clock_quality(),
             gm_priority2: self.cfg.priority2,
             gm_identity: self.port_identity.clock_identity,
             steps_removed: 0,
-            time_source: self.cfg.time_source,
+            time_source: tp.time_source,
         };
         self.queue(
             UdpPort::General,
@@ -1327,11 +2048,12 @@ impl PtpPort {
                 fm.dataset(me),
                 fm.announce.gm_identity,
                 fm.src_ip,
+                TimeProperties::from_announce(&fm.header, &fm.announce),
             )
         });
         let listen_done = now.saturating_sub(self.listening_since) >= self.listen_period();
         match best {
-            Some((id, ds, gm, ip))
+            Some((id, ds, gm, ip, time))
                 if self.cfg.mode == PtpMode::Follower || compare_datasets(&ds, &d0).a_wins() =>
             {
                 if self.role != PtpRole::Follower
@@ -1342,6 +2064,7 @@ impl PtpPort {
                             port_identity: id,
                             gm_identity: gm,
                             src_ip: ip,
+                            time,
                         },
                         now,
                     );
@@ -1383,6 +2106,7 @@ impl PtpPort {
         self.sync_lost = false;
         self.dreq_table = [None; DREQ_TABLE_LEN];
         self.master_log_min_dreq = None;
+        self.next_dreq = None;
     }
 
     fn enter_listening(&mut self, now: u64) {
@@ -1963,5 +2687,1355 @@ mod tests {
         fit.add(t1, h);
         assert_eq!(fit.ratio(), None);
         assert_eq!(fit.n, 1.0);
+    }
+
+    // ------------------------------------------------- golden wire vectors
+
+    /// EUI-64 of MAC 00:1D:C1:12:34:56 (the leader in the vectors below).
+    const LEADER_ID: [u8; 8] = [0x00, 0x1D, 0xC1, 0xFF, 0xFE, 0x12, 0x34, 0x56];
+    /// EUI-64 of MAC 00:1D:C1:AB:CD:EF (a follower).
+    const FOLLOWER_ID: [u8; 8] = [0x00, 0x1D, 0xC1, 0xFF, 0xFE, 0xAB, 0xCD, 0xEF];
+    /// Host time the vectors are generated at, and the PTP time it maps to:
+    /// 1_700_000_037 s = 0x6553_F125 (CLOCK_REALTIME 1_700_000_000 s + 37 s).
+    const T0: u64 = 10 * S;
+    const PTP_S: i64 = 1_700_000_000;
+
+    /// A leader port whose clock reads exactly PTP_S + 37 s at host T0.
+    fn golden_leader(cfg: impl FnOnce(&mut PtpConfig)) -> PtpPort {
+        let mut c = PtpConfig::new(ClockIdentity(LEADER_ID), PTP_S * S as i64 - T0 as i64);
+        c.mode = PtpMode::Leader;
+        cfg(&mut c);
+        PtpPort::new(c, T0)
+    }
+
+    /// Announce per 1588-2008 Table 18 (header) and Table 25 (body), as an
+    /// EtherAudio leader sends it from its free-run clock.
+    #[rustfmt::skip]
+    fn golden_announce(log_announce_interval: u8) -> [u8; 64] {
+        [
+            0x0B,                   // transportSpecific 0 | messageType 0xB Announce
+            0x02,                   // minorVersionPTP 0 | versionPTP 2
+            0x00, 0x40,             // messageLength 64
+            0x00,                   // domainNumber 0
+            0x00,                   // reserved (minorSdoId)
+            0x00, 0x0C,             // flagField: currentUtcOffsetValid | ptpTimescale
+            0, 0, 0, 0, 0, 0, 0, 0, // correctionField 0
+            0, 0, 0, 0,             // reserved
+            0x00, 0x1D, 0xC1, 0xFF, 0xFE, 0x12, 0x34, 0x56, // sourcePortIdentity.clockIdentity
+            0x00, 0x01,             // sourcePortIdentity.portNumber 1
+            0x00, 0x00,             // sequenceId 0
+            0x05,                   // controlField 5 (all others)
+            log_announce_interval,  // logMessageInterval
+            0x00, 0x00, 0x65, 0x53, 0xF1, 0x25, // originTimestamp.seconds 1_700_000_037
+            0x00, 0x00, 0x00, 0x00, // originTimestamp.nanoseconds 0
+            0x00, 0x25,             // currentUtcOffset 37
+            0x00,                   // reserved
+            0xFA,                   // grandmasterPriority1 250
+            0xF8,                   // grandmasterClockQuality.clockClass 248
+            0xFE,                   // clockAccuracy 0xFE (unknown)
+            0xFF, 0xFF,             // offsetScaledLogVariance 0xFFFF
+            0xFA,                   // grandmasterPriority2 250
+            0x00, 0x1D, 0xC1, 0xFF, 0xFE, 0x12, 0x34, 0x56, // grandmasterIdentity
+            0x00, 0x00,             // stepsRemoved 0
+            0xA0,                   // timeSource INTERNAL_OSCILLATOR
+        ]
+    }
+
+    /// Two-step Sync (Table 26): origin timestamp is the estimate at queue time.
+    #[rustfmt::skip]
+    const GOLDEN_SYNC: [u8; 44] = [
+        0x00,                   // messageType 0 Sync
+        0x02,                   // versionPTP 2
+        0x00, 0x2C,             // messageLength 44
+        0x00, 0x00,             // domain 0, reserved
+        0x02, 0x00,             // flagField: twoStepFlag
+        0, 0, 0, 0, 0, 0, 0, 0, // correctionField 0
+        0, 0, 0, 0,             // reserved
+        0x00, 0x1D, 0xC1, 0xFF, 0xFE, 0x12, 0x34, 0x56, 0x00, 0x01, // sourcePortIdentity
+        0x00, 0x00,             // sequenceId 0
+        0x00,                   // controlField 0 Sync
+        0xFD,                   // logMessageInterval -3 (logSyncInterval)
+        0x00, 0x00, 0x65, 0x53, 0xF1, 0x25, // originTimestamp.seconds
+        0x00, 0x00, 0x00, 0x00, // originTimestamp.nanoseconds
+    ];
+
+    /// Follow_Up (Table 27) for the Sync above, sent 20 us after T0.
+    #[rustfmt::skip]
+    const GOLDEN_FOLLOW_UP: [u8; 44] = [
+        0x08,                   // messageType 8 Follow_Up
+        0x02,
+        0x00, 0x2C,             // messageLength 44
+        0x00, 0x00,
+        0x00, 0x00,             // flagField 0
+        0, 0, 0, 0, 0, 0, 0, 0, // correctionField 0
+        0, 0, 0, 0,
+        0x00, 0x1D, 0xC1, 0xFF, 0xFE, 0x12, 0x34, 0x56, 0x00, 0x01,
+        0x00, 0x00,             // sequenceId: the Sync's
+        0x02,                   // controlField 2 Follow_Up
+        0xFD,                   // logMessageInterval -3
+        0x00, 0x00, 0x65, 0x53, 0xF1, 0x25, // preciseOriginTimestamp.seconds
+        0x00, 0x00, 0x4E, 0x20, // preciseOriginTimestamp.nanoseconds 20_000
+    ];
+
+    /// Delay_Resp (Table 30) to a Delay_Req (sequenceId 0x1234, correction
+    /// 1.5 ns) received 1 s after T0.
+    #[rustfmt::skip]
+    fn golden_delay_resp(log_min_delay_req_interval: u8) -> [u8; 54] {
+        [
+            0x09,                   // messageType 9 Delay_Resp
+            0x02,
+            0x00, 0x36,             // messageLength 54
+            0x00, 0x00,
+            0x00, 0x00,             // flagField 0
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x80, 0x00, // correctionField copied from the Delay_Req
+            0, 0, 0, 0,
+            0x00, 0x1D, 0xC1, 0xFF, 0xFE, 0x12, 0x34, 0x56, 0x00, 0x01,
+            0x12, 0x34,             // sequenceId copied from the Delay_Req
+            0x03,                   // controlField 3 Delay_Resp
+            log_min_delay_req_interval, // logMessageInterval = logMinDelayReqInterval
+            0x00, 0x00, 0x65, 0x53, 0xF1, 0x26, // receiveTimestamp.seconds 1_700_000_038
+            0x00, 0x00, 0x00, 0x00, // receiveTimestamp.nanoseconds
+            0x00, 0x1D, 0xC1, 0xFF, 0xFE, 0xAB, 0xCD, 0xEF, 0x00, 0x01, // requestingPortIdentity
+        ]
+    }
+
+    /// Delay_Req (Table 26) from an EtherAudio follower whose first Sync
+    /// sample came at T0. It goes at a random moment within the first sync
+    /// interval (9.5.11.2), so the originTimestamp nanoseconds (0 here) are
+    /// patched with the send time by [`delay_req_bytes_at`].
+    #[rustfmt::skip]
+    const GOLDEN_DELAY_REQ: [u8; 44] = [
+        0x01,                   // messageType 1 Delay_Req
+        0x02,
+        0x00, 0x2C,             // messageLength 44
+        0x00, 0x00,
+        0x00, 0x00,             // flagField 0
+        0, 0, 0, 0, 0, 0, 0, 0, // correctionField 0
+        0, 0, 0, 0,
+        0x00, 0x1D, 0xC1, 0xFF, 0xFE, 0xAB, 0xCD, 0xEF, 0x00, 0x01,
+        0x00, 0x00,             // sequenceId 0
+        0x01,                   // controlField 1 Delay_Req
+        0x7F,                   // logMessageInterval 0x7F (Table 24)
+        0x00, 0x00, 0x65, 0x53, 0xF1, 0x25, // originTimestamp.seconds
+        0x00, 0x00, 0x00, 0x00, // originTimestamp.nanoseconds
+    ];
+
+    /// The bytes the leader sends for: Announce, Sync, Follow_Up and a
+    /// Delay_Resp.
+    fn leader_wire(p: &mut PtpPort) -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>) {
+        p.on_tick(T0);
+        let out = drain(p);
+        assert_eq!(out.len(), 2);
+        assert_eq!(
+            (out[0].msg_type, out[0].port),
+            (MessageType::Announce, UdpPort::General)
+        );
+        assert_eq!(
+            (out[1].msg_type, out[1].port),
+            (MessageType::Sync, UdpPort::Event)
+        );
+        p.on_tx_timestamp(out[1].seq_id, MessageType::Sync, T0 + 20_000);
+        let fu = drain(p);
+        assert_eq!(fu.len(), 1);
+        assert_eq!(fu[0].port, UdpPort::General);
+        let mut h = Header::new(
+            MessageType::DelayReq,
+            0,
+            PortIdentity::new(ClockIdentity(FOLLOWER_ID), 1),
+            0x1234,
+            LOG_INTERVAL_UNSPECIFIED,
+        );
+        h.correction = Correction(0x1_8000);
+        let req = Message {
+            header: h,
+            body: Body::DelayReq {
+                origin_timestamp: PtpTime::ZERO,
+            },
+        };
+        p.on_event_message(&req.to_vec(), T0 + S);
+        let resp = drain(p);
+        assert_eq!(resp.len(), 1);
+        assert_eq!(resp[0].port, UdpPort::General);
+        (
+            out[0].bytes.clone(),
+            out[1].bytes.clone(),
+            fu[0].bytes.clone(),
+            resp[0].bytes.clone(),
+        )
+    }
+
+    /// Every golden vector parses back to the same bytes, with versionPTP 2.0
+    /// and the controlField of its type.
+    fn assert_parses_back(bytes: &[u8], ty: MessageType) {
+        let m = Message::parse(bytes).unwrap().unwrap();
+        assert_eq!(m.message_type(), ty);
+        assert_eq!(m.header.minor_version, 0);
+        assert_eq!(m.header.control, ty.control_field());
+        assert_eq!(m.header.message_length as usize, bytes.len());
+        assert_eq!(m.to_vec(), bytes, "{ty:?} re-serializes byte for byte");
+    }
+
+    /// Step 1 of the 1588 audit: what EtherAudio sends, byte for byte, with
+    /// its own defaults (logAnnounceInterval 0, logMinDelayReqInterval -3).
+    #[test]
+    fn golden_vectors_etheraudio_defaults() {
+        let mut p = golden_leader(|_| {});
+        let (ann, sync, fu, resp) = leader_wire(&mut p);
+        assert_eq!(ann, golden_announce(0x00));
+        assert_eq!(sync, GOLDEN_SYNC);
+        assert_eq!(fu, GOLDEN_FOLLOW_UP);
+        assert_eq!(resp, golden_delay_resp(0xFD));
+        assert_parses_back(&golden_announce(0x00), MessageType::Announce);
+        assert_parses_back(&GOLDEN_SYNC, MessageType::Sync);
+        assert_parses_back(&GOLDEN_FOLLOW_UP, MessageType::FollowUp);
+        assert_parses_back(&golden_delay_resp(0xFD), MessageType::DelayResp);
+        let m = Message::parse(&ann).unwrap().unwrap();
+        assert_eq!(m.header.log_message_interval, 0);
+        let m = Message::parse(&resp).unwrap().unwrap();
+        assert_eq!(m.header.log_message_interval, -3);
+    }
+
+    /// The same messages with the AES67-2018 Annex A defaults selected:
+    /// logAnnounceInterval 1 and logMinDelayReqInterval 0.
+    #[test]
+    fn golden_vectors_aes67_defaults() {
+        let mut p = golden_leader(|c| *c = c.clone().with_aes67_defaults());
+        let (ann, sync, fu, resp) = leader_wire(&mut p);
+        assert_eq!(ann, golden_announce(0x01));
+        assert_eq!(sync, GOLDEN_SYNC);
+        assert_eq!(fu, GOLDEN_FOLLOW_UP);
+        assert_eq!(resp, golden_delay_resp(0x00));
+        assert_parses_back(&golden_announce(0x01), MessageType::Announce);
+        assert_parses_back(&golden_delay_resp(0x00), MessageType::DelayResp);
+        // And the cadence: one Announce per 2 s.
+        let mut anns = 0;
+        for k in 1..=4000u64 {
+            p.on_tick(T0 + k * MS);
+            anns += drain(&mut p)
+                .iter()
+                .filter(|o| o.msg_type == MessageType::Announce)
+                .count();
+        }
+        assert_eq!(anns, 2);
+    }
+
+    /// [`GOLDEN_DELAY_REQ`] sent `after_t0` ns after T0 (under 1 s).
+    fn delay_req_bytes_at(after_t0: u64) -> [u8; 44] {
+        let mut b = GOLDEN_DELAY_REQ;
+        b[40..44].copy_from_slice(&(after_t0 as u32).to_be_bytes());
+        b
+    }
+
+    /// Ticks a follower that just took its first Sync sample at T0 until its
+    /// first Delay_Req goes out; returns it and the host time it was sent.
+    fn first_delay_req(p: &mut PtpPort) -> (Outgoing, u64) {
+        assert!(drain(p).is_empty(), "no Delay_Req together with the Sync");
+        let at = p.next_deadline();
+        assert!(
+            (T0..=T0 + 125 * MS).contains(&at),
+            "first Delay_Req due at {at}"
+        );
+        p.on_tick(at);
+        let out = drain(p);
+        assert_eq!(out.len(), 1);
+        (out.into_iter().next().unwrap(), at)
+    }
+
+    /// The follower's Delay_Req, byte for byte.
+    #[test]
+    fn golden_vector_delay_req() {
+        let mut p = crafted_follower(|_| {});
+        let origin = p.clock.ptp_at(T0);
+        assert_eq!(origin, (PTP_S as i128 + 37) * S as i128);
+        p.on_event_message(&crafted_sync(1, origin, Correction::ZERO), T0);
+        let (out, at) = first_delay_req(&mut p);
+        assert_eq!(out.port, UdpPort::Event);
+        assert_eq!(out.msg_type, MessageType::DelayReq);
+        assert!(out.want_tx_timestamp);
+        assert_eq!(out.bytes, delay_req_bytes_at(at - T0));
+        assert_parses_back(&GOLDEN_DELAY_REQ, MessageType::DelayReq);
+        assert_parses_back(&delay_req_bytes_at(at - T0), MessageType::DelayReq);
+    }
+
+    // ------------------------------------------- receive rules (audit F2-F5)
+
+    fn gm_pid() -> PortIdentity {
+        PortIdentity::new(ClockIdentity(LEADER_ID), 1)
+    }
+
+    fn crafted_announce_with(seq: u16, f: impl FnOnce(&mut Header, &mut Announce)) -> Vec<u8> {
+        let mut h = Header::new(MessageType::Announce, 0, gm_pid(), seq, 0);
+        h.flags = Flags(Flags::CURRENT_UTC_OFFSET_VALID | Flags::PTP_TIMESCALE);
+        let mut a = Announce {
+            origin_timestamp: PtpTime::ZERO,
+            current_utc_offset: 37,
+            gm_priority1: 128,
+            gm_clock_quality: ClockQuality {
+                clock_class: 6,
+                clock_accuracy: 0x21,
+                offset_scaled_log_variance: 0x4E5D,
+            },
+            gm_priority2: 128,
+            gm_identity: ClockIdentity(LEADER_ID),
+            steps_removed: 0,
+            time_source: 0x20,
+        };
+        f(&mut h, &mut a);
+        Message {
+            header: h,
+            body: Body::Announce(a),
+        }
+        .to_vec()
+    }
+
+    fn crafted_announce(seq: u16) -> Vec<u8> {
+        crafted_announce_with(seq, |_, _| {})
+    }
+
+    /// One-step Sync from the crafted grandmaster.
+    fn crafted_sync(seq: u16, origin_ns: i128, correction: Correction) -> Vec<u8> {
+        let mut h = Header::new(MessageType::Sync, 0, gm_pid(), seq, -3);
+        h.correction = correction;
+        Message {
+            header: h,
+            body: Body::Sync {
+                origin_timestamp: PtpTime::from_ns_saturating(origin_ns),
+            },
+        }
+        .to_vec()
+    }
+
+    /// An auto-mode port (identity FOLLOWER_ID, clock = PTP_S + 37 s at T0)
+    /// following the crafted grandmaster after two Announces before T0.
+    fn crafted_follower(cfg: impl FnOnce(&mut PtpConfig)) -> PtpPort {
+        let mut c = PtpConfig::new(ClockIdentity(FOLLOWER_ID), PTP_S * S as i64 - T0 as i64);
+        cfg(&mut c);
+        let mut p = PtpPort::new(c, 0);
+        let ip = Ipv4Addr::new(10, 0, 0, 9);
+        p.on_general_message(&crafted_announce(1), T0 - 2 * S, ip);
+        p.on_general_message(&crafted_announce(2), T0 - S, ip);
+        assert_eq!(p.role(), PtpRole::Follower);
+        assert_eq!(p.gm_identity(), ClockIdentity(LEADER_ID));
+        p
+    }
+
+    /// F3: a correctionField of 0x7FFF_FFFF_FFFF_FFFF (1588-2008 13.3.2.7,
+    /// "too big") in a one-step Sync, a two-step Sync, a Follow_Up or a
+    /// Delay_Resp is ignored: no sample, no rate fit, no path delay, and a
+    /// run of them never steps the clock.
+    #[test]
+    fn too_big_correction_is_ignored_and_never_steps() {
+        let mut p = crafted_follower(|_| {});
+        let t = |p: &PtpPort, h: u64| p.clock.ptp_at(h);
+        // A normal sample first (and its Delay_Req).
+        p.on_event_message(&crafted_sync(1, t(&p, T0), Correction::ZERO), T0);
+        let (dreq, sent) = first_delay_req(&mut p);
+        let dreq = [dreq];
+        p.on_tx_timestamp(dreq[0].seq_id, MessageType::DelayReq, sent + 10_000);
+        let base = p.stats();
+        let fit_n = p.rate_fit.n;
+        let offset = p.last_offset;
+        // Five one-step Syncs in a row with "too big": as a number each would
+        // be an offset of about 39 hours, three of which used to step.
+        for k in 0..5u64 {
+            let h = T0 + (k + 1) * 125 * MS;
+            p.on_event_message(
+                &crafted_sync(2 + k as u16, t(&p, h), Correction::TOO_BIG),
+                h,
+            );
+        }
+        // Two-step: "too big" in the Sync, then in the Follow_Up.
+        for (seq, sync_c, fu_c) in [
+            (10u16, Correction::TOO_BIG, Correction::ZERO),
+            (11, Correction::ZERO, Correction::TOO_BIG),
+        ] {
+            let h = T0 + seq as u64 * 125 * MS;
+            let mut sh = Header::new(MessageType::Sync, 0, gm_pid(), seq, -3);
+            sh.flags = Flags::default().with(Flags::TWO_STEP);
+            sh.correction = sync_c;
+            let sync = Message {
+                header: sh,
+                body: Body::Sync {
+                    origin_timestamp: PtpTime::ZERO,
+                },
+            };
+            let mut fh = Header::new(MessageType::FollowUp, 0, gm_pid(), seq, -3);
+            fh.correction = fu_c;
+            let fu = Message {
+                header: fh,
+                body: Body::FollowUp {
+                    precise_origin_timestamp: PtpTime::from_ns_saturating(t(&p, h)),
+                },
+            };
+            p.on_event_message(&sync.to_vec(), h);
+            p.on_general_message(&fu.to_vec(), h, Ipv4Addr::new(10, 0, 0, 9));
+        }
+        // Delay_Resp with "too big" for the outstanding Delay_Req.
+        let mut rh = Header::new(MessageType::DelayResp, 0, gm_pid(), dreq[0].seq_id, -3);
+        rh.correction = Correction::TOO_BIG;
+        let t4 = PtpTime::from_ns_saturating(t(&p, sent + 20_000));
+        let resp = |rh: Header| {
+            Message {
+                header: rh,
+                body: Body::DelayResp {
+                    receive_timestamp: t4,
+                    requesting_port_identity: PortIdentity::new(ClockIdentity(FOLLOWER_ID), 1),
+                },
+            }
+            .to_vec()
+        };
+        let bad = resp(rh);
+        p.on_general_message(&bad, T0 + 2 * S, Ipv4Addr::new(10, 0, 0, 9));
+        let st = p.stats();
+        assert_eq!(st.rx_ignored, base.rx_ignored + 5 + 2 + 1);
+        assert_eq!(st.sync_samples, base.sync_samples);
+        assert_eq!(st.steps, 0);
+        assert_eq!(p.epoch(), 0);
+        assert_eq!(p.rate_fit.n, fit_n);
+        assert_eq!(p.last_offset, offset);
+        assert_eq!(p.mean_path_delay, None);
+        assert_eq!(st.delay_samples, 0);
+        assert_eq!(st.unmatched_delay_resp, 0);
+        // The request is still outstanding: a usable reply completes it.
+        rh.correction = Correction::ZERO;
+        let good = resp(rh);
+        p.on_general_message(&good, T0 + 2 * S, Ipv4Addr::new(10, 0, 0, 9));
+        assert_eq!(p.stats().delay_samples, 1);
+        assert!(p.mean_path_delay.is_some());
+    }
+
+    /// F4 at port level: Announces repeating one sequenceId never qualify
+    /// a master; they count as ignored.
+    #[test]
+    fn duplicate_announces_do_not_qualify() {
+        let mut p = PtpPort::new(PtpConfig::new(cid(1), 0), 0);
+        for k in 0..6u64 {
+            p.on_general_message(
+                &crafted_announce(7),
+                k * 100 * MS,
+                Ipv4Addr::new(10, 0, 0, 9),
+            );
+        }
+        assert_eq!(p.role(), PtpRole::Listening);
+        assert_eq!(p.stats().rx_ignored, 5);
+        assert!(p.foreign.best(600 * MS, p.port_identity()).is_none());
+        // An older one does not overwrite the stored dataset.
+        p.on_general_message(&crafted_announce(8), 700 * MS, Ipv4Addr::new(10, 0, 0, 9));
+        assert_eq!(p.role(), PtpRole::Follower);
+        let old = crafted_announce_with(6, |_, a| a.gm_priority1 = 1);
+        p.on_general_message(&old, 800 * MS, Ipv4Addr::new(10, 0, 0, 9));
+        assert_eq!(p.foreign_masters()[0].announce.gm_priority1, 128);
+        assert_eq!(p.stats().rx_ignored, 6);
+    }
+
+    /// F5: an Announce with alternateMasterFlag is ignored and its sender
+    /// never becomes parent.
+    #[test]
+    fn alternate_master_announces_are_ignored() {
+        let mut p = PtpPort::new(PtpConfig::new(cid(1), 0), 0);
+        for seq in 1..=5u16 {
+            let b =
+                crafted_announce_with(seq, |h, _| h.flags = h.flags.with(Flags::ALTERNATE_MASTER));
+            p.on_general_message(&b, seq as u64 * S, Ipv4Addr::new(10, 0, 0, 9));
+        }
+        assert_eq!(p.role(), PtpRole::Listening);
+        assert!(p.foreign_masters().is_empty());
+        assert_eq!(p.stats().rx_ignored, 5);
+        assert_eq!(p.stats().rx_announce, 5);
+    }
+
+    /// Hardening: an event message on the general port, or a general
+    /// message on the event port, is ignored (1588-2008 Annex D ports).
+    #[test]
+    fn messages_on_the_wrong_port_are_ignored() {
+        let mut p = crafted_follower(|_| {});
+        let st = p.stats();
+        let origin = p.clock.ptp_at(T0);
+        // Sync on the general port.
+        p.on_general_message(
+            &crafted_sync(1, origin, Correction::ZERO),
+            T0,
+            Ipv4Addr::LOCALHOST,
+        );
+        assert_eq!(p.stats().sync_samples, st.sync_samples);
+        assert!(drain(&mut p).is_empty(), "no Delay_Req without a sample");
+        // Announce on the event port: not recorded.
+        p.on_event_message(&crafted_announce(3), T0);
+        assert_eq!(p.foreign_masters()[0].last_sequence_id, 2);
+        assert_eq!(p.stats().rx_ignored, st.rx_ignored + 2);
+        // A leader does not answer a Delay_Req that came in on port 320.
+        let mut l = golden_leader(|_| {});
+        drain(&mut l);
+        let req = Message {
+            header: Header::new(
+                MessageType::DelayReq,
+                0,
+                gm_pid(),
+                1,
+                LOG_INTERVAL_UNSPECIFIED,
+            ),
+            body: Body::DelayReq {
+                origin_timestamp: PtpTime::ZERO,
+            },
+        };
+        l.on_general_message(&req.to_vec(), T0, Ipv4Addr::LOCALHOST);
+        assert!(drain(&mut l).is_empty());
+        // The right ports still work.
+        p.on_event_message(&crafted_sync(1, origin, Correction::ZERO), T0);
+        assert_eq!(p.stats().sync_samples, st.sync_samples + 1);
+    }
+
+    /// minorVersionPTP 1 and 2 are accepted at port level; PTPv1 is not.
+    #[test]
+    fn minor_versions_accepted_ptpv1_rejected() {
+        let mut p = PtpPort::new(PtpConfig::new(cid(1), 0), 0);
+        let ip = Ipv4Addr::new(10, 0, 0, 9);
+        let mut a1 = crafted_announce(1);
+        a1[1] = 0x12; // 2.1 (1588-2019)
+        let mut a2 = crafted_announce(2);
+        a2[1] = 0x22; // 2.2
+        p.on_general_message(&a1, S, ip);
+        p.on_general_message(&a2, 2 * S, ip);
+        assert_eq!(p.role(), PtpRole::Follower);
+        let mut v1 = crafted_announce(3);
+        v1[1] = 0x01;
+        p.on_general_message(&v1, 3 * S, ip);
+        assert_eq!(p.stats().rx_errors, 1);
+        assert_eq!(p.foreign_masters()[0].last_sequence_id, 2);
+    }
+
+    /// F2: free-running from CLOCK_REALTIME the leader claims the PTP
+    /// timescale with a valid UTC offset of 37 s; after following a master
+    /// on an ARB timescale it announces that master's time properties, not
+    /// TAI, and never "traceable".
+    #[test]
+    fn timescale_follows_where_the_time_came_from() {
+        let free = golden_leader(|_| {});
+        let tp = free.time_properties();
+        assert!(tp.ptp_timescale && tp.current_utc_offset_valid);
+        assert_eq!(tp.current_utc_offset, 37);
+        assert_eq!(tp.flags(), Flags(0x000C));
+
+        for (flags, offset, want_flags) in [
+            // ARB timescale, no UTC offset.
+            (0u16, 0i16, 0x0000u16),
+            // PTP timescale and traceable (a GPS grandmaster): the
+            // timescale and the offset carry over, traceability does not,
+            // and neither does a pending leap second.
+            (
+                Flags::PTP_TIMESCALE
+                    | Flags::CURRENT_UTC_OFFSET_VALID
+                    | Flags::TIME_TRACEABLE
+                    | Flags::FREQUENCY_TRACEABLE
+                    | Flags::LEAP61,
+                37,
+                0x000C,
+            ),
+        ] {
+            let mut c = PtpConfig::new(cid(1), PTP_S * S as i64);
+            c.mode = PtpMode::Auto;
+            let mut p = PtpPort::new(c, 0);
+            let ip = Ipv4Addr::new(10, 0, 0, 9);
+            let ann = |seq| {
+                crafted_announce_with(seq, |h, a| {
+                    h.flags = Flags(flags);
+                    a.current_utc_offset = offset;
+                    a.time_source = 0x90;
+                })
+            };
+            p.on_general_message(&ann(1), 0, ip);
+            p.on_general_message(&ann(2), S, ip);
+            assert_eq!(p.role(), PtpRole::Follower);
+            // Before a Sync the clock is still the free-run one.
+            assert!(p.time_properties().ptp_timescale);
+            // The master's (ARB) time is 1000 s: far from our TAI.
+            let arb = 1_000 * S as i128;
+            for k in 0..4u64 {
+                let h = S + k * 125 * MS;
+                p.on_event_message(
+                    &crafted_sync(k as u16, arb + (k * 125 * MS) as i128, Correction::ZERO),
+                    h,
+                );
+                if k < 2 {
+                    // Not yet on the master's time (a step needs 3 samples).
+                    assert_eq!(p.time_properties().flags(), Flags(0x000C));
+                }
+            }
+            assert_eq!(p.stats().steps, 1, "stepped to the master's time");
+            // The master goes away: announce timeout, listen, lead.
+            let mut t = S;
+            let mut announce = None;
+            while t < 20 * S && announce.is_none() {
+                t += 10 * MS;
+                p.on_tick(t);
+                announce = drain(&mut p)
+                    .into_iter()
+                    .find(|o| o.msg_type == MessageType::Announce);
+            }
+            assert_eq!(p.role(), PtpRole::Leader);
+            let m = Message::parse(&announce.unwrap().bytes).unwrap().unwrap();
+            assert_eq!(
+                m.header.flags,
+                Flags(want_flags),
+                "master flags {flags:#06x}"
+            );
+            let Body::Announce(a) = m.body else { panic!() };
+            assert_eq!(a.current_utc_offset, offset);
+            assert_eq!(a.time_source, 0xA0, "our own oscillator continues the time");
+            // The time continued from the master's, without a step back to TAI.
+            let now_ptp = p.clock.ptp_at(t);
+            assert!(
+                (now_ptp - (arb + (t - S) as i128)).abs() < 10 * MS as i128,
+                "time continues the master's: {now_ptp}"
+            );
+            assert_eq!(p.stats().steps, 1);
+        }
+    }
+
+    /// Step 8: profile values are range-checked; EtherAudio's defaults and
+    /// the AES67 defaults both pass.
+    #[test]
+    fn profile_ranges() {
+        let c = PtpConfig::new(cid(1), 0);
+        assert_eq!(
+            (
+                c.log_announce_interval,
+                c.log_min_delay_req_interval,
+                c.announce_receipt_timeout
+            ),
+            (0, -3, 3)
+        );
+        assert_eq!(c.check(), Ok(()));
+        let a = c.clone().with_aes67_defaults();
+        assert_eq!(
+            (
+                a.log_announce_interval,
+                a.log_min_delay_req_interval,
+                a.announce_receipt_timeout
+            ),
+            (1, 0, 3)
+        );
+        assert_eq!(a.check(), Ok(()));
+        assert_eq!(log_min_delay_req_interval_range(-3), -3..=2);
+        assert_eq!(log_min_delay_req_interval_range(0), 0..=5);
+        let bad = |f: &dyn Fn(&mut PtpConfig)| {
+            let mut c = PtpConfig::new(cid(1), 0);
+            f(&mut c);
+            c.check()
+        };
+        assert!(bad(&|c| c.log_announce_interval = -1).is_err());
+        assert!(bad(&|c| c.log_announce_interval = 4).is_ok());
+        assert!(bad(&|c| c.log_announce_interval = 5).is_err());
+        assert!(bad(&|c| c.log_min_delay_req_interval = -4).is_err());
+        assert!(bad(&|c| c.log_min_delay_req_interval = 2).is_ok());
+        assert!(bad(&|c| c.log_min_delay_req_interval = 3).is_err());
+        assert!(bad(&|c| c.announce_receipt_timeout = 1).is_err());
+        assert!(bad(&|c| c.announce_receipt_timeout = 2).is_ok());
+        assert!(bad(&|c| c.announce_receipt_timeout = 10).is_ok());
+        assert!(bad(&|c| c.announce_receipt_timeout = 11).is_err());
+    }
+
+    /// announceReceiptTimeout from the config times the parent out.
+    #[test]
+    fn announce_receipt_timeout_from_config() {
+        for (n, still_at, gone_at) in [(2u8, 2 * S, 2 * S + 20 * MS), (5, 5 * S, 5 * S + 20 * MS)] {
+            let mut p = crafted_follower(|c| c.announce_receipt_timeout = n);
+            let last = T0 - S;
+            p.on_tick(last + still_at);
+            assert_eq!(p.role(), PtpRole::Follower, "timeout {n}");
+            assert!(p.next_deadline() <= last + n as u64 * S + 1);
+            p.on_tick(last + gone_at);
+            assert_eq!(p.role(), PtpRole::Listening, "timeout {n}");
+        }
+    }
+
+    // ------------------------------------- Delay_Req timing (audit F1)
+
+    /// One-step Sync from the crafted grandmaster with logMessageInterval
+    /// `log_sync`.
+    fn crafted_sync_every(seq: u16, origin_ns: i128, log_sync: i8) -> Vec<u8> {
+        let mut h = Header::new(MessageType::Sync, 0, gm_pid(), seq, log_sync);
+        h.correction = Correction::ZERO;
+        Message {
+            header: h,
+            body: Body::Sync {
+                origin_timestamp: PtpTime::from_ns_saturating(origin_ns),
+            },
+        }
+        .to_vec()
+    }
+
+    /// One Delay_Req a follower sent: when, and when the latest Sync
+    /// before it arrived.
+    #[derive(Clone, Copy, Debug)]
+    struct SentReq {
+        at: u64,
+        last_sync: u64,
+    }
+
+    /// Runs a follower of the crafted grandmaster, event by event (Syncs
+    /// every 2^log_sync s, Announces every second, every Delay_Req answered
+    /// at once with logMessageInterval `log_dreq`, the port ticked exactly
+    /// at its deadlines), until it has sent `n` Delay_Reqs.
+    fn run_delay_reqs(
+        id_last: u8,
+        log_sync: i8,
+        log_dreq: i8,
+        n: usize,
+    ) -> (PtpPort, Vec<SentReq>) {
+        let mut id = FOLLOWER_ID;
+        id[7] = id_last;
+        let mut c = PtpConfig::new(ClockIdentity(id), PTP_S * S as i64 - T0 as i64);
+        c.mode = PtpMode::Follower;
+        let mut p = PtpPort::new(c, 0);
+        let ip = Ipv4Addr::new(10, 0, 0, 9);
+        p.on_general_message(&crafted_announce(1), T0 - 2 * S, ip);
+        p.on_general_message(&crafted_announce(2), T0 - S, ip);
+        assert_eq!(p.role(), PtpRole::Follower);
+        let sync_iv = log_interval_ns(log_sync).unwrap();
+        let (mut next_sync, mut next_ann) = (T0, T0);
+        let (mut sync_seq, mut ann_seq) = (0u16, 3u16);
+        let mut last_sync = 0;
+        let mut t = T0;
+        let mut sent = Vec::with_capacity(n);
+        while sent.len() < n {
+            t = next_sync.min(next_ann).min(p.next_deadline().max(t));
+            if t == next_ann {
+                p.on_general_message(&crafted_announce(ann_seq), t, ip);
+                ann_seq = ann_seq.wrapping_add(1);
+                next_ann += S;
+            }
+            if t == next_sync {
+                let origin = p.clock.ptp_at(t);
+                p.on_event_message(&crafted_sync_every(sync_seq, origin, log_sync), t);
+                sync_seq = sync_seq.wrapping_add(1);
+                last_sync = t;
+                next_sync += sync_iv;
+            }
+            p.on_tick(t);
+            for o in drain(&mut p) {
+                assert_eq!(o.msg_type, MessageType::DelayReq);
+                sent.push(SentReq { at: t, last_sync });
+                p.on_tx_timestamp(o.seq_id, MessageType::DelayReq, t);
+                let h = Header::new(MessageType::DelayResp, 0, gm_pid(), o.seq_id, log_dreq);
+                let resp = Message {
+                    header: h,
+                    body: Body::DelayResp {
+                        receive_timestamp: PtpTime::from_ns_saturating(p.clock.ptp_at(t)),
+                        requesting_port_identity: p.port_identity(),
+                    },
+                };
+                p.on_general_message(&resp.to_vec(), t, ip);
+            }
+        }
+        (p, sent)
+    }
+
+    /// Intervals between consecutive requests, from the second on (the
+    /// first request goes at a random moment within one sync interval).
+    fn intervals(sent: &[SentReq]) -> Vec<u64> {
+        sent.windows(2).skip(1).map(|w| w[1].at - w[0].at).collect()
+    }
+
+    fn mean(v: &[u64]) -> f64 {
+        v.iter().map(|&x| x as f64).sum::<f64>() / v.len() as f64
+    }
+
+    /// F1, 1588-2008 9.5.11.2: over 10,000 requests every interval is in
+    /// 0..=2^(L+1) s, the mean is within 2 % of 2^L (the standard asks for
+    /// a mean of at least 2^L; uniform draws have exactly that mean, and
+    /// 2 % is 3.5 standard deviations of a 10,000-sample mean), and the
+    /// draws are uniform (each quarter of the range holds about a quarter).
+    #[test]
+    fn delay_req_intervals_are_uniform_with_mean_two_to_the_l() {
+        for l in [-3i8, 0, 2] {
+            let (p, sent) = run_delay_reqs(0xEF, -3, l, 10_001);
+            let iv = intervals(&sent);
+            let max = 2 * log_interval_ns(l).unwrap();
+            assert!(
+                iv.iter().all(|&d| d <= max),
+                "L {l}: an interval over {max} ns"
+            );
+            let m = mean(&iv) / log_interval_ns(l).unwrap() as f64;
+            assert!((m - 1.0).abs() < 0.02, "L {l}: mean {m} x 2^L");
+            for q in 0..4u64 {
+                let n = iv
+                    .iter()
+                    .filter(|&&d| d >= q * max / 4 && d < (q + 1) * max / 4)
+                    .count() as f64
+                    / iv.len() as f64;
+                assert!((n - 0.25).abs() < 0.03, "L {l}: quarter {q} holds {n}");
+            }
+            assert_eq!(p.stats().delay_samples as usize, sent.len());
+        }
+    }
+
+    /// F1: requests are not tied to Sync arrival. With Syncs every 62.5 ms
+    /// (logSyncInterval −4) and a master asking for 1 per second (L = 0),
+    /// the mean interval is 1 s (the old pacing gave 0.9375 s, below the
+    /// minimum), and the time from the latest Sync to a request is spread
+    /// evenly over the sync interval (the old pacing sent every request
+    /// right after a Sync).
+    #[test]
+    fn delay_req_is_not_aligned_to_sync() {
+        let (_, sent) = run_delay_reqs(0xEF, -4, 0, 4_001);
+        let m = mean(&intervals(&sent)) / S as f64;
+        assert!((m - 1.0).abs() < 0.03, "mean interval {m} s");
+        let sync_iv = 62_500_000u64;
+        let mut bins = [0usize; 8];
+        for r in &sent[1..] {
+            let phase = r.at - r.last_sync;
+            assert!(phase < sync_iv);
+            bins[(phase * 8 / sync_iv) as usize] += 1;
+        }
+        for (i, &b) in bins.iter().enumerate() {
+            let f = b as f64 / (sent.len() - 1) as f64;
+            assert!((0.09..0.16).contains(&f), "phase bin {i} holds {f}");
+        }
+    }
+
+    /// F1: the safety cap. A master asking for 128 requests per second
+    /// (L = −7) gets 8 per second on average, and never more than 16 in
+    /// any second.
+    #[test]
+    fn delay_req_rate_is_capped() {
+        let (_, sent) = run_delay_reqs(0xEF, -3, -7, 10_001);
+        let iv = intervals(&sent);
+        let m = mean(&iv) / 125e6;
+        assert!((m - 1.0).abs() < 0.02, "mean {m} x 125 ms");
+        assert!(iv.iter().all(|&d| d <= 250 * MS));
+        let mut j = 0;
+        for i in 0..sent.len() {
+            while sent[i].at - sent[j].at >= S {
+                j += 1;
+            }
+            assert!(i - j < MAX_DELAY_REQ_BURST_PER_S, "{} in 1 s", i - j + 1);
+        }
+    }
+
+    /// F1: two followers (different clock identities) draw different
+    /// sequences, and one identity always draws the same one.
+    #[test]
+    fn delay_req_draws_are_seeded_from_the_clock_identity() {
+        let (_, a) = run_delay_reqs(0x01, -3, -3, 200);
+        let (_, b) = run_delay_reqs(0x02, -3, -3, 200);
+        let (_, a2) = run_delay_reqs(0x01, -3, -3, 200);
+        let at = |v: &[SentReq]| v.iter().map(|r| r.at).collect::<Vec<_>>();
+        assert_eq!(at(&a), at(&a2));
+        let same_ms = a
+            .iter()
+            .filter(|r| b.iter().any(|q| q.at / MS == r.at / MS))
+            .count();
+        assert!(same_ms < 10, "{same_ms} of 200 in the same millisecond");
+    }
+
+    /// F1: no Delay_Req while Syncs are missing (nothing recent to pair it
+    /// with); they resume with the Syncs.
+    #[test]
+    fn no_delay_req_without_recent_sync() {
+        let mut p = crafted_follower(|_| {});
+        let ip = Ipv4Addr::new(10, 0, 0, 9);
+        for k in 0..8u64 {
+            let h = T0 + k * 125 * MS;
+            p.on_event_message(
+                &crafted_sync(k as u16, p.clock.ptp_at(h), Correction::ZERO),
+                h,
+            );
+            p.on_tick(h);
+        }
+        drain(&mut p);
+        let before = p.stats().tx_delay_req;
+        // Syncs stop; Announces go on, so the master stays.
+        let mut t = T0 + S;
+        let mut seq = 3u16;
+        while t < T0 + 3 * S {
+            if (t - T0) % S == 0 {
+                p.on_general_message(&crafted_announce(seq), t, ip);
+                seq += 1;
+            }
+            p.on_tick(t);
+            drain(&mut p);
+            t += MS;
+        }
+        assert_eq!(p.stats().tx_delay_req, before, "no requests in holdover");
+        assert_eq!(p.lock_state(), PtpLockState::Holdover);
+        for k in 0..30u64 {
+            let h = t + k * 125 * MS;
+            p.on_event_message(
+                &crafted_sync(100 + k as u16, p.clock.ptp_at(h), Correction::ZERO),
+                h,
+            );
+            p.on_tick(h);
+        }
+        assert!(
+            p.stats().tx_delay_req > before,
+            "requests resume with the Syncs"
+        );
+    }
+
+    // ---------------------------- bracketed transmit timestamps (beyond)
+
+    /// 1588-2008 9.5.10: every two-step Sync gets its Follow_Up, a slow
+    /// `send_to` too. The Follow_Up then carries the middle of the bracket.
+    #[test]
+    fn slow_send_sync_still_gets_its_follow_up() {
+        let mut p = golden_leader(|_| {});
+        let mut t = T0;
+        // Sends a Sync whose send_to took `gap` ns, returns the
+        // preciseOriginTimestamp of its Follow_Up (None if none was queued).
+        let sync = |p: &mut PtpPort, t: u64, gap: u64| -> Option<i128> {
+            p.on_tick(t);
+            let out = drain(p);
+            let s = out
+                .iter()
+                .find(|o| o.msg_type == MessageType::Sync)
+                .unwrap();
+            let seq = s.seq_id;
+            p.on_tx_timestamp_window(seq, MessageType::Sync, t, t + gap);
+            drain(p)
+                .iter()
+                .filter(|o| o.msg_type == MessageType::FollowUp)
+                .map(|o| Message::parse(&o.bytes).unwrap().unwrap())
+                .find(|m| m.header.sequence_id == seq)
+                .map(|m| match m.body {
+                    Body::FollowUp {
+                        precise_origin_timestamp,
+                    } => precise_origin_timestamp.to_ns(),
+                    _ => unreachable!(),
+                })
+        };
+        // The first send is slow (route lookup): it only teaches.
+        assert_eq!(sync(&mut p, t, 400_000), Some(p.clock.ptp_at(t + 400_000)));
+        t += 125 * MS;
+        // Typical sends of 5 us: the time after send_to.
+        for _ in 0..20 {
+            assert_eq!(sync(&mut p, t, 5_000), Some(p.clock.ptp_at(t + 5_000)));
+            t += 125 * MS;
+        }
+        assert_eq!(p.stats().tx_sync_slow, 0);
+        // One send that took 300 us: the Follow_Up still goes, with the
+        // middle of the bracket; counted as slow, not as a rejected
+        // timestamp.
+        assert_eq!(
+            sync(&mut p, t, 300_000),
+            Some(p.clock.ptp_at(t + 150_000)),
+            "midpoint of a slow send"
+        );
+        t += 125 * MS;
+        let st = p.stats();
+        assert_eq!(st.tx_sync_slow, 1);
+        assert_eq!(st.tx_timestamp_rejected, 0);
+        // 40 us is under the 50 us floor: the time after.
+        assert_eq!(sync(&mut p, t, 40_000), Some(p.clock.ptp_at(t + 40_000)));
+        t += 125 * MS;
+        // A host where every send takes 300 us: the limit follows within a
+        // few dozen sends, and the time after is used again.
+        let mut sent = 0;
+        let mut last = None;
+        for _ in 0..60 {
+            last = sync(&mut p, t, 300_000);
+            sent += usize::from(last.is_some());
+            last = last.map(|v| v - p.clock.ptp_at(t + 300_000));
+            t += 125 * MS;
+        }
+        assert_eq!(sent, 60, "a Follow_Up for every Sync");
+        assert_eq!(last, Some(0), "the typical send time is learned");
+        assert_eq!(p.stats().tx_follow_up, p.stats().tx_sync);
+    }
+
+    #[test]
+    fn slow_send_delay_req_gives_no_path_delay() {
+        let mut p = crafted_follower(|_| {});
+        p.on_event_message(&crafted_sync(1, p.clock.ptp_at(T0), Correction::ZERO), T0);
+        let (dreq, sent) = first_delay_req(&mut p);
+        // Past the warm-up, with typical sends of 5 us.
+        for _ in 0..TX_GAP_WARMUP {
+            p.on_tx_timestamp_window(0xFFFF, MessageType::DelayReq, 0, 5_000);
+        }
+        p.on_tx_timestamp_window(dreq.seq_id, MessageType::DelayReq, sent, sent + 500_000);
+        let h = Header::new(MessageType::DelayResp, 0, gm_pid(), dreq.seq_id, -3);
+        let resp = Message {
+            header: h,
+            body: Body::DelayResp {
+                receive_timestamp: PtpTime::from_ns_saturating(p.clock.ptp_at(sent + 600_000)),
+                requesting_port_identity: p.port_identity(),
+            },
+        };
+        p.on_general_message(&resp.to_vec(), sent + 700_000, Ipv4Addr::new(10, 0, 0, 9));
+        let st = p.stats();
+        assert_eq!(st.tx_timestamp_rejected, 1);
+        assert_eq!(st.delay_samples, 0);
+        assert_eq!(st.unmatched_delay_resp, 0, "matched, then dropped");
+        assert_eq!(p.mean_path_delay, None);
+        // A second reply to it is a duplicate now.
+        p.on_general_message(&resp.to_vec(), sent + 800_000, Ipv4Addr::new(10, 0, 0, 9));
+        assert_eq!(p.stats().unmatched_delay_resp, 1);
+    }
+
+    // ------------------------------------------------- lock state (beyond)
+
+    #[test]
+    fn lock_state_tells_locked_without_delay_apart() {
+        let p = PtpPort::new(PtpConfig::new(cid(1), 0), 0);
+        assert_eq!(p.lock_state(), PtpLockState::FreeRun);
+        assert_eq!(golden_leader(|_| {}).lock_state(), PtpLockState::Leader);
+        // A master that never answers Delay_Req.
+        let mut gm = gm_port(100);
+        let mut p = PtpPort::new(PtpConfig::new(cid(1), 0), 0);
+        run_pair(&mut gm, &mut p, 0, 1500 * MS, |_, t| {
+            t != MessageType::DelayResp
+        });
+        assert_eq!(p.role(), PtpRole::Follower);
+        assert_eq!(p.lock_state(), PtpLockState::Acquiring);
+        run_pair(&mut gm, &mut p, 1500 * MS, 6 * S, |_, t| {
+            t != MessageType::DelayResp
+        });
+        assert!(p.time_map().locked);
+        assert_eq!(p.lock_state(), PtpLockState::LockedWithoutDelay);
+        assert_eq!(
+            PtpLockState::LockedWithoutDelay.api_str(),
+            "locked_without_delay"
+        );
+        // Replies start: a measured path delay.
+        run_pair(&mut gm, &mut p, 7500 * MS, 3 * S, |_, _| true);
+        assert!(p.mean_path_delay.is_some());
+        assert_eq!(p.lock_state(), PtpLockState::Locked);
+        // Syncs stop: holdover.
+        run_pair(&mut gm, &mut p, 10500 * MS, S, |_, t| {
+            !matches!(t, MessageType::Sync | MessageType::FollowUp)
+        });
+        assert_eq!(p.lock_state(), PtpLockState::Holdover);
+    }
+
+    // ------------------------------------ management responder (beyond)
+
+    const PMC_ID: [u8; 8] = [0x52, 0x54, 0x00, 0xFF, 0xFE, 0x12, 0x34, 0x56];
+
+    /// A management request laid out by hand the way linuxptp's `pmc -4`
+    /// sends it (portNumber = its process id, here 12345), to all clocks.
+    fn pmc(seq: u16, action: u8, id: u16, data: &[u8]) -> Vec<u8> {
+        pmc_to([0xFF; 8], 0xFFFF, 0, seq, action, id, data)
+    }
+
+    fn pmc_to(
+        target: [u8; 8],
+        target_port: u16,
+        domain: u8,
+        seq: u16,
+        action: u8,
+        id: u16,
+        data: &[u8],
+    ) -> Vec<u8> {
+        let len = 54 + data.len();
+        let mut b = vec![0x0D, 0x02];
+        b.extend_from_slice(&(len as u16).to_be_bytes());
+        b.extend_from_slice(&[domain, 0, 0, 0]); // domain, reserved, flagField
+        b.extend_from_slice(&[0; 12]); // correctionField, reserved
+        b.extend_from_slice(&PMC_ID);
+        b.extend_from_slice(&12345u16.to_be_bytes());
+        b.extend_from_slice(&seq.to_be_bytes());
+        b.extend_from_slice(&[0x04, 0x7F]); // controlField, logMessageInterval
+        b.extend_from_slice(&target);
+        b.extend_from_slice(&target_port.to_be_bytes());
+        b.extend_from_slice(&[0, 0, action, 0]); // hops 0 (pmc -b 0), action
+        b.extend_from_slice(&[0x00, 0x01]); // tlvType MANAGEMENT
+        b.extend_from_slice(&((2 + data.len()) as u16).to_be_bytes());
+        b.extend_from_slice(&id.to_be_bytes());
+        b.extend_from_slice(data);
+        assert_eq!(b.len(), len);
+        b
+    }
+
+    /// Sends `req` to `p` on the general port and returns the replies.
+    fn ask(p: &mut PtpPort, req: &[u8]) -> Vec<Outgoing> {
+        p.on_general_message(req, p.now, Ipv4Addr::new(10, 0, 0, 77));
+        drain(p)
+    }
+
+    /// The one reply's action and TLV.
+    fn answer(p: &mut PtpPort, req: &[u8]) -> (u8, ManagementTlv) {
+        let out = ask(p, req);
+        assert_eq!(out.len(), 1, "one reply");
+        assert_eq!(out[0].port, UdpPort::General);
+        assert_eq!(out[0].dest, Destination::Multicast);
+        assert_eq!(out[0].msg_type, MessageType::Management);
+        let m = ManagementMessage::parse(&out[0].bytes).unwrap().unwrap();
+        assert_eq!(m.header.source_port_identity, p.port_identity());
+        assert_eq!(m.target, PortIdentity::new(ClockIdentity(PMC_ID), 12345));
+        (m.action, m.tlv.unwrap())
+    }
+
+    fn data_of(p: &mut PtpPort, id: u16) -> Vec<u8> {
+        match answer(p, &pmc(1, 0, id, &[])) {
+            (2, ManagementTlv::Management { id: got, data }) if got == id => data,
+            other => panic!("GET {id:#06x}: {other:?}"),
+        }
+    }
+
+    /// `pmc 'GET DEFAULT_DATA_SET'` to a free-running leader, and the
+    /// RESPONSE byte for byte (1588-2008 15.5.3.3.1).
+    #[test]
+    fn management_get_default_data_set_golden() {
+        let mut p = golden_leader(|_| {});
+        drain(&mut p);
+        let out = ask(&mut p, &pmc(7, 0, 0x2000, &[]));
+        #[rustfmt::skip]
+        let want: [u8; 74] = [
+            0x0D, 0x02, 0x00, 0x4A,     // Management, v2, messageLength 74
+            0x00, 0x00, 0x00, 0x00,     // domain 0, reserved, flagField 0
+            0, 0, 0, 0, 0, 0, 0, 0,     // correctionField
+            0, 0, 0, 0,
+            0x00, 0x1D, 0xC1, 0xFF, 0xFE, 0x12, 0x34, 0x56, 0x00, 0x01, // our port
+            0x00, 0x07,                 // sequenceId copied
+            0x04, 0x7F,                 // controlField 4, logMessageInterval 0x7F
+            0x52, 0x54, 0x00, 0xFF, 0xFE, 0x12, 0x34, 0x56, 0x30, 0x39, // target: pmc
+            0x00, 0x00,                 // startingBoundaryHops, boundaryHops
+            0x02, 0x00,                 // actionField RESPONSE, reserved
+            0x00, 0x01, 0x00, 0x16,     // MANAGEMENT TLV, lengthField 22
+            0x20, 0x00,                 // DEFAULT_DATA_SET
+            0x01, 0x00,                 // flags: twoStepFlag; reserved
+            0x00, 0x01,                 // numberPorts 1
+            0xFA,                       // priority1 250
+            0xF8, 0xFE, 0xFF, 0xFF,     // clockQuality: class 248, accuracy, variance
+            0xFA,                       // priority2 250
+            0x00, 0x1D, 0xC1, 0xFF, 0xFE, 0x12, 0x34, 0x56, // clockIdentity
+            0x00, 0x00,                 // domainNumber 0, reserved
+        ];
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].bytes, want);
+        assert_eq!(p.stats().rx_management, 1);
+        assert_eq!(p.stats().tx_management, 1);
+    }
+
+    #[test]
+    fn management_get_data_sets() {
+        // Leader on its free-run (TAI) clock.
+        let mut l = golden_leader(|c| {
+            c.protocol_address = Some(Ipv4Addr::new(192, 168, 1, 20));
+            c.user_description = "Studio Mac".into();
+        });
+        drain(&mut l);
+        assert_eq!(data_of(&mut l, 0x0000), Vec::<u8>::new());
+        assert_eq!(
+            data_of(&mut l, 0x2001),
+            [0u8; 18].to_vec(),
+            "CURRENT: all zero as leader"
+        );
+        let parent = data_of(&mut l, 0x2002);
+        assert_eq!(
+            &parent[..10],
+            &[0x00, 0x1D, 0xC1, 0xFF, 0xFE, 0x12, 0x34, 0x56, 0, 1]
+        );
+        assert_eq!(&parent[10..18], &[0, 0, 0xFF, 0xFF, 0x7F, 0xFF, 0xFF, 0xFF]);
+        assert_eq!(&parent[18..24], &[0xFA, 0xF8, 0xFE, 0xFF, 0xFF, 0xFA]);
+        assert_eq!(&parent[24..], &LEADER_ID);
+        assert_eq!(data_of(&mut l, 0x2003), [0x00, 0x25, 0x0C, 0xA0]);
+        let port = data_of(&mut l, 0x2004);
+        assert_eq!(port.len(), 26);
+        assert_eq!(port[10], 6, "MASTER");
+        assert_eq!(port[11] as i8, -3, "logMinDelayReqInterval");
+        assert_eq!(&port[20..], &[0, 3, 0xFD, 1, 0, 2]);
+        // CLOCK_DESCRIPTION (15.5.3.1.2).
+        let d = data_of(&mut l, 0x0001);
+        assert_eq!(d.len() % 2, 0);
+        assert_eq!(&d[..2], &[0x80, 0x00], "ordinary clock");
+        let mut i = 2;
+        let text = |d: &[u8], i: &mut usize| {
+            let n = d[*i] as usize;
+            let t = String::from_utf8(d[*i + 1..*i + 1 + n].to_vec()).unwrap();
+            *i += 1 + n;
+            t
+        };
+        assert_eq!(text(&d, &mut i), "IEEE 802.3");
+        assert_eq!(
+            &d[i..i + 8],
+            &[0, 6, 0x00, 0x1D, 0xC1, 0x12, 0x34, 0x56],
+            "the MAC"
+        );
+        i += 8;
+        assert_eq!(
+            &d[i..i + 8],
+            &[0, 1, 0, 4, 192, 168, 1, 20],
+            "UDP/IPv4 address"
+        );
+        i += 8;
+        assert_eq!(&d[i..i + 4], &[0, 0, 0, 0]);
+        i += 4;
+        assert_eq!(text(&d, &mut i), "EtherAudio;etheraudiod;");
+        assert_eq!(text(&d, &mut i), format!(";;{}", crate::VERSION));
+        assert_eq!(text(&d, &mut i), "Studio Mac");
+        assert_eq!(&d[i..i + 6], &AES67_PROFILE_ID);
+        assert!(d.len() - (i + 6) <= 1);
+
+        // Follower of the crafted grandmaster (class 6, priority1 128).
+        let mut f = crafted_follower(|c| c.mode = PtpMode::Follower);
+        let dds = data_of(&mut f, 0x2000);
+        assert_eq!(dds[0], 0x03, "twoStepFlag | slaveOnly");
+        // 1588-2008 7.6.2.4 Table 5: a slave-only clock is class 255, even
+        // though `clock_quality` keeps the configured 248.
+        assert_eq!(
+            &dds[4..10],
+            &[0xFA, 255, 0xFE, 0xFF, 0xFF, 0xFA],
+            "priority1, class 255, accuracy, variance, priority2"
+        );
+        let cur = data_of(&mut f, 0x2001);
+        assert_eq!(&cur[..2], &[0, 1], "stepsRemoved = master's + 1");
+        let parent = data_of(&mut f, 0x2002);
+        assert_eq!(
+            &parent[..10],
+            &[0x00, 0x1D, 0xC1, 0xFF, 0xFE, 0x12, 0x34, 0x56, 0, 1]
+        );
+        assert_eq!(&parent[18..24], &[128, 6, 0x21, 0x4E, 0x5D, 128]);
+        assert_eq!(
+            data_of(&mut f, 0x2003),
+            [0x00, 0x25, 0x0C, 0x20],
+            "the master's"
+        );
+        assert_eq!(data_of(&mut f, 0x2004)[10], 8, "UNCALIBRATED until locked");
+
+        // The same follower in auto mode is not slave-only: class 248.
+        let mut a = crafted_follower(|_| {});
+        let dds = data_of(&mut a, 0x2000);
+        assert_eq!(dds[0], 0x01, "twoStepFlag only");
+        assert_eq!(dds[5], 248);
+
+        // A follower-mode port with no master yet names itself in
+        // PARENT_DATA_SET, with the slave-only class too.
+        let mut c = PtpConfig::new(ClockIdentity(FOLLOWER_ID), 0);
+        c.mode = PtpMode::Follower;
+        let mut lone = PtpPort::new(c, T0);
+        assert_eq!(lone.role(), PtpRole::Listening);
+        assert_eq!(data_of(&mut lone, 0x2000)[5], 255);
+        let parent = data_of(&mut lone, 0x2002);
+        assert_eq!(&parent[..8], &FOLLOWER_ID);
+        assert_eq!(&parent[18..24], &[0xFA, 255, 0xFE, 0xFF, 0xFF, 0xFA]);
+    }
+
+    #[test]
+    fn management_refuses_set_command_and_unknown_ids_without_change() {
+        use crate::ptp::mgmt::error;
+        let mut p = crafted_follower(|_| {});
+        p.on_event_message(&crafted_sync(1, p.clock.ptp_at(T0), Correction::ZERO), T0);
+        drain(&mut p);
+        let cfg = p.config().clone();
+        let (role, map, epoch) = (p.role(), p.time_map(), p.epoch());
+        let parent = p.parent_port_identity();
+        let st = p.stats();
+        let err = |e, id| ManagementTlv::Error {
+            error_id: e,
+            id,
+            display: vec![],
+        };
+        // SET PRIORITY1 1, SET DOMAIN 5, SET of a GET-only data set.
+        assert_eq!(
+            answer(&mut p, &pmc(2, 1, 0x2005, &[1, 0])),
+            (2, err(error::NOT_SUPPORTED, 0x2005))
+        );
+        assert_eq!(
+            answer(&mut p, &pmc(3, 1, 0x2007, &[5, 0])),
+            (2, err(error::NOT_SUPPORTED, 0x2007))
+        );
+        assert_eq!(
+            answer(&mut p, &pmc(4, 1, 0x2000, &[0; 20])),
+            (2, err(error::NOT_SUPPORTED, 0x2000))
+        );
+        // COMMAND DISABLE_PORT, ENABLE_PORT: ACKNOWLEDGE with the error.
+        assert_eq!(
+            answer(&mut p, &pmc(5, 3, 0x200E, &[])),
+            (4, err(error::NOT_SUPPORTED, 0x200E))
+        );
+        assert_eq!(
+            answer(&mut p, &pmc(6, 3, 0x200D, &[])),
+            (4, err(error::NOT_SUPPORTED, 0x200D))
+        );
+        // GET of a standard id EtherAudio does not answer, of an unknown
+        // id, and a GET that carries data.
+        assert_eq!(
+            answer(&mut p, &pmc(7, 0, 0x2005, &[])),
+            (2, err(error::NOT_SUPPORTED, 0x2005))
+        );
+        assert_eq!(
+            answer(&mut p, &pmc(8, 0, 0xC000, &[])),
+            (2, err(error::NO_SUCH_ID, 0xC000))
+        );
+        assert_eq!(
+            answer(&mut p, &pmc(9, 0, 0x2000, &[0, 0])),
+            (2, err(error::WRONG_LENGTH, 0x2000))
+        );
+        assert_eq!(
+            answer(&mut p, &pmc(10, 1, 0xC000, &[0, 0])),
+            (2, err(error::NO_SUCH_ID, 0xC000))
+        );
+        // Not answered: another clock, another port number, another
+        // domain, RESPONSE and ACKNOWLEDGE (other clocks' replies), a
+        // reserved action, the event port.
+        let other = [0x00, 0x1D, 0xC1, 0xFF, 0xFE, 0, 0, 1];
+        let mine = FOLLOWER_ID;
+        for req in [
+            pmc_to(other, 0xFFFF, 0, 11, 0, 0x2000, &[]),
+            pmc_to(mine, 2, 0, 12, 0, 0x2000, &[]),
+            pmc_to([0xFF; 8], 0xFFFF, 3, 13, 0, 0x2000, &[]),
+            pmc(14, 2, 0x2000, &[]),
+            pmc(15, 4, 0x2000, &[]),
+            pmc(16, 7, 0x2000, &[]),
+        ] {
+            assert!(ask(&mut p, &req).is_empty());
+        }
+        p.on_event_message(&pmc(17, 0, 0x2000, &[]), p.now);
+        assert!(drain(&mut p).is_empty());
+        // Addressed to this clock and port by name: answered.
+        assert_eq!(answer(&mut p, &pmc_to(mine, 1, 0, 18, 0, 0x0000, &[])).0, 2);
+        // Nothing changed.
+        assert_eq!(p.config(), &cfg);
+        assert_eq!(
+            (p.role(), p.epoch(), p.parent_port_identity()),
+            (role, epoch, parent)
+        );
+        let m2 = p.time_map();
+        assert_eq!(
+            (m2.ref_host_ns, m2.ref_ptp_ns, m2.freq_ratio),
+            (map.ref_host_ns, map.ref_ptp_ns, map.freq_ratio)
+        );
+        let st2 = p.stats();
+        assert_eq!(st2.rx_management - st.rx_management, 10);
+        assert_eq!(st2.tx_management - st.tx_management, 10);
+        assert_eq!(st2.rx_ignored - st.rx_ignored, 7);
+        assert_eq!(
+            (
+                st2.sync_samples,
+                st2.steps,
+                st2.master_changes,
+                st2.tx_delay_req
+            ),
+            (
+                st.sync_samples,
+                st.steps,
+                st.master_changes,
+                st.tx_delay_req
+            )
+        );
+    }
+
+    #[test]
+    fn management_is_rate_limited() {
+        let mut p = golden_leader(|_| {});
+        drain(&mut p);
+        let mut replies = 0;
+        for k in 0..100u16 {
+            replies += ask(&mut p, &pmc(k, 0, 0x2000, &[])).len();
+        }
+        assert_eq!(replies, MANAGEMENT_BURST as usize);
+        assert_eq!(
+            p.stats().management_rate_limited,
+            100 - MANAGEMENT_BURST as u64
+        );
+        // A second later the bucket has refilled.
+        p.on_tick(T0 + S);
+        drain(&mut p);
+        let mut replies = 0;
+        for k in 0..100u16 {
+            replies += ask(&mut p, &pmc(k, 0, 0x2000, &[])).len();
+        }
+        assert_eq!(replies, MANAGEMENT_PER_S as usize);
     }
 }

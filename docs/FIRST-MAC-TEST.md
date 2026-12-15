@@ -60,12 +60,17 @@ What 0.0.2 changes, and what has been tested so far:
   and the installer receipt. Installing over an older 0.0.2 build moves
   everything over. Apps must choose EtherAudio again once, because the
   device UID changed. A2b checks the upgrade on the Mac mini.
+- New in 0.0.2-alpha.6: every install starts from a clean slate. The
+  installer stops and removes what any earlier EtherAudio left (launch
+  daemons, running menu bar apps and engines, stray copies of the app,
+  old receipts), keeps the settings, checks the result and writes every
+  step to `/Library/Logs/EtherAudio/install.log`. A2c checks it.
 
 Work top to bottom. Use the Mac mini with 0.0.1 still installed (A2 checks
 the upgrade). If the Mac has an earlier 0.0.2 build instead (the Mac mini
-has a test build called 0.0.2-alpha.4, made before the rename, with the old
-identifiers), do A2b in place of A2's install step. Keep a Terminal open in
-the `etheraudio` folder.
+had a test build called 0.0.2-alpha.4, made before the rename, with the old
+identifiers, and now has 0.0.2-alpha.5), do A2b in place of A2's install
+step. Do A2c in any case. Keep a Terminal open in the `etheraudio` folder.
 
 ### A1. Get the code, run the tests, build with warnings as errors (about 30 minutes)
 
@@ -157,7 +162,7 @@ the `etheraudio` folder.
   commands), replacing a copy put there by hand.
 
   Pass: `etheraudio version` and `curl -s http://127.0.0.1:47800/api/v1/status | head -c 60`
-  both show `0.0.2-alpha.5`, and `which etheraudio` shows
+  both show `0.0.2-alpha.6`, and `which etheraudio` shows
   `/usr/local/bin/etheraudio`.
 
 - [ ] The old config was migrated and backed up:
@@ -236,7 +241,7 @@ Before the install, with the old build still running:
 
 Install (A1 built the pkg; if not, `EA_WARNINGS_AS_ERRORS=ON macos/packaging/build.sh` first):
 
-- [ ] `sudo installer -pkg dist/EtherAudio-0.0.2-alpha.5.pkg -target /`
+- [ ] `sudo installer -pkg dist/EtherAudio-0.0.2-alpha.6.pkg -target /`
 
   Pass: "The install was successful." Sound stops for a moment (Core
   Audio restarts) and the menu bar icon comes back by itself.
@@ -260,10 +265,11 @@ After the install:
   ```
 
   Pass: only `org.fnlm.etheraudio.pkg`. The install log shows
-  "stopping engine daemon church.thebarn.etheraudio.engine", "removing old
+  "stopping launchd job system/church.thebarn.etheraudio.engine", "removing
   /Library/LaunchDaemons/church.thebarn.etheraudio.engine.plist", "removing
-  old /Applications/EtherAudio.app" and "forgetting old installer receipt",
-  and no warning.
+  /Applications/EtherAudio.app (church.thebarn.etheraudio.app)", "forgetting
+  installer receipt church.thebarn.etheraudio.pkg" and "check: everything is
+  in place", and no warning (A2c has the full list of checks).
 
 - [ ] Settings kept, driver and engine connected (the Mach service name
       matches on both sides):
@@ -340,6 +346,133 @@ After the install:
       and logs as well?"), then install the older pkg, then check
       `pgrep -l etheraudiod` lists one process. Note it in A9.
 
+### A2c. Clean-slate upgrade check (new in 0.0.2-alpha.6, about 45 minutes, needs sudo)
+
+Every install now removes what earlier versions left and keeps only the
+settings (packaging README, "What an install cleans up (this and earlier
+versions)"). Installing
+0.0.2-alpha.5 over a test build with the old identifiers had left the new
+app in `/Applications/EtherAudio.localized` and an older test copy running.
+Check it twice: over 0.0.2-alpha.5 (what the Mac mini has now) and over a
+build with the old identifiers. Use the disk image both times (that is the
+path volunteers take). Keep the output in `~/Desktop/ea-clean-slate.txt`.
+
+Before each install, with the old version running (menu bar icon there):
+
+- [ ] Record the state:
+
+  ```bash
+  pgrep -lf etheraudiod; pgrep -lf 'EtherAudio.app/Contents/MacOS/EtherAudio'; ls -d /Applications/EtherAudio*; pkgutil --pkgs | grep -i etheraudio
+  ```
+
+  ```bash
+  etheraudio sends > ~/Desktop/ea-before-sends.txt; etheraudio routes > ~/Desktop/ea-before-routes.txt
+  ```
+
+Install: open `dist/EtherAudio-0.0.2-alpha.6.dmg` and double-click the pkg
+in it. Do not quit the menu bar app first.
+
+After each install:
+
+- [ ] Processes: exactly one engine, from the installed path, under the new
+      label, and one menu bar app, from `/Applications`:
+
+  ```bash
+  pgrep -lf etheraudiod; sudo launchctl print system/org.fnlm.etheraudio.engine | grep -E "state|pid"; pgrep -lf 'EtherAudio.app/Contents/MacOS/EtherAudio'
+  ```
+
+  Pass: one `etheraudiod` line, `/Library/Application Support/EtherAudio/etheraudiod`,
+  with the pid launchctl shows (`state = running`); one app line,
+  `/Applications/EtherAudio.app/Contents/MacOS/EtherAudio`. The menu's
+  first line and About say 0.0.2-alpha.6.
+
+- [ ] launchd: no other EtherAudio job, in the system or your own domain:
+
+  ```bash
+  sudo launchctl print system | grep -i etheraudio; launchctl print gui/$(id -u) | grep -i etheraudio; ls /Library/LaunchDaemons /Library/LaunchAgents ~/Library/LaunchAgents | grep -i etheraudio
+  ```
+
+  Pass: the system domain lists `org.fnlm.etheraudio.engine` and its
+  endpoint `org.fnlm.etheraudio.engine.shm` only; your domain lists only
+  the app's own `application.org.fnlm.etheraudio.app...` line; the only
+  plist is `org.fnlm.etheraudio.engine.plist`.
+  `sudo launchctl print-disabled system | grep -i etheraudio` may still
+  show `"church.thebarn.etheraudio.engine" => enabled`: harmless, launchd
+  keeps that entry and has no command to delete it.
+
+- [ ] Applications and receipts:
+
+  ```bash
+  ls -d /Applications/EtherAudio*; defaults read /Applications/EtherAudio.app/Contents/Info.plist CFBundleIdentifier; defaults read /Applications/EtherAudio.app/Contents/Info.plist CFBundleShortVersionString; pkgutil --pkgs | grep -i etheraudio
+  ```
+
+  Pass: only `/Applications/EtherAudio.app` (no `EtherAudio.localized`),
+  `org.fnlm.etheraudio.app`, `0.0.2-alpha.6`, only the receipt
+  `org.fnlm.etheraudio.pkg`.
+
+- [ ] The install log:
+
+  ```bash
+  cat /Library/Logs/EtherAudio/install.log; ls /Library/Logs/EtherAudio; grep 'EtherAudio p' /var/log/install.log | tail -n 60
+  ```
+
+  Pass: every line starts with the date and time. preinstall lists what it
+  stopped and removed ("stopping launchd job ...", "asking the EtherAudio
+  menu bar app to quit ...", "removing /Applications/EtherAudio.app ...",
+  "cleanup done"); postinstall ends with "check: one engine running ...",
+  "check: everything is in place" and "launching EtherAudio.app for ...",
+  with no warning. `etheraudiod.log.1` holds the previous engine's log.
+  A "note: another copy of EtherAudio ... is at ..." line (found by
+  Spotlight) or "note: macOS knows another copy of EtherAudio ... at ..."
+  (found in Launch Services, the list macOS uses to open an app by name)
+  names a copy outside `/Applications` (for example an old test copy on the
+  Desktop): move it to the Trash unless you need it. Record these notes in
+  A9.
+
+- [ ] Settings kept:
+
+  ```bash
+  etheraudio sends | diff ~/Desktop/ea-before-sends.txt -; etheraudio routes | diff ~/Desktop/ea-before-routes.txt -
+  ```
+
+  Pass: no difference (counters and "last seen" times may differ).
+
+First run: over 0.0.2-alpha.5, as installed now. Then the second run:
+
+- [ ] Put a build with the old identifiers on: a pkg whose `Distribution`
+      names `church.thebarn.etheraudio.pkg`
+      (`pkgutil --expand <pkg> /tmp/ea-old && grep pkg-ref /tmp/ea-old/Distribution`),
+      for example 0.0.2-alpha.2 built from git:
+
+  ```bash
+  git -C ~/etheraudio-net worktree add /tmp/ea-alpha2 de2e585 && /tmp/ea-alpha2/macos/packaging/build.sh
+  ```
+
+  Going back takes this version's uninstaller first ("Going back to an
+  older version" in the packaging README): double-click **Uninstall
+  EtherAudio** on the alpha.6 disk image and answer no to "Delete the
+  settings and logs as well?", then
+  `sudo installer -pkg /tmp/ea-alpha2/dist/EtherAudio-0.0.2-alpha.2.pkg -target /`.
+  Pass: `defaults read /Applications/EtherAudio.app/Contents/Info.plist CFBundleIdentifier`
+  prints `church.thebarn.etheraudio.app` and its menu bar app runs.
+
+- [ ] Recreate what the field report found, a copy an installer put
+      beside the app:
+
+  ```bash
+  sudo ditto /Applications/EtherAudio.app /Applications/EtherAudio.localized/EtherAudio.app
+  ```
+
+- [ ] Record the state and install alpha.6 from the disk image as above,
+      with the old menu bar app running. Then all the checks above. Pass
+      also: the install log shows "stopping launchd job
+      system/church.thebarn.etheraudio.engine", "asking the EtherAudio menu
+      bar app to quit" with the old app's path, "removing
+      /Applications/EtherAudio.localized/EtherAudio.app" and "forgetting
+      installer receipt church.thebarn.etheraudio.pkg". Choose EtherAudio
+      again where it was used (A2b). Afterwards
+      `git -C ~/etheraudio-net worktree remove /tmp/ea-alpha2`.
+
 ### A3. Icons and the menu bar app (spec item 3)
 
 What the icon should look like (new icon package in 0.0.2-alpha.5): the
@@ -364,7 +497,7 @@ and tinted icon styles (System Settings > Appearance, icon style).
 - [ ] `/Applications/EtherAudio.app` shows the EtherAudio icon (as described
       above) in Finder (also in Get Info and Quick Look) and in "About
       EtherAudio" (menu bar menu), which reads "EtherAudio",
-      "0.0.2-alpha.5", the copyright line for Friday Night Light Ministries, Inc. and MPL-2.0.
+      "0.0.2-alpha.6", the copyright line for Friday Night Light Ministries, Inc. and MPL-2.0.
 - [ ] The menu bar icon is the braid (a figure eight lying down), not a
       waveform or a warning triangle. Check it in a light and a dark menu
       bar (System Settings > Appearance: Light, then Dark) and when the menu
@@ -397,7 +530,13 @@ and tinted icon styles (System Settings > Appearance, icon style).
   Pass: its menu shows "Open at Login (only from
   /Applications/EtherAudio.app)" greyed out. Quit it, then
   `open /Applications/EtherAudio.app`: "Open at Login" is available again,
-  with its check mark.
+  with its check mark. Opening the staged copy put it on macOS's list of
+  apps (Launch Services); take it off again, so that opening EtherAudio by
+  name never starts it:
+
+  ```bash
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -u "$PWD/dist/root.noindex/Applications/EtherAudio.app"
+  ```
 - [ ] System Settings > General > Login Items (Login Items & Extensions on
       some macOS versions). Pass: under Open at Login, EtherAudio is listed
       once, with the EtherAudio icon (0.0.1 showed a blank icon). Under Allow
@@ -657,8 +796,8 @@ volunteer gets it. Do not use a service machine.
   macos/packaging/build.sh
   ```
 
-  It ends with `download for other Macs: .../dist/EtherAudio-0.0.2-alpha.5.dmg`.
-- [ ] Send `dist/EtherAudio-0.0.2-alpha.5.dmg` to the other Mac by AirDrop
+  It ends with `download for other Macs: .../dist/EtherAudio-0.0.2-alpha.6.dmg`.
+- [ ] Send `dist/EtherAudio-0.0.2-alpha.6.dmg` to the other Mac by AirDrop
       or a download link (not a USB stick), so macOS treats it like a real
       download.
 - [ ] On the other Mac, double-click the disk image. The window shows four
@@ -829,7 +968,7 @@ Do not run the simulator on 319/320 or on a real network interface.
 ### A10. Network protection (new in 0.0.2-alpha.5, about 1 hour, needs sudo)
 
 Run this on the installed engine (it runs as root, which the IGMP
-sockets need), wired, after A2 installed 0.0.2-alpha.5. `en0` below is
+sockets need), wired, after A2 installed 0.0.2-alpha.6. `en0` below is
 the Mac mini's built-in port; on a MacBook use the adapter's name
 (`etheraudio interface`). tcpdump shows only what this Mac sends and
 receives. Keep the output: add `| tee -a ~/Desktop/ea-network.txt` to the
@@ -969,6 +1108,7 @@ Copy this table into your reply and fill it in.
 | A2b upgrade over the old-identifier build: old daemon, plist and receipt gone; settings, window frame, collapse choices and Open at Login kept | | |
 | A2b apps had to choose EtherAudio again (which); device counts right after the install | | |
 | A2b login items: EtherAudio entries before/after, old item still in sfltool, manual step needed, routing window opened at login | | |
+| A2c clean slate over alpha.5 and over an old-identifier build: one engine from the installed path, one app from /Applications, no .localized, one plist, one receipt, install.log "everything is in place", settings kept, other copies named | | |
 | A3 icons (device, app: braid on midnight, rounded, no side bars; menu bar light/dark), menu | | |
 | A4 128 x 32 without restarting coreaudiod, time taken | | |
 | A4 engine restart, no "not picked up" warning | | |
@@ -1198,7 +1338,7 @@ Open Terminal and run these one at a time.
   ```
 
   Pass: JSON that includes `"version":"` and the version you built
-  (0.0.1, or 0.0.2-alpha.5 for the 0.0.2 branch). If it fails: send
+  (0.0.1, or 0.0.2-alpha.6 for the 0.0.2 branch). If it fails: send
   `/Library/Logs/EtherAudio/etheraudiod.log`.
 
 - [ ] The command-line tool (installed by the step above and by the

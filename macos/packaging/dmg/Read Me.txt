@@ -28,18 +28,21 @@ INSTALL
    the menu bar at the top right of the screen. Click it for the status
    and the routing.
 
-Installing over an older EtherAudio keeps its settings.
+Installing cleans up earlier versions of EtherAudio and keeps your settings.
 
 
 UPGRADING FROM AN EARLIER VERSION
 
-If this Mac already had EtherAudio (any earlier version, including the
-test builds called 0.0.2-alpha.3 and 0.0.2-alpha.4), this version gives
-the EtherAudio audio device a new internal name. Your sends, routes,
-presets and channel counts are kept, but each app that used EtherAudio
-forgets it once: after installing, choose EtherAudio again in System
-Settings > Sound (output and input), in Audio MIDI Setup if you set up
-speakers there, and in every app that used it (for example your
+Installing over 0.0.2-alpha.5 or later changes nothing in Sound settings
+or in your apps: EtherAudio stays chosen wherever it was.
+
+The EtherAudio audio device got a new internal name in 0.0.2-alpha.5. If
+this Mac had a version from before that (0.0.1, 0.0.2-alpha.1 or alpha.2,
+or the test builds called 0.0.2-alpha.3 and 0.0.2-alpha.4), your sends,
+routes, presets and channel counts are kept, but each app that used
+EtherAudio forgets it once: after installing, choose EtherAudio again in
+System Settings > Sound (output and input), in Audio MIDI Setup if you set
+up speakers there, and in every app that used it (for example your
 recording or streaming app). Where EtherAudio is still chosen, there is
 nothing to change (a late test copy called 0.0.2-alpha.4 may already
 have used the new name).

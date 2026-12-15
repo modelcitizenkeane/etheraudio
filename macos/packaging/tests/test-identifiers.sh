@@ -14,9 +14,12 @@
 #     Label, build.sh and the pkg scripts), the Mach service name (launchd
 #     plist, CMake, the driver's C header, the engine's Rust constant), the
 #     driver bundle id (CMake, driver sources, build.sh), the app bundle id
-#     (Info.plist, the driver's configuration app, uninstall.sh), the pkg
-#     and command-line tool ids (build.sh, uninstall.sh), and the old names
-#     in the cleanup code.
+#     (Info.plist, the driver's configuration app, ea-cleanup), the pkg
+#     and command-line tool ids (build.sh, ea-cleanup), and the old names
+#     in the cleanup code;
+#   - the inventory is written once: scripts/ea-cleanup holds every
+#     identifier of this and earlier versions, and preinstall, postinstall
+#     and uninstall.sh name none outside comments (they use ea-cleanup's).
 # Runs anywhere with bash and python3. Lists files with git when the
 # repository is a git checkout, else walks the tree (skipping build output).
 #
@@ -61,15 +64,19 @@ def one(rel, pattern):
 
 # Code that cleans up or migrates an older install, and its tests: any line.
 ALLOWED_CODE = {
-    "macos/packaging/scripts/preinstall",
-    "macos/packaging/scripts/postinstall",
+    "macos/packaging/scripts/ea-cleanup",
     "macos/packaging/uninstall.sh",
     "macos/packaging/dmg/Uninstall EtherAudio.command",
     "macos/app/Sources/LegacyMigration.swift",
     "macos/app/Tests/main.swift",
     "macos/packaging/tests/test-upgrade.sh",
+    "macos/packaging/tests/test-cleanup.sh",
+    "macos/packaging/tests/sandbox.sh",
     "macos/packaging/tests/test-uninstall-prefs.sh",
     "macos/packaging/tests/test-identifiers.sh",
+    # Launch Services: test bundles and copies with the old bundle id.
+    "macos/packaging/tests/bundles.sh",
+    "macos/packaging/tests/test-launch-services.sh",
     # History.
     "CHANGELOG.md",
 }
@@ -138,9 +145,11 @@ with open(os.path.join(root, plist_rel), "rb") as f:
 
 label = f"{NEW}.engine"
 expect("launchd Label", launchd["Label"] == label, f"Label is {launchd['Label']}")
-for rel in ["build.sh", "scripts/preinstall", "scripts/postinstall", "install-dev.sh", "uninstall.sh"]:
+for rel in ["build.sh", "install-dev.sh"]:
     v = one(P + rel, r'^LABEL="([^"]+)"')
     expect(f"LABEL in {rel}", v == label, f"{v} != {label}")
+C = P + "scripts/ea-cleanup"
+expect("EA_LABEL in ea-cleanup", one(C, r'^EA_LABEL="([^"]+)"') == label, "EA_LABEL")
 
 mach = f"{NEW}.engine.shm"
 expect("launchd MachServices", list(launchd["MachServices"].keys()) == [mach],
@@ -173,26 +182,41 @@ with open(os.path.join(root, "macos/app/Info.plist"), "rb") as f:
     info = plistlib.load(f)
 expect("app Info.plist", info["CFBundleIdentifier"] == app_id, info["CFBundleIdentifier"])
 expect("driver's configuration app", one("macos/driver/src/EtherAudioDevice.hpp", r'kAppBundleID = "([^"]+)"') == app_id, "kAppBundleID")
-app_ids = one(P + "uninstall.sh", r'^APP_IDS="([^"]+)"')
-expect("uninstall APP_IDS", app_ids == f"{app_id} {OLD}.app", f"APP_IDS={app_ids}")
+app_ids = one(C, r'^EA_APP_IDS="([^"]+)"')
+expect("ea-cleanup EA_APP_IDS", app_ids == f"{app_id} {OLD}.app", f"EA_APP_IDS={app_ids}")
+expect("ea-cleanup EA_APP_ID", one(C, r'^EA_APP_ID="([^"]+)"') == app_id, "EA_APP_ID")
 reopen = one("macos/app/Sources/SingleInstancePolicy.swift", r'reopenNotificationName = "([^"]+)"')
 expect("reopen notification", reopen == f"{app_id}.reopen", reopen)
 expect("status queue", one("macos/app/Sources/StatusClient.swift", r'queue\.name = "([^"]+)"') == f"{NEW}.status", "queue name")
 
 for name, value in [("PKG_ID", f"{NEW}.pkg"), ("CLI_ID", f"{NEW}.cli")]:
-    for rel in ["build.sh", "uninstall.sh"]:
-        v = one(P + rel, rf'^{name}="([^"]+)"')
-        expect(f"{name} in {rel}", v == value, f"{v} != {value}")
+    v = one(P + "build.sh", rf'^{name}="([^"]+)"')
+    expect(f"{name} in build.sh", v == value, f"{v} != {value}")
+    v = one(C, rf'^EA_{name}="([^"]+)"')
+    expect(f"EA_{name} in ea-cleanup", v == value, f"{v} != {value}")
 expect("distribution organization", "<organization>org.fnlm</organization>" in read(P + "distribution.xml"),
        "distribution.xml organization")
 
-# The old names in the cleanup and migration code.
+# The inventory of this and earlier versions, in ea-cleanup.
+for name, value in [
+    ("EA_PREFIX", NEW),
+    ("EA_OLD_PREFIX", OLD),
+    ("EA_OLD_LABEL", f"{OLD}.engine"),
+    ("EA_LABELS", f"{NEW}.engine {OLD}.engine"),
+    ("EA_MACH_SERVICES", f"{mach} {OLD}.engine.shm"),
+    ("EA_DRIVER_IDS", f"{driver_id} {OLD}.driver"),
+    ("EA_PKG_IDS", f"{NEW}.pkg {OLD}.pkg"),
+    ("EA_CLI_IDS", f"{NEW}.cli {OLD}.cli"),
+]:
+    v = one(C, rf'^{name}="([^"]+)"')
+    expect(f"{name} in ea-cleanup", v == value, f"{v} != {value}")
+# Written once: the scripts that use the inventory name no identifier
+# outside comments.
+ident = re.compile(r"(org\.fnlm|church\.thebarn)\.etheraudio")
 for rel in ["scripts/preinstall", "scripts/postinstall", "uninstall.sh"]:
-    v = one(P + rel, r'^OLD_LABEL="([^"]+)"')
-    expect(f"OLD_LABEL in {rel}", v == f"{OLD}.engine", f"{v}")
-expect("OLD_APP_ID in preinstall", one(P + "scripts/preinstall", r'^OLD_APP_ID="([^"]+)"') == f"{OLD}.app", "OLD_APP_ID")
-expect("OLD_PKG_ID", one(P + "uninstall.sh", r'^OLD_PKG_ID="([^"]+)"') == f"{OLD}.pkg", "OLD_PKG_ID")
-expect("OLD_CLI_ID", one(P + "uninstall.sh", r'^OLD_CLI_ID="([^"]+)"') == f"{OLD}.cli", "OLD_CLI_ID")
+    for n, line in enumerate(read(P + rel).split("\n"), 1):
+        if ident.search(line) and not line.lstrip().startswith("#"):
+            expect(f"{rel}:{n}", False, f"names an identifier instead of using ea-cleanup's: {line.strip()[:160]}")
 expect("legacy app id (Swift)",
        one("macos/app/Sources/LegacyMigration.swift", r'legacyBundleID = "([^"]+)"') == f"{OLD}.app", "legacyBundleID")
 command = read(P + "dmg/Uninstall EtherAudio.command")

@@ -431,6 +431,10 @@ struct ClockStatus: Codable, Equatable {
     /// Current role: "follower", "leader" or "freerun".
     var role: String = ""
     var locked: Bool = false
+    /// Role and lock in more detail (SPEC 7.8 `clock.lock_state`,
+    /// 0.0.2-alpha.6): "freerun", "leader", "acquiring", "locked",
+    /// "locked_without_delay" or "holdover". Empty from older engines.
+    var lockState: String = ""
     /// Grandmaster clock identity, e.g. "00-1D-C1-FF-FE-12-34-56"; may be null.
     var gmIdentity: String?
     var offsetNs: Double?
@@ -448,6 +452,7 @@ struct ClockStatus: Codable, Equatable {
         case mode
         case role
         case locked
+        case lockState = "lock_state"
         case gmIdentity = "gm_identity"
         case offsetNs = "offset_ns"
         case meanPathDelayNs = "mean_path_delay_ns"
@@ -463,6 +468,7 @@ struct ClockStatus: Codable, Equatable {
         mode = c.lenient(String.self, .mode, "")
         role = c.lenient(String.self, .role, "")
         locked = c.lenient(Bool.self, .locked, false)
+        lockState = c.lenient(String.self, .lockState, "")
         gmIdentity = c.lenientOptional(String.self, .gmIdentity)
         offsetNs = c.lenientOptional(Double.self, .offsetNs)
         meanPathDelayNs = c.lenientOptional(Double.self, .meanPathDelayNs)

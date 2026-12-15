@@ -65,7 +65,7 @@ if(EA_WARNINGS_AS_ERRORS)
 endif()
 
 # Identifiers (docs/SPEC.md §2, §4). EA_VERSION is the full version string
-# (e.g. 0.0.2-alpha.5: CFBundleShortVersionString, kVersion); CFBundleVersion
+# (e.g. 0.0.2-alpha.6: CFBundleShortVersionString, kVersion); CFBundleVersion
 # takes the numeric part.
 set(EA_VERSION "${EA_VERSION_STRING}")
 set(EA_BUNDLE_VERSION "${PROJECT_VERSION}")

@@ -7,7 +7,8 @@
 # (crate ea-cli, binary etheraudio) at /usr/local/bin/etheraudio:
 #   - build.sh builds it for both Apple targets, joins them with lipo,
 #     checks both slices, stages it at usr/local/bin/etheraudio with mode
-#     0755 and signs it with the identifier that uninstall.sh looks for;
+#     0755 and signs it with the identifier that ea-cleanup (the list
+#     uninstall.sh and every install use) looks for;
 #     install-dev.sh installs it and creates /usr/local/bin when missing
 #     (any system);
 #   - preinstall records the owner and mode of an existing usr/local and
@@ -34,7 +35,7 @@ PACKAGING_DIR="$(cd "$HERE/.." && pwd)"
 REPO_ROOT="$(cd "$PACKAGING_DIR/../.." && pwd)"
 BUILD_SH="$PACKAGING_DIR/build.sh"
 INSTALL_DEV="$PACKAGING_DIR/install-dev.sh"
-UNINSTALL="$PACKAGING_DIR/uninstall.sh"
+CLEANUP="$PACKAGING_DIR/scripts/ea-cleanup"
 PREINSTALL="$PACKAGING_DIR/scripts/preinstall"
 POSTINSTALL="$PACKAGING_DIR/scripts/postinstall"
 DIST_DIR="${DIST_DIR:-$REPO_ROOT/dist}"
@@ -80,22 +81,22 @@ $2"
 # shellcheck disable=SC2016
 {
 expect_line "build.sh: identifier" "$BUILD_SH" "CLI_ID=\"$CLI_ID\""
-expect_line "uninstall.sh: identifier" "$UNINSTALL" "CLI_ID=\"$CLI_ID\""
-expect_line "uninstall.sh: path" "$UNINSTALL" 'CLI="/usr/local/bin/etheraudio"'
+expect_line "ea-cleanup: identifier" "$CLEANUP" "EA_CLI_ID=\"$CLI_ID\""
+expect_line "ea-cleanup: path" "$CLEANUP" 'EA_CLI="$EA_VOL/usr/local/bin/etheraudio"'
 expect_line "build.sh: staged path" "$BUILD_SH" 'REL_CLI="usr/local/bin/etheraudio"'
 expect_line "build.sh: cargo" "$BUILD_SH" '-p ea-engine --bin etheraudiod -p ea-cli --bin etheraudio --target "$t"'
 expect_line "build.sh: slice" "$BUILD_SH" 'slice="$CARGO_TARGET/$t/release/etheraudio"'
 expect_line "build.sh: lipo" "$BUILD_SH" 'lipo -create -output "$CLI_OUT" "${cli_slices[@]}"'
 expect_line "build.sh: both slices" "$BUILD_SH" 'require_archs "$CLI_OUT"'
 expect_line "build.sh: stage" "$BUILD_SH" 'copy_clean "$CLI_OUT" "$ROOT_DIR/$REL_CLI"'
-expect_line "build.sh: mode" "$BUILD_SH" 'chmod 755 "$ROOT_DIR/$REL_ENGINE" "$ROOT_DIR/$REL_UNINSTALL" "$ROOT_DIR/$REL_CLI"'
+expect_line "build.sh: mode" "$BUILD_SH" 'chmod 755 "$ROOT_DIR/$REL_ENGINE" "$ROOT_DIR/$REL_UNINSTALL" "$ROOT_DIR/$REL_CLEANUP" "$ROOT_DIR/$REL_CLI"'
 expect_line "build.sh: sign" "$BUILD_SH" 'sign "$ROOT_DIR/$REL_CLI" --identifier "$CLI_ID"'
 expect_line "install-dev.sh: path" "$INSTALL_DEV" 'REL_CLI="usr/local/bin/etheraudio"'
 expect_line "install-dev.sh: required" "$INSTALL_DEV" 'for rel in "$REL_DRIVER" "$REL_APP" "$REL_ENGINE" "$REL_PLIST" "$REL_CLI"; do'
 expect_line "install-dev.sh: installs" "$INSTALL_DEV" 'install_item "$REL_CLI" root:wheel'
-expect_line "install-dev.sh: creates the folder" "$INSTALL_DEV" 'mkdir -p "/$(dirname "$REL_CLI")"'
-expect_line "install-dev.sh: mode" "$INSTALL_DEV" 'chmod 755 "/$REL_ENGINE" "/$REL_CLI"'
-expect_line "postinstall: path" "$POSTINSTALL" 'CLI="$TARGET_VOLUME/usr/local/bin/etheraudio"'
+expect_line "install-dev.sh: creates the folder" "$INSTALL_DEV" 'mkdir -p "$DEST_ROOT/$(dirname "$REL_CLI")"'
+expect_line "install-dev.sh: mode" "$INSTALL_DEV" 'chmod 755 "$DEST_ROOT/$REL_ENGINE" "$DEST_ROOT/$REL_CLI"'
+expect_line "install-dev.sh: the running system" "$INSTALL_DEV" 'DEST_ROOT=""'
 # The sign() helper adds the hardened runtime for a real identity.
 expect_line "build.sh: hardened runtime" "$BUILD_SH" \
     'codesign --force --sign "$SIGN_ID" --options runtime --timestamp "$@" "$path"'
@@ -109,8 +110,12 @@ if [ "$(uname -s)" != "Darwin" ]; then
     exit
 fi
 
+# The pkg payload check unpacks EtherAudio.app (pkgutil --expand-full), so
+# the folder is deleted with remove_test_dir (bundles.sh).
+# shellcheck source=SCRIPTDIR/bundles.sh
+. "$HERE/bundles.sh"
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/ea-test-cli.XXXXXX")"
-trap 'rm -rf "$TMP"' EXIT
+trap 'remove_test_dir "$TMP"' EXIT
 TMP="$(cd "$TMP" && pwd)"
 
 # --- preinstall and postinstall keep the folders' owner and mode ------------------------
@@ -203,7 +208,7 @@ fresh() {
         1) return 0 ;;
         0) return 1 ;;
     esac
-    for src in "$BUILD_SH" "$PREINSTALL" "$POSTINSTALL" "$REPO_ROOT/Cargo.toml" "$REPO_ROOT/Cargo.lock" \
+    for src in "$BUILD_SH" "$PREINSTALL" "$POSTINSTALL" "$CLEANUP" "$REPO_ROOT/Cargo.toml" "$REPO_ROOT/Cargo.lock" \
         "$REPO_ROOT"/crates/ea-cli/src/*.rs "$REPO_ROOT"/crates/ea-core/src/*.rs; do
         if [ -e "$src" ] && [ "$src" -nt "$1" ]; then
             return 1

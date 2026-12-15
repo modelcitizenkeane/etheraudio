@@ -482,7 +482,7 @@ class MockEngine {
     const tx = [];
     for (const s of this.sends) for (const st of this.sendJson(s).streams) tx.push(Object.assign({ send: s.id, enabled: s.enabled, bytes: 0 }, st));
     return Object.assign({
-      version: '0.0.2-alpha.5', hostname: 'foh-mac', device_name: this.fx.device_name, node_id: this.fx.node_id, node_id_conflict: null,
+      version: '0.0.2-alpha.6', hostname: 'foh-mac', device_name: this.fx.device_name, node_id: this.fx.node_id, node_id_conflict: null,
       interface: 'en0', ip: '192.168.1.20', interface_error: null, interface_wireless: this.wireless, engine_state: 2, sample_rate: 48000,
       channels_play: this.running.outputs, channels_rec: this.running.inputs, channels_configured: { outputs: this.outputs, inputs: this.inputs },
       restart_pending: this.restartPending, rx_latency_ms: this.rx, playout_latency_ms: this.playout,

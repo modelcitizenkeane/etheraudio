@@ -5,7 +5,8 @@
 //! UDP socket construction and an allocation-free `recvmsg` wrapper that
 //! reports the packet's destination address (`IP_PKTINFO` on Linux,
 //! `IP_RECVDSTADDR` on macOS) and kernel receive timestamp
-//! (`SO_TIMESTAMPNS` on Linux, `SO_TIMESTAMP` on macOS), per SPEC 5 and 6.
+//! (`SO_TIMESTAMPNS` on Linux; on macOS `SO_TIMESTAMP_MONOTONIC`, on the
+//! host clock, with `SO_TIMESTAMP` as the fallback), per SPEC 5 and 6.
 
 use std::io;
 use std::mem::{size_of, MaybeUninit};
@@ -31,7 +32,40 @@ pub struct RecvInfo {
     pub dst: Option<Ipv4Addr>,
     /// Kernel receive timestamp on CLOCK_REALTIME in ns, when enabled.
     pub realtime_ns: Option<u64>,
+    /// Kernel receive timestamp on the host clock (`host_ns`), when the
+    /// kernel gives one: macOS `SCM_TIMESTAMP_MONOTONIC`, which is
+    /// `mach_absolute_time` at the same point in the receive path as
+    /// `SO_TIMESTAMP` (41.7 ns ticks on Apple silicon instead of 1 µs, and
+    /// not moved by wall-clock steps or slewing).
+    pub host_ns: Option<u64>,
 }
+
+/// Which kernel receive timestamps a socket delivers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RxTimestamps {
+    /// On the host clock (macOS `SO_TIMESTAMP_MONOTONIC`), plus
+    /// CLOCK_REALTIME as a per-packet fallback.
+    Monotonic,
+    /// CLOCK_REALTIME only (`SO_TIMESTAMP`, `SO_TIMESTAMPNS`), converted
+    /// to host ns with a sampled offset.
+    Realtime,
+}
+
+impl RxTimestamps {
+    /// Status and log word: `monotonic` or `realtime`.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            RxTimestamps::Monotonic => "monotonic",
+            RxTimestamps::Realtime => "realtime",
+        }
+    }
+}
+
+/// `SCM_TIMESTAMP_MONOTONIC` from <sys/socket.h> (not in the libc crate):
+/// the control message type of `SO_TIMESTAMP_MONOTONIC`, a `uint64_t` in
+/// `mach_absolute_time` units.
+#[cfg(target_vendor = "apple")]
+const SCM_TIMESTAMP_MONOTONIC: libc::c_int = 0x04;
 
 fn udp_socket() -> io::Result<Socket> {
     Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
@@ -73,12 +107,25 @@ pub fn enable_dst_addr(sock: &Socket) -> io::Result<()> {
     }
 }
 
-/// Enables kernel software receive timestamps.
-pub fn enable_rx_timestamps(sock: &Socket) -> io::Result<()> {
+/// Enables kernel software receive timestamps. On macOS both
+/// `SO_TIMESTAMP_MONOTONIC` (preferred, on the host clock) and
+/// `SO_TIMESTAMP` (fallback for any packet without the first); a kernel
+/// that refuses the monotonic option gets `SO_TIMESTAMP` alone. Returns
+/// which kind the socket delivers.
+pub fn enable_rx_timestamps(sock: &Socket) -> io::Result<RxTimestamps> {
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    return set_int_opt(sock, libc::SOL_SOCKET, libc::SO_TIMESTAMPNS, 1);
+    return set_int_opt(sock, libc::SOL_SOCKET, libc::SO_TIMESTAMPNS, 1)
+        .map(|()| RxTimestamps::Realtime);
     #[cfg(target_vendor = "apple")]
-    return set_int_opt(sock, libc::SOL_SOCKET, libc::SO_TIMESTAMP, 1);
+    {
+        let realtime = set_int_opt(sock, libc::SOL_SOCKET, libc::SO_TIMESTAMP, 1);
+        let mono = set_int_opt(sock, libc::SOL_SOCKET, libc::SO_TIMESTAMP_MONOTONIC, 1);
+        return match (mono, realtime) {
+            (Ok(()), _) => Ok(RxTimestamps::Monotonic),
+            (Err(_), Ok(())) => Ok(RxTimestamps::Realtime),
+            (Err(_), Err(e)) => Err(e),
+        };
+    }
     #[allow(unreachable_code)]
     {
         let _ = sock;
@@ -268,6 +315,7 @@ pub fn recv_with_info(fd: libc::c_int, buf: &mut [u8]) -> io::Result<RecvInfo> {
         src,
         dst: None,
         realtime_ns: None,
+        host_ns: None,
     };
     // SAFETY: standard CMSG iteration over the buffer the kernel filled;
     // msg_controllen was updated by recvmsg.
@@ -305,6 +353,11 @@ unsafe fn parse_cmsg(h: &libc::cmsghdr, data: *const u8, info: &mut RecvInfo) {
         } else if h.cmsg_level == libc::SOL_SOCKET && h.cmsg_type == libc::SCM_TIMESTAMP {
             let tv: libc::timeval = std::ptr::read_unaligned(data.cast());
             info.realtime_ns = timespec_ns(tv.tv_sec as i64, tv.tv_usec as i64 * 1000);
+        } else if h.cmsg_level == libc::SOL_SOCKET && h.cmsg_type == SCM_TIMESTAMP_MONOTONIC {
+            let ticks: u64 = std::ptr::read_unaligned(data.cast());
+            if ticks != 0 {
+                info.host_ns = Some(ea_core::hostclock::ticks_to_host_ns(ticks));
+            }
         }
     }
     let _ = (h, data, &info);
@@ -366,6 +419,8 @@ mod tests {
         assert_eq!(info.dst, Some(Ipv4Addr::LOCALHOST));
         let ts = info.realtime_ns.expect("kernel timestamp");
         assert!(ts + 1_000_000 >= before && ts < before + 5_000_000_000);
+        #[cfg(target_vendor = "apple")]
+        assert!(info.host_ns.is_some(), "SO_TIMESTAMP_MONOTONIC timestamp");
         // Nothing more queued.
         let e = recv_with_info(rx.as_raw_fd(), &mut buf).unwrap_err();
         assert!(is_would_block(&e));
@@ -457,6 +512,38 @@ mod tests {
         assert_eq!(drain_count(&uni, &mut buf), senders.len());
         assert_eq!(drain_count(&mc, &mut buf), 1);
         assert_eq!(drain_count(&mc2, &mut buf), 0);
+    }
+
+    /// SPEC 6: on macOS the PTP sockets get receive timestamps on the host
+    /// clock (`SO_TIMESTAMP_MONOTONIC`), finer than 1 µs, taken by the
+    /// kernel between the send and the `recvmsg`, with `SO_TIMESTAMP` still
+    /// delivered as the fallback and both describing the same moment.
+    #[cfg(target_vendor = "apple")]
+    #[test]
+    fn monotonic_rx_timestamps_on_the_host_clock() {
+        use ea_core::hostclock;
+        let rx = rx_socket(0, None, None, Ipv4Addr::LOCALHOST).unwrap();
+        assert_eq!(enable_rx_timestamps(&rx).unwrap(), RxTimestamps::Monotonic);
+        let port = rx.local_addr().unwrap().as_socket_ipv4().unwrap().port();
+        let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut buf = [0u8; 64];
+        let mut sub_us = 0;
+        for k in 0..20u8 {
+            let before = hostclock::host_ns();
+            tx.send_to(&[k], ("127.0.0.1", port)).unwrap();
+            let sent = hostclock::host_ns();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            let offset = hostclock::realtime_ns() as i64 - hostclock::host_ns() as i64;
+            let read = hostclock::host_ns();
+            let info = recv_with_info(rx.as_raw_fd(), &mut buf).expect("datagram");
+            let h = info.host_ns.expect("monotonic timestamp");
+            assert!(h >= before && h <= read, "{before} <= {h} <= {read}");
+            assert!(h <= sent + 1_000_000, "stamped on receipt, not at recvmsg");
+            let rt = realtime_to_host_ns(info.realtime_ns.expect("fallback timestamp"), offset);
+            assert!(rt.abs_diff(h) < 50_000, "same moment: {rt} vs {h}");
+            sub_us += usize::from(h % 1_000 != 0);
+        }
+        assert!(sub_us > 0, "finer than 1 us");
     }
 
     #[test]

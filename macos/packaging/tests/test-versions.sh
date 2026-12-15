@@ -95,7 +95,7 @@ if workspace_version "$TMP/missing.toml" >/dev/null; then
     failures=$((failures + 1)); echo "FAIL [missing file]: expected failure"
 fi
 
-expect_eq "bundle_version suffix" "$(bundle_version 0.0.2-alpha.5)" "0.0.2"
+expect_eq "bundle_version suffix" "$(bundle_version 0.0.2-alpha.6)" "0.0.2"
 expect_eq "bundle_version plain" "$(bundle_version 1.10.0)" "1.10.0"
 
 # --- The real files ---------------------------------------------------------------

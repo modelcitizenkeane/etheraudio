@@ -5,9 +5,12 @@
 //! PTPv2 message parsing and serialization (IEEE 1588-2008 clause 13).
 //!
 //! Supported: Sync, Delay_Req, Follow_Up, Delay_Resp, Announce. Every other
-//! valid PTPv2 message type parses to `Ok(None)` (ignored). PTPv1 and any
-//! version other than 2.0/2.1 is rejected. Trailing TLVs after the fixed body
-//! are tolerated and ignored.
+//! valid PTPv2 message type parses to `Ok(None)` (ignored). Any versionPTP
+//! other than 2 (PTPv1 included) is rejected; every minorVersionPTP is
+//! accepted (1588-2008 13.3.1 reserves those bits, which are ignored on
+//! receipt, and 1588-2019 keeps messages of the same versionPTP compatible).
+//! We always send 2.0. Trailing TLVs after the fixed body are tolerated and
+//! ignored.
 //!
 //! Wire layout of the 34-byte common header:
 //!
@@ -152,7 +155,8 @@ pub struct Header {
     pub transport_specific: u8,
     /// Message type. Overridden from the body by [`Message::write`].
     pub message_type: MessageType,
-    /// versionPTP minor (0 for 1588-2008, 1 for 1588-2019).
+    /// minorVersionPTP as received (0 for 1588-2008, 1 for 1588-2019; any
+    /// value accepted). We always send 0.
     pub minor_version: u8,
     /// messageLength. Overridden by [`Message::write`].
     pub message_length: u16,
@@ -211,7 +215,9 @@ impl Header {
         }
         let major = buf[1] & 0x0F;
         let minor = buf[1] >> 4;
-        if major != Self::VERSION_MAJOR || minor > 1 {
+        // Only versionPTP decides compatibility; the minor version (reserved
+        // in 1588-2008) never rejects a message.
+        if major != Self::VERSION_MAJOR {
             return Err(ParseError::UnsupportedVersion { major, minor });
         }
         if buf.len() < Header::LEN {
@@ -361,7 +367,7 @@ impl Message {
     /// * `Ok(Some(msg))`: a supported message.
     /// * `Ok(None)`: a valid PTPv2 header of a type we ignore (Pdelay_*,
     ///   Signaling, Management, reserved).
-    /// * `Err(_)`: not PTPv2/2.1, truncated or malformed.
+    /// * `Err(_)`: not versionPTP 2, truncated or malformed.
     pub fn parse(buf: &[u8]) -> Result<Option<Message>, ParseError> {
         let Some(header) = Header::parse(buf)? else {
             return Ok(None);
@@ -699,13 +705,29 @@ mod tests {
             Message::parse(&v),
             Err(ParseError::UnsupportedVersion { .. })
         ));
-        v[1] = 0x22; // 2.2
+        v[1] = 0x21; // minor 2, versionPTP 1: still PTPv1
         assert!(matches!(
             Message::parse(&v),
-            Err(ParseError::UnsupportedVersion { .. })
+            Err(ParseError::UnsupportedVersion { major: 1, minor: 2 })
         ));
-        v[1] = 0x12; // 2.1 ok
-        assert!(Message::parse(&v).unwrap().is_some());
+        // Every minor version of versionPTP 2 is accepted (2.1 is
+        // 1588-2019, 2.2 and up are future minor versions).
+        for (byte, minor) in [(0x02u8, 0u8), (0x12, 1), (0x22, 2), (0xF2, 15)] {
+            v[1] = byte;
+            let m = Message::parse(&v).unwrap().unwrap();
+            assert_eq!(m.header.minor_version, minor);
+            // What we send for it is always 2.0.
+            let mut h = m.header;
+            h.minor_version = 0;
+            assert_eq!(
+                Message {
+                    header: h,
+                    body: m.body
+                }
+                .to_vec()[1],
+                0x02
+            );
+        }
         // A real PTPv1 Sync is 124 bytes starting 0x00 0x01.
         let mut v1 = vec![0u8; 124];
         v1[1] = 1;

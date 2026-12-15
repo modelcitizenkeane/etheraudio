@@ -8,90 +8,50 @@
 #
 #   $1 = package path, $2 = install location, $3 = target volume ("/")
 #
-# Stops a previously installed engine and quits the menu bar app so their
-# files can be replaced, removes the old driver bundle so no stale files
-# survive an upgrade, and remembers the owner and mode of an existing
-# /usr/local and /usr/local/bin (see the end of this script). Best-effort
-# and idempotent: always exits 0, because a failure here must not abort the
-# installation.
+# Starts every install from a clean slate: ea-cleanup (next to this script;
+# the one list of everything any EtherAudio version installed) stops every
+# EtherAudio launchd job, quits every running EtherAudio menu bar app
+# (whatever its bundle id or path, for every user), stops any etheraudiod
+# still running, removes the launchd plists, the app (and a copy an earlier
+# installer put in /Applications/EtherAudio.localized), the driver, the
+# engine, the uninstallers and the command-line tool, and forgets the
+# receipts of builds from before the identifier rename. Settings in
+# /Library/Application Support/EtherAudio are never touched; the logs are
+# kept (the engine log is rotated). Every step is logged with a timestamp
+# here and in /Library/Logs/EtherAudio/install.log.
 #
-# Upgrade from builds before the identifier rename (0.0.2-alpha.1, alpha.2,
-# the alpha.3 test builds and the alpha.4 test builds made before the rename;
-# docs/SPEC.md section 11): those used the prefix church.thebarn.etheraudio. This script
-# also stops and removes the old launch daemon (label and plist below) and
-# removes an EtherAudio.app that still carries the old bundle id, so none of
-# its files merge into the new one. postinstall forgets the old installer receipt.
-# Settings in /Library/Application Support/EtherAudio are never touched.
+# Before that, it stops the install (exit 1, nothing changed) when another
+# program's bundle (a bundle id that is not EtherAudio's) is at
+# /Applications/EtherAudio.app or at the driver path, because the package
+# would replace it.
+#
+# Then it remembers the owner and mode of an existing /usr/local and
+# /usr/local/bin (see the end of this script). Best-effort and idempotent:
+# exits 0 once the cleanup has run, because a hiccup there must not abort
+# the installation.
 
 set -euo pipefail
 
-LABEL="org.fnlm.etheraudio.engine"
-# Before the rename. Used only to clean up an older install.
-OLD_LABEL="church.thebarn.etheraudio.engine"
-OLD_APP_ID="church.thebarn.etheraudio.app"
-TARGET_VOLUME="${3:-/}"
-TARGET_VOLUME="${TARGET_VOLUME%/}"   # "/" -> "", "/Volumes/X/" -> "/Volumes/X"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [ ! -f "$SCRIPT_DIR/ea-cleanup" ]; then
+    echo "EtherAudio preinstall: error: $SCRIPT_DIR/ea-cleanup is missing; this package is incomplete" >&2
+    exit 1
+fi
+# shellcheck source=SCRIPTDIR/ea-cleanup
+. "$SCRIPT_DIR/ea-cleanup"
+EA_NAME="preinstall"
+ea_set_target "${3:-/}"
 
-log() {
-    echo "EtherAudio preinstall: $*"
-}
-
-# stop_daemon LABEL: boots out a loaded system daemon and waits for it.
-stop_daemon() {
-    if launchctl print "system/$1" >/dev/null 2>&1; then
-        log "stopping engine daemon $1"
-        launchctl bootout "system/$1" 2>/dev/null || log "warning: launchctl bootout $1 failed"
-        # bootout returns before the job is fully gone; wait up to 10 s.
-        local i=0
-        while [ "$i" -lt 20 ] && launchctl print "system/$1" >/dev/null 2>&1; do
-            sleep 0.5
-            i=$((i + 1))
-        done
-    else
-        log "engine daemon $1 not loaded"
-    fi
-}
-
-if [ -z "$TARGET_VOLUME" ]; then
-    # Installing onto the running system: stop the live daemon and app.
-    stop_daemon "$LABEL"
-    stop_daemon "$OLD_LABEL"
-
-    # Quit the menu bar app (it is relaunched by postinstall).
-    if pkill -x EtherAudio >/dev/null 2>&1; then
-        log "quit running EtherAudio.app"
-    fi
+# The package replaces whatever bundle is at /Applications/EtherAudio.app
+# and at the driver path. When another program's bundle is there, stop
+# before anything changes: a failing preinstall ends the install before the
+# payload goes in (the installer then says the installation failed; the
+# reason is in the log).
+if ea_not_ours_at_install_paths; then
+    exit 1
 fi
 
-# The old launch daemon's plist: without it launchd never starts the old
-# label again (the new plist has another name, so the payload does not
-# replace it).
-OLD_PLIST="$TARGET_VOLUME/Library/LaunchDaemons/$OLD_LABEL.plist"
-if [ -e "$OLD_PLIST" ] || [ -L "$OLD_PLIST" ]; then
-    log "removing old $OLD_PLIST"
-    rm -f "$OLD_PLIST" || log "warning: could not remove $OLD_PLIST"
-fi
-
-# Remove the old driver bundle so files deleted between versions do not
-# linger (the installer merges directories instead of replacing them).
-# coreaudiod keeps its mapped copy until postinstall restarts it.
-DRIVER="$TARGET_VOLUME/Library/Audio/Plug-Ins/HAL/EtherAudio.driver"
-if [ -d "$DRIVER" ]; then
-    log "removing old $DRIVER"
-    rm -rf "$DRIVER" || log "warning: could not remove $DRIVER"
-fi
-
-# An EtherAudio.app with the old bundle id is replaced whole, like the
-# driver. (One with the current id is left to the installer's own bundle
-# upgrade, as before.)
-APP="$TARGET_VOLUME/Applications/EtherAudio.app"
-if [ -d "$APP" ] && [ ! -L "$APP" ]; then
-    app_id="$(plutil -extract CFBundleIdentifier raw -o - "$APP/Contents/Info.plist" 2>/dev/null || true)"
-    if [ "$app_id" = "$OLD_APP_ID" ]; then
-        log "removing old $APP ($OLD_APP_ID)"
-        rm -rf "$APP" || log "warning: could not remove $APP"
-    fi
-fi
+ea_cleanup upgrade || ea_warn "the cleanup stopped early"
 
 # The payload holds usr/local/bin/etheraudio, the command-line tool, so the
 # installer also lays down usr/local and usr/local/bin (root:wheel 0755). It
@@ -102,8 +62,8 @@ fi
 # only the file and needs none of this.
 if [ -n "${INSTALLER_TEMP:-}" ] && [ -d "$INSTALLER_TEMP" ]; then
     DIR_MODES="$INSTALLER_TEMP/etheraudio-dir-modes"
-    : > "$DIR_MODES" || log "warning: could not write $DIR_MODES"
-    for dir in "$TARGET_VOLUME/usr/local" "$TARGET_VOLUME/usr/local/bin"; do
+    : > "$DIR_MODES" || ea_warn "could not write $DIR_MODES"
+    for dir in "$EA_VOL/usr/local" "$EA_VOL/usr/local/bin"; do
         if [ -d "$dir" ] && [ ! -L "$dir" ]; then
             mode="$(stat -f '%u:%g %Lp' "$dir" 2>/dev/null || true)"
             if [ -n "$mode" ]; then
