@@ -1,7 +1,7 @@
 # EtherAudio: notes for Claude sessions
 
-Open AES67 virtual soundcard and network audio router for macOS, built for
-The Barn Church (internal use, MPL-2.0). Read `README.md` (release model) and
+Open AES67 virtual soundcard and network audio router for macOS, copyright
+Friday Night Light Ministries, Inc. and given away freely under MPL-2.0. Read `README.md` (release model) and
 `docs/SPEC.md` (the contract) before changing anything.
 
 ## Branches and releases

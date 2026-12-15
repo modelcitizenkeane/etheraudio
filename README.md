@@ -2,7 +2,7 @@
 
 <h1 align="center">EtherAudio</h1>
 
-<p align="center">An open AES67 virtual soundcard and network audio router for macOS. Built for The Barn Church.</p>
+<p align="center">An open AES67 virtual soundcard and network audio router for macOS, given freely to churches and ministries by Friday Night Light Ministries, Inc.</p>
 
 ## Release status
 
